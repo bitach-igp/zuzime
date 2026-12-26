@@ -267,10 +267,17 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
   it('rotation returns a new secret once, with the old one valid for 24 h', async () => {
     const r = await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-ok-00001');
     expect(r.status).toBe(200);
-    const b = r.body as Created & { previousSecretValidUntil: string };
+    const b = r.body as Created & { previousSecretValidUntil: string; rotatedAt: string };
     expect(b.secret).toMatch(/^whsec_/);
     expect(b.secret).not.toBe(ep.secret);
     expect(b.previousSecretValidUntil).toBeTruthy();
+    const listed = (await call(on, 'GET', `/institutions/${ohr}/webhook-endpoints`, tok['rivka']!)).body as { items: { endpointId: string; rotatedAt?: string }[] };
+    expect(b.rotatedAt).toBeTruthy();
+    expect(b.rotatedAt).toBe(listed.items.find((e) => e.endpointId === ep.endpointId)!.rotatedAt);
+    // A repeat of the key rotates nothing: the same secret and the same times.
+    const repeat = await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-ok-00001');
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual(r.body);
     expect((await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { eventTypes: [] }, 'rotate-bad-0001')).status).toBe(422);
   });
 

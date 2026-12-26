@@ -533,7 +533,7 @@ paths:
               properties:
                 fullName: { type: string, maxLength: 200 }
                 roles: { type: array, minItems: 1, items: { type: string, enum: [board, control, signatory] } }
-                self: { type: boolean, description: The applicant themselves, linked to their member identity }
+                self: { type: boolean, description: "The applicant themselves, linked to their member identity" }
       responses:
         "200":
           description: The application
@@ -1550,7 +1550,7 @@ paths:
               required: [memberName]
               properties:
                 memberName: { type: string, minLength: 1, maxLength: 80 }
-                phone: { type: string, description: International form; give a phone or an email, not both }
+                phone: { type: string, description: "International form; give a phone or an email, not both" }
                 email: { type: string, format: email }
       responses:
         "201":
@@ -1768,8 +1768,8 @@ paths:
                           properties:
                             role: { type: string, enum: [funder, member] }
                             memberPartyId: { type: string, format: uuid }
-                            memberName: { type: string, description: The member's display name, on a funder's rows }
-                            planName: { type: string, description: The plan's name, to be shown in place of its code }
+                            memberName: { type: string, description: "The member's display name, on a funder's rows" }
+                            planName: { type: string, description: "The plan's name, to be shown in place of its code" }
         default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createMembership
@@ -2058,7 +2058,7 @@ paths:
               type: object
               description: Exactly one of phone or memberId.
               properties:
-                phone: { type: string, description: International form, like +972501234567 }
+                phone: { type: string, description: "International form, like +972501234567" }
                 memberId: { type: string, format: uuid }
       responses:
         "200":
@@ -2149,7 +2149,7 @@ paths:
               type: object
               required: [phone]
               properties:
-                phone: { type: string, description: International form, like +972501234567. Spaces, dashes and brackets are stripped. }
+                phone: { type: string, description: "International form, like +972501234567. Spaces, dashes and brackets are stripped." }
                 amountHint: { $ref: "#/components/schemas/Money" }
                 category: { $ref: "#/components/schemas/RecipientCategory" }
       responses:
@@ -3036,7 +3036,7 @@ paths:
               type: object
               description: Exactly one of phone or memberId.
               properties:
-                phone: { type: string, description: International form, like +972501234567 }
+                phone: { type: string, description: "International form, like +972501234567" }
                 memberId: { type: string, format: uuid }
       responses:
         "200":
@@ -3876,7 +3876,7 @@ paths:
                       feeItemId: { type: string, format: uuid }
                       name: { type: string, maxLength: 100 }
                       email: { type: string, format: email }
-                      mobile: { type: string, description: International format, digits only after an optional plus }
+                      mobile: { type: string, description: "International format, digits only after an optional plus" }
       responses:
         "201":
           description: One payment page for each fee item
@@ -4042,8 +4042,10 @@ paths:
       summary: Rotate an endpoint's signing secret
       description: >-
         REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the
-        new secret is in this response once, and the previous one stays valid for 24 hours. Another institution's
-        endpoint, or a deleted one, is 404.
+        answer holds the new secret and `rotatedAt`, the time of the rotation, and the previous secret stays valid for 24
+        hours. A rotation with another Idempotency-Key inside those 24 hours ends the older secret at once. A repeat of a
+        key used in the last 24 hours rotates nothing (the last 100 keys of an endpoint are remembered): it answers the
+        current secret and the time of the rotation that made it. Another institution's endpoint, or a deleted one, is 404.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: endpointId, in: path, required: true, schema: { type: string, maxLength: 128 } }
@@ -4833,7 +4835,7 @@ paths:
               required: [mid, reason]
               properties:
                 pair: { type: string, enum: ["USD/ILS"], default: "USD/ILS" }
-                mid: { type: string, pattern: "^\\d{1,6}(\\.\\d{1,6})?$", description: ILS per one USD, a decimal with up to six places }
+                mid: { type: string, pattern: "^\\d{1,6}(\\.\\d{1,6})?$", description: "ILS per one USD, a decimal with up to six places" }
                 reason: { type: string, minLength: 1, maxLength: 500 }
       responses:
         "201":
@@ -6329,7 +6331,7 @@ paths:
                 type: object
                 required: [paymentReference, balances, items]
                 properties:
-                  paymentReference: { type: string, description: What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD }
+                  paymentReference: { type: string, description: "What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD" }
                   balances: { type: array, items: { $ref: "#/components/schemas/Money" } }
                   items: { type: array, items: { $ref: "#/components/schemas/InstitutionDeposit" } }
         default: { $ref: "#/components/responses/Problem" }
@@ -6359,7 +6361,7 @@ paths:
                 caseId: { type: string, format: uuid, description: An open suspense case whose credit this records }
                 amount: { $ref: "#/components/schemas/Money" }
                 rail: { type: string, enum: [masav, wire, ach] }
-                bankReference: { type: string, minLength: 1, maxLength: 64, description: The statement line's reference; compared without spaces, upper case }
+                bankReference: { type: string, minLength: 1, maxLength: 64, description: "The statement line's reference; compared without spaces, upper case" }
                 valueDate: { type: string, format: date }
                 note: { type: string, maxLength: 500 }
       responses:
@@ -6676,7 +6678,7 @@ paths:
               properties:
                 fullName: { type: string, minLength: 1, maxLength: 200, description: Staff-entered text }
                 roles: { type: array, minItems: 1, items: { type: string, enum: [board, control, signatory] } }
-                partyId: { type: string, format: uuid, description: The member, once they have signed up }
+                partyId: { type: string, format: uuid, description: "The member, once they have signed up" }
       responses:
         "201":
           description: The person
@@ -7155,7 +7157,7 @@ paths:
               additionalProperties: false
               required: [phone]
               properties:
-                phone: { type: string, description: International form, like +972501234567. Spaces, dashes and brackets are stripped. }
+                phone: { type: string, description: "International form, like +972501234567. Spaces, dashes and brackets are stripped." }
       responses:
         "201":
           description: The number is now on the list
@@ -7833,7 +7835,7 @@ components:
         sessionId: { type: string }
         tier: { type: string, enum: [T1, T2] }
         status: { type: string, enum: [pending, approved, rejected, review] }
-        reasons: { type: array, items: { type: string }, description: Provider reason codes, no PII }
+        reasons: { type: array, items: { type: string }, description: "Provider reason codes, no PII" }
         startedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
@@ -7843,7 +7845,7 @@ components:
         - type: object
           required: [clientToken]
           properties:
-            clientToken: { type: string, description: For the provider's capture SDK; short-lived, returned once }
+            clientToken: { type: string, description: "For the provider's capture SDK; short-lived, returned once" }
     KycStatus:
       type: object
       required: [status]
@@ -7944,8 +7946,8 @@ components:
         kind: { type: string, enum: [from_funder, from_institution] }
         status: { type: string, enum: [open, accepted, expired], description: Cancelled reads expired }
         expiresAt: { type: string, format: date-time }
-        funderName: { type: string, description: A funder's invite; the sender's display name, absent when unset }
-        memberName: { type: string, description: A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset }
+        funderName: { type: string, description: "A funder's invite; the sender's display name, absent when unset" }
+        memberName: { type: string, description: "A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset" }
         institutionName: { type: string }
         needsVerification: { type: boolean, description: An institution's link; true while the caller has not passed T1 }
     AcceptedFundingLink:
@@ -7954,13 +7956,13 @@ components:
       properties:
         linkId: { type: string, format: uuid }
         role: { type: string, enum: [member, funder], description: The caller's side of the link }
-        otherName: { type: string, description: The other party's display name, absent when unset }
+        otherName: { type: string, description: "The other party's display name, absent when unset" }
     FundingLinkSide:
       type: object
       required: [linkId, since]
       properties:
         linkId: { type: string, format: uuid }
-        name: { type: string, description: The other party's display name, absent when unset }
+        name: { type: string, description: "The other party's display name, absent when unset" }
         since: { type: string, format: date-time }
     FundingLinks:
       type: object
@@ -8166,7 +8168,7 @@ components:
         checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: "The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider" }
         blocking: { type: array, items: { type: string }, description: What an approval would be refused for today; empty when it is supported }
         pendingApproval: { $ref: "#/components/schemas/ApprovalRequest" }
-        proposedByMe: { type: boolean, description: With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) }
+        proposedByMe: { type: boolean, description: "With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926)" }
     CreditLimit:
       type: object
       required: [currency, limit]
@@ -8187,7 +8189,7 @@ components:
         note: { type: string, description: Staff-entered text }
         status: { type: string, enum: [pending, posted, rejected] }
         approvals: { type: integer, minimum: 0 }
-        recordedByMe: { type: boolean, description: True for the recorder, who cannot approve it }
+        recordedByMe: { type: boolean, description: "True for the recorder, who cannot approve it" }
         createdAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
         journalId: { type: string, format: uuid }
@@ -8284,8 +8286,8 @@ components:
       required: [partyId, displayName, phoneMasked, status, locale, mode, createdAt]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: Roster name when known, otherwise "Member •••• 4567" }
-        phoneMasked: { type: string, description: Last four digits only, e.g. "•••• 4567" }
+        displayName: { type: string, description: 'Roster name when known, otherwise "Member •••• 4567"' }
+        phoneMasked: { type: string, description: 'Last four digits only, e.g. "•••• 4567"' }
         status: { type: string, enum: [pending, active, restricted, closed] }
         locale: { type: string, enum: [en, he] }
         mode: { type: string, enum: [member, funder, both] }
@@ -8303,7 +8305,7 @@ components:
               required: [status]
               properties:
                 status: { type: string, enum: [none, pending, verified, rejected] }
-                tier: { type: string, enum: [T1, T2], description: The highest approved tier, present when verified }
+                tier: { type: string, enum: [T1, T2], description: "The highest approved tier, present when verified" }
                 provider: { type: string }
                 checkedAt: { type: string, format: date-time }
             memberships:
@@ -8417,10 +8419,10 @@ components:
         partyId: { type: string, format: uuid }
         channel: { type: string, enum: [app, email, phone, bank, regulator] }
         category: { type: string }
-        summary: { type: string, description: Member text; render, never interpret }
+        summary: { type: string, description: "Member text; render, never interpret" }
         status: { type: string, enum: [open, acknowledged, resolved, withdrawn] }
         openedAt: { type: string, format: date-time, description: Both SLA clocks start here }
-        loggedBy: { type: string, description: Staff subject, or "member" when filed from the app }
+        loggedBy: { type: string, description: Staff subject }
         acknowledgedAt: { type: string, format: date-time }
         acknowledgedBy: { type: string }
         resolvedAt: { type: string, format: date-time }
@@ -8439,7 +8441,7 @@ components:
         severity: { type: string, enum: [low, medium, high, critical] }
         status: { type: string, enum: [open, investigating, resolved, dismissed] }
         summary: { type: string, description: One line built from the payload's own fields }
-        payload: { type: object, additionalProperties: true, description: What opened the case, as the job wrote it; may quote a remitter's text, which is data }
+        payload: { type: object, additionalProperties: true, description: "What opened the case, as the job wrote it; may quote a remitter's text, which is data" }
         openedAt: { type: string, format: date-time }
         version: { type: string, pattern: "^[0-9a-f]{32}$", description: "Opaque; changes whenever the payload or the opening time changes, and only then" }
         assignedTo: { type: string, description: The staff subject working it }
@@ -8708,7 +8710,7 @@ components:
       type: object
       properties:
         options: { type: object, description: Passkey registration options }
-        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        sessionSecret: { type: string, description: "Shown once, in the answer that creates the session" }
         session: { $ref: "#/components/schemas/StaffSession" }
     StaffSignInRequest:
       type: object
@@ -8720,8 +8722,8 @@ components:
     StaffSignInResult:
       type: object
       properties:
-        options: { type: object, description: Passkey authentication options (discoverable credential, empty allow-list) }
-        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        options: { type: object, description: "Passkey authentication options (discoverable credential, empty allow-list)" }
+        sessionSecret: { type: string, description: "Shown once, in the answer that creates the session" }
         session: { $ref: "#/components/schemas/StaffSession" }
     StaffSession:
       type: object
@@ -8760,7 +8762,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        nickname: { type: string, minLength: 1, maxLength: 60, description: A name for the new passkey, taken from the call that carries `response` }
+        nickname: { type: string, minLength: 1, maxLength: 60, description: "A name for the new passkey, taken from the call that carries `response`" }
         response: { type: object, description: The authenticator's registration response; omit to receive options }
     StaffPasskeyAddResult:
       type: object
@@ -8947,7 +8949,7 @@ components:
       required: [url, state, expiresAt]
       properties:
         url: { type: string, format: uri, description: Where to send the browser (the IdP's authorize URL) }
-        state: { type: string, minLength: 43, description: One-time and opaque, at least 256 bits; the IdP echoes it to the callback }
+        state: { type: string, minLength: 43, description: "One-time and opaque, at least 256 bits; the IdP echoes it to the callback" }
         expiresAt: { type: string, format: date-time }
     StaffSsoExchangeRequest:
       type: object
@@ -9041,8 +9043,9 @@ components:
         endpointId: { type: string }
         url: { type: string }
         eventTypes: { type: array, items: { $ref: "#/components/schemas/WebhookEventType" } }
-        secret: { type: string, description: "Standard Webhooks signing secret, shown only in this response." }
+        secret: { type: string, description: "Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key, holds it." }
         previousSecretValidUntil: { type: string, format: date-time }
+        rotatedAt: { type: string, format: date-time, description: "When the rotation that made this secret happened; in the answer of a rotation only." }
     WebhookAttempt:
       type: object
       required: [attemptId, messageId, endpointId, attemptNumber, status, at]
@@ -9127,11 +9130,11 @@ components:
               date: { type: string, format: date }
               journalId: { type: string, format: uuid }
               kind: { type: string }
-              description: { type: string, description: Text people typed, or the kind in words }
+              description: { type: string, description: "Text people typed, or the kind in words" }
               amount: { $ref: "#/components/schemas/Money" }
               balance: { $ref: "#/components/schemas/Money" }
         closing: { $ref: "#/components/schemas/Money" }
-        reserved: { $ref: "#/components/schemas/Money", description: Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available }
+        reserved: { $ref: "#/components/schemas/Money", description: "Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available" }
     InstitutionStudent:
       type: object
       required: [member, allowances, fees]
@@ -9250,9 +9253,9 @@ components:
             invited: { type: integer, minimum: 0 }
             verified: { type: integer, minimum: 0 }
             active: { type: integer, minimum: 0 }
-        balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: What the institution owns per currency, the master account plus its payout reserve (T-0555) }
-        available: { type: array, items: { $ref: "#/components/schemas/Money" }, description: The master account per currency, what payouts, allowances and credit headroom can use }
-        reserved: { type: array, items: { $ref: "#/components/schemas/Money" }, description: The payout reserve per currency, set aside for payouts waiting on their approver }
+        balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "What the institution owns per currency, the master account plus its payout reserve (T-0555)" }
+        available: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "The master account per currency, what payouts, allowances and credit headroom can use" }
+        reserved: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "The payout reserve per currency, set aside for payouts waiting on their approver" }
         upcomingRuns:
           type: array
           maxItems: 3
@@ -9261,11 +9264,11 @@ components:
             required: [scheduleId, name, date, amount, memberCount]
             properties:
               scheduleId: { type: string, format: uuid }
-              name: { type: string, description: The schedule's name, as staff wrote it }
+              name: { type: string, description: "The schedule's name, as staff wrote it" }
               date: { type: string, format: date }
               amount: { $ref: "#/components/schemas/Money" }
               memberCount: { type: integer, minimum: 0 }
-        feesDue: { type: array, items: { $ref: "#/components/schemas/Money" }, description: Fee items still due, per currency }
+        feesDue: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "Fee items still due, per currency" }
     InstitutionApplicationRequest:
       type: object
       required: [legalName, market, registrationNumber, address]
@@ -9292,7 +9295,7 @@ components:
         registrationNumber: { type: string }
         address: { $ref: "#/components/schemas/ApplicationAddress" }
         status: { type: string, enum: [draft, submitted, needs_more_info, approved_with_limits, approved, rejected] }
-        editable: { type: boolean, description: A draft, or sent back for more information }
+        editable: { type: boolean, description: "A draft, or sent back for more information" }
         signatories:
           type: array
           items:
@@ -9663,15 +9666,15 @@ components:
         holdUntil: { type: string, format: date }
         clientSecret: { type: string }
         action: { $ref: "#/components/schemas/LoadAction", description: Present while state is requires_action and the payer must finish on the payment page }
-        credited: { $ref: "#/components/schemas/Money", description: What the purse receives when the load converts into the other currency, after the purse owner's plan markup }
+        credited: { $ref: "#/components/schemas/Money", description: "What the purse receives when the load converts into the other currency, after the purse owner's plan markup" }
         rateVersion: { type: integer, description: The club rate version the load converted at }
     TransferPreview:
       type: object
       required: [amount, received]
       properties:
         amount: { $ref: "#/components/schemas/Money", description: What leaves the sender's purse }
-        received: { $ref: "#/components/schemas/Money", description: What lands in the recipient's purse, after their plan fee when it converts }
-        rate: { type: string, description: The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts }
+        received: { $ref: "#/components/schemas/Money", description: "What lands in the recipient's purse, after their plan fee when it converts" }
+        rate: { type: string, description: "The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts" }
         rateVersion: { type: integer, minimum: 1, description: The club rate version it was priced from }
     TransferRequest:
       type: object
@@ -9690,7 +9693,7 @@ components:
       additionalProperties: false
       properties:
         category: { $ref: "#/components/schemas/RecipientCategory" }
-        israelConnection: { type: string, maxLength: 280, description: One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters }
+        israelConnection: { type: string, maxLength: 280, description: "One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters" }
         recipientName: { type: string, maxLength: 80, description: "T-1184 (REQ-PAY-010). The recipient's name as the sender writes it: plain text, at most 80 code points after NFC and trim, no control, bidi or zero-width characters. Required on a send while `phase1.sendWizard` and `phase1.recipientContext` are both on; accepted and ignored otherwise. Sealed at rest, never logged." }
         qualificationBasis:
           type: string
@@ -9730,7 +9733,7 @@ components:
       properties:
         payerPartyId: { type: string, format: uuid }
         amount: { $ref: "#/components/schemas/Money" }
-        note: { type: string, maxLength: 140, description: Member text; rendered, never interpreted }
+        note: { type: string, maxLength: 140, description: "Member text; rendered, never interpreted" }
     SplitCreate:
       type: object
       required: [total, participants]
@@ -9845,7 +9848,7 @@ components:
           required: [title, body, since]
           properties:
             title: { type: string }
-            body: { type: string, description: Plain text, shown as written; never a link }
+            body: { type: string, description: "Plain text, shown as written; never a link" }
             since: { type: string, format: date-time }
     AgentTokenResponse:
       type: object
@@ -9889,7 +9892,7 @@ components:
       type: object
       required: [redirect]
       properties:
-        redirect: { type: string, format: uri, description: The client's redirect URI with code or error, state and iss }
+        redirect: { type: string, format: uri, description: "The client's redirect URI with code or error, state and iss" }
     AuthorizationServerMetadata:
       type: object
       required: [issuer, authorization_endpoint, token_endpoint, jwks_uri, response_types_supported, grant_types_supported, code_challenge_methods_supported]
@@ -9909,7 +9912,7 @@ components:
       required: [partyId, canReceive]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        displayName: { type: string, description: "The first name and last initial the recipient set; absent when they set none. Member text, shown as text." }
         canReceive: { type: boolean, description: False until the recipient has passed T1 verification }
     PerDiemSend:
       type: object
@@ -9944,7 +9947,7 @@ components:
       required: [partyId]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        displayName: { type: string, description: "The first name and last initial the recipient set; absent when they set none. Member text, shown as text." }
     RecipientInvite:
       type: object
       required: [id, status, createdAt, expiresAt]
@@ -9966,7 +9969,7 @@ components:
           required: [partyId, canReceive]
           properties:
             partyId: { type: string, format: uuid, description: Pass as toPartyId to POST /transfers }
-            displayName: { type: string, description: The first name and last initial they set; member text, shown as text }
+            displayName: { type: string, description: "The first name and last initial they set; member text, shown as text" }
             canReceive: { type: boolean }
     RequestLink:
       type: object
@@ -9976,8 +9979,8 @@ components:
         id: { type: string, format: uuid }
         status: { type: string, enum: [open, claimed, cancelled, expired], description: "open: waiting to be claimed; claimed: someone took it and `requestId` is the ordinary request; cancelled: the requester withdrew it; expired: 14 days passed" }
         amount: { $ref: "#/components/schemas/Money" }
-        note: { type: string, description: Untrusted member text, shown as text }
-        requestId: { type: string, format: uuid, description: The ordinary payment request, once claimed }
+        note: { type: string, description: "Untrusted member text, shown as text" }
+        requestId: { type: string, format: uuid, description: "The ordinary payment request, once claimed" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
     RequestLinkCreated:
@@ -10036,8 +10039,8 @@ components:
       required: [signUps, verified, firstTransfer]
       properties:
         signUps: { type: integer, minimum: 0, description: New members who signed up carrying the code }
-        verified: { type: integer, minimum: 0, description: Of those, how many hold an approved T1 identity check or higher }
-        firstTransfer: { type: integer, minimum: 0, description: Of those, how many have a settled person-to-person send of their own }
+        verified: { type: integer, minimum: 0, description: "Of those, how many hold an approved T1 identity check or higher" }
+        firstTransfer: { type: integer, minimum: 0, description: "Of those, how many have a settled person-to-person send of their own" }
     MyReferral:
       description: The caller's active code (null until made) and the counts across every code they have had
       allOf:
@@ -10142,7 +10145,7 @@ components:
         id: { type: string, format: uuid }
         pair: { type: string, enum: ["USD/ILS"] }
         version: { type: integer, minimum: 1 }
-        mid: { type: string, description: ILS per one USD, six decimal places; a display string, money never flows through it }
+        mid: { type: string, description: "ILS per one USD, six decimal places; a display string, money never flows through it" }
         source: { type: string, enum: [port, manual] }
         status: { type: string, enum: [proposed, active, superseded, rejected] }
         validFrom: { type: string, format: date-time }
@@ -10560,9 +10563,9 @@ components:
       type: object
       required: [institutionName, memberName, status]
       properties:
-        institutionName: { type: string, description: Institution text, shown as text }
-        memberName: { type: string, description: The name on the roster row this invite is for. Institution text, shown as text. }
-        programme: { type: string, description: The roster row's programme, when the roster has one }
+        institutionName: { type: string, description: "Institution text, shown as text" }
+        memberName: { type: string, description: "The name on the roster row this invite is for. Institution text, shown as text." }
+        programme: { type: string, description: "The roster row's programme, when the roster has one" }
         status: { type: string, enum: [open, expired, accepted] }
     InviteAcceptance:
       type: object
@@ -10703,7 +10706,7 @@ components:
         description: { type: string, description: Staff-entered text }
         amount: { $ref: "#/components/schemas/Money" }
         dueDate: { type: string, format: date }
-        memberCount: { type: integer, minimum: 1, description: Fee items made, one per member }
+        memberCount: { type: integer, minimum: 1, description: "Fee items made, one per member" }
         total: { $ref: "#/components/schemas/Money" }
     FeeItem:
       type: object
@@ -10790,8 +10793,8 @@ components:
         id: { type: string, format: uuid }
         state: { type: string, enum: [created, requires_action, processing, on_hold, settled, failed] }
         amount: { $ref: "#/components/schemas/Money" }
-        holdUntil: { type: string, format: date, description: While on hold, the day the money becomes the institution's to spend }
-        failureCode: { type: string, description: Why it failed, such as an ACH return during the hold }
+        holdUntil: { type: string, format: date, description: "While on hold, the day the money becomes the institution's to spend" }
+        failureCode: { type: string, description: "Why it failed, such as an ACH return during the hold" }
         createdAt: { type: string, format: date-time }
     InstitutionPayoutRequest:
       type: object
@@ -10858,11 +10861,11 @@ components:
             ibanLast4: { type: string }
         reference: { type: string, description: Staff-entered text }
         createdAt: { type: string, format: date-time }
-        coolOffEndsAt: { type: string, format: date-time, description: Set while a new payee over ₪2,000 cools off }
+        coolOffEndsAt: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
         requestedBy: { $ref: "#/components/schemas/StaffName" }
         approvedBy: { type: array, items: { $ref: "#/components/schemas/StaffName" } }
         requiredApprovals: { type: integer, minimum: 0, description: "Approvals the payout needs: 1, or 2 above ₪5,000. Known from the request, through any cool-off (T-0628)" }
-        requestedByMe: { type: boolean, description: True for the payout's requester, who cannot approve it }
+        requestedByMe: { type: boolean, description: "True for the payout's requester, who cannot approve it" }
         failureCode: { type: string }
     AgentGrant:
       type: object
@@ -10937,7 +10940,7 @@ components:
           required: [partyId]
           properties:
             partyId: { type: string, format: uuid }
-            phoneMasked: { type: string, description: The last four digits of their phone, for example "•••• 0101" }
+            phoneMasked: { type: string, description: 'The last four digits of their phone, for example "•••• 0101"' }
         assistant:
           type: object
           required: [grantId]
@@ -10971,8 +10974,8 @@ components:
           properties:
             clientName: { type: string, description: The assistant's name as its client registration gives it }
             note: { type: string, description: The assistant's note on a send }
-            recipientName: { type: string, description: The recipient's name from an institution roster, when there is one }
-            merchantName: { type: string, description: The merchant on a card purchase, as the card processor sent it }
+            recipientName: { type: string, description: "The recipient's name from an institution roster, when there is one" }
+            merchantName: { type: string, description: "The merchant on a card purchase, as the card processor sent it" }
     MemberIntentPage:
       type: object
       required: [items]
