@@ -1,3 +1,4 @@
-h1:FMkzK4SkHnbz+URbn40zjCtXxPqEEh7EGfWNSoZjHn8=
+h1:jQYI67z66JaFMScfRc8UJ3XLkkG5k4apzL7EKO1Y5p0=
 0001_init.sql h1:w8ZY7K3cMrh9JI1EMeGtOwBqHqMuU8+5Wawo3XQNL3Y=
 0002_authorization.sql h1:y+OiRD7Z2A+HnQ1dx7LgwP4y9S7VQAxf1BBZZwXdXM4=
+0003_one_active_grant.sql h1:q6KTOcX+ILvXvilZPQwZk2KIUhzE2/Lcd1CIDWQUS2Y=

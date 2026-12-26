@@ -1577,10 +1577,13 @@ describe('T-1261: erasure survives a crash and an audit failure', () => {
 
 // T-1865 (REQ-AGT-008): closing an account ends its assistants.
 describe('TST-AGT-008: closing revokes the member\'s active grants (T-1865)', () => {
-  const CLIENT = 'https://assistant.example/oauth/client.json';
+  /** Two assistants: a member has one active grant for each (T-2251). */
+  const CLIENTS = ['https://assistant.example/oauth/client.json', 'https://second.example/oauth/client.json'];
   async function grants(partyId: string): Promise<void> {
-    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now()) on conflict do nothing`, [CLIENT]);
-    for (let i = 0; i < 2; i += 1) await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [uuidv7(), CLIENT, partyId, ['balances:read'], NOW]);
+    for (const client of CLIENTS) {
+      await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now()) on conflict do nothing`, [client]);
+      await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [uuidv7(), client, partyId, ['balances:read'], NOW]);
+    }
   }
   const read = async (partyId: string) => (await db.query<{ status: string; revoked_at: string | Date | null }>('select status, revoked_at from agent.grant where party_id = $1 order by id', [partyId])).rows.map((r) => [r.status, r.revoked_at === null ? null : new Date(r.revoked_at).toISOString()]);
   const markers = async (partyId: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ops.workflow_marker where kind = 'account_closed_grants' and subject_id = $1`, [partyId])).rows[0]!.n;

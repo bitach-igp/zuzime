@@ -69,6 +69,13 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => db.close());
 
+/** One more active grant of the member's, each to an assistant of its own: a member has one active grant for each (T-2251). */
+async function grantOfOwnAssistant(id: string): Promise<void> {
+  const clientId = `https://a.example/c/${id}`;
+  await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'A', '{}', now())`, [clientId]);
+  await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [id, clientId, principal.partyId, ['p2p:propose']]);
+}
+
 async function freshStepUp(): Promise<string> {
   const { options } = await app.services.stepUp.start(principal);
   return (await app.services.stepUp.complete(principal, await device.authenticate(options))).stepUpToken;
@@ -151,7 +158,7 @@ describe('IntentService (REQ-AGT-006)', () => {
 
   it('a revoked grant blocks approval of its money intents; a recovery hold blocks P2P (REQ-AUTH-003)', async () => {
     const g2 = uuidv7();
-    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, $3, 'active', now())`, [g2, principal.partyId, ['p2p:propose']]);
+    await grantOfOwnAssistant(g2);
     const i = await intents.propose({ grantId: g2, partyId: principal.partyId, kind: 'p2p', payload: { toPartyId: uuidv7(), amount: { minor: '1', currency: 'ILS' } } }, clock.now());
     await db.query(`update agent.grant set status = 'revoked' where id = $1`, [g2]);
     await expect(intents.approve(approveReq(await freshStepUp()), i.id, 'k')).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
@@ -1026,7 +1033,7 @@ describe('the end of a grant and its proposals (T-2172, TST-AGT-001, TST-AGT-006
   });
   async function newGrant(): Promise<string> {
     const id = uuidv7();
-    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, $3, 'active', now())`, [id, principal.partyId, ['p2p:propose']]);
+    await grantOfOwnAssistant(id);
     return id;
   }
   const end = (id: string) => revokeGrant(db, app.services.audit, { grantId: id, partyId: principal.partyId, by: { partyId: principal.partyId, role: 'member' }, reason: 'member revoked the assistant' }, clock.now());
