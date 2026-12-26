@@ -1505,7 +1505,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2220](T-2220.md) | BIL | A paid invoice counts once, and only the payment that settles the last failure restores a membership (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-26 (#1646). |
 | [T-2222](T-2222.md) | INS | An institution's withdrawal or bank pull with no answer is said as not confirmed, and pressing again is the same request (reviewer-money) | REQ-PO-001, REQ-INS-009 | BUILT 2026-12-26 (#1644). |
 | [T-2225](T-2225.md) | MKT | An add-on order is not made at a higher price than the one it was asked at (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-26 (#1645). |
-| [T-2234](T-2234.md) | AGT | The spending summary counts a card payment that was claimed after its hold was corrected (reviewer-money) | REQ-AGT-007, REQ-WAL-008 | READY 2026-12-26 (build-ready). |
+| [T-2234](T-2234.md) | AGT | The spending summary counts a card payment that was claimed after its hold was corrected (reviewer-money) | REQ-AGT-007, REQ-WAL-008 | BUILT 2026-12-26 (#1662). |
 | [T-2226](T-2226.md) | ESIM | The eSIM checkout sends the price it shows, and a higher one is read before it is paid (after T-2225; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-26 (#1656). |
 | [T-2253](T-2253.md) | AUTH | The console's sign-in callback carries the browser's address (reviewer-money) | REQ-AUTH-008 | BUILT 2026-12-26 (#1657). |
 | [T-2221](T-2221.md) | ADM | The console names each answer to the resolution of an unanswered membership request (reviewer-money) | REQ-BIL-002, REQ-ADM-005 | BUILT 2026-12-26 (#1658). |
