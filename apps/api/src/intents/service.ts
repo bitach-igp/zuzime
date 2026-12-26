@@ -8,7 +8,7 @@
 // A card proposal (unfreeze, daily limit) names its card when proposed and is applied by CardService as the
 // approving member, so the funder's locks hold; once approved it is not applied again. Carrying anything out
 // needs the grant active and its client not blocked, except a card purchase, which has no grant row.
-// A refusal leaves the intent pending. A send that ended failed with nothing posted is refused with its stored code and
+// A refusal leaves the intent pending under an active grant. A send that ended failed with nothing posted is refused with its stored code and
 // `reason: send_ended` on every approval (T-2107): the key is fixed, so that proposal cannot send.
 // Expiry (T-1010): past 24 h a pending intent is hidden, refused and swept to expired, unless its money already
 // started under its key (an approval that crashed before its status write): that one is the member's approval,
@@ -22,6 +22,8 @@
 // being applied holds the intent for CARD_CHANGE_WINDOW_MS at most. The request that comes second answers
 // IDEMPOTENCY_CONFLICT and changes nothing.
 // The end of a grant declines its pending proposals by the same rule as a member's decline (`oauth/grants.ts`, T-2172).
+// A proposal waits for the member only while its assistant is connected (T-2252): it is written under an active grant's row, and an
+// approval that finds the grant ended, or is refused and then finds it ended, declines it by that rule.
 import { createHash } from 'node:crypto';
 import { DomainError, ERROR_CODES, fromWire, isUuidShape, toWire, uuidv7, type ErrorCode, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
@@ -216,7 +218,12 @@ export class IntentService {
     }
     const payload = input.kind === 'limit_change' ? await this.cardProposal(input.partyId, input.payload) : input.payload;
     const id = uuidv7(now);
-    await this.db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, $4, $5, 'pending', $6)`, [id, input.grantId, input.partyId, input.kind, JSON.stringify(payload), new Date(now.getTime() + INTENT_TTL_MS)]);
+    // The grant's row is shared until the proposal commits: its end comes first and refuses this, or after and declines the row.
+    await this.db.transaction(async (tx) => {
+      const grant = await tx.query(`select 1 from agent.grant where id = $1 and status = 'active' for share`, [input.grantId]);
+      if (!grant.rows[0]) throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed');
+      await tx.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, $4, $5, 'pending', $6)`, [id, input.grantId, input.partyId, input.kind, JSON.stringify(payload), new Date(now.getTime() + INTENT_TTL_MS)]);
+    });
     const intent = (await this.get(id))!;
     await this.notify(input.partyId, intent);
     return intent;
@@ -243,24 +250,29 @@ export class IntentService {
         throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
       }
       if (intent.kind === 'p2p') assertNotRestricted(principal, 'p2p_send', req.now);
-      if (!isCardPurchase(intent)) await this.grantAllows(intent);
+      if (!isCardPurchase(intent)) await this.grantAllows(intent, req.now);
     }
     const choice = intent.kind === 'load' ? loadChoice(req.body) : undefined;
     // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
     if (isCardChange(intent) && !(await this.applyCardChange(intent, principal, idempotencyKey, req.now))) return { intent: (await this.get(intentId))! };
     // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
-    const executed = await this.execute(intent, choice, req.now).then(
-      async (done) => {
-        await this.refuseEndedSend(intent);
-        return done;
-      },
-      async (e: unknown) => {
-        // A decline or an expiry that came first: the answer is the intent's state.
-        await this.refuseClosed(intentId);
-        await this.refuseEndedSend(intent, e);
-        throw e;
-      },
-    );
+    const executed = await this.execute(intent, choice, req.now)
+      .then(
+        async (done) => {
+          await this.refuseEndedSend(intent);
+          return done;
+        },
+        async (e: unknown) => {
+          // A decline or an expiry that came first: the answer is the intent's state.
+          await this.refuseClosed(intentId);
+          await this.refuseEndedSend(intent, e);
+          throw e;
+        },
+      )
+      .catch(async (refusal: unknown) => {
+        await this.declineEnded(intent, req.now);
+        throw refusal;
+      });
     await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, applying_until = null, payload = payload || $4::jsonb where id = $1 and status = 'pending'`, [intentId, decidedAt, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
     await this.refuseClosed(intentId);
     return { intent: (await this.get(intentId))!, ...executed };
@@ -490,7 +502,8 @@ export class IntentService {
 
   /**
    * Applies a card change while holding the intent against a decline and an expiry. False when another approval
-   * has finished it meanwhile: the change is then not applied again. A refused change gives the intent back.
+   * has finished it meanwhile: the change is then not applied again. A refused change gives the intent back, or
+   * declines it when the grant has ended.
    */
   private async applyCardChange(intent: PendingIntent, principal: Principal, idempotencyKey: string, now: Date): Promise<boolean> {
     const until = new Date(now.getTime() + CARD_CHANGE_WINDOW_MS);
@@ -504,6 +517,7 @@ export class IntentService {
       await this.changeCard(intent, principal, idempotencyKey, now);
     } catch (e) {
       await this.db.query('update agent.pending_intent set applying_until = null where id = $1 and applying_until = $2', [intent.id, until]);
+      await this.declineEnded(intent, now);
       throw e;
     }
     return true;
@@ -518,12 +532,26 @@ export class IntentService {
     else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
   }
 
-  private async grantAllows(intent: PendingIntent): Promise<void> {
+  private async grantAllows(intent: PendingIntent, now: Date): Promise<void> {
     const g = await this.db.query<{ status: string; client_status: string }>('select g.status, c.status as client_status from agent.grant g join agent.client c on c.client_id = g.client_id where g.id = $1', [intent.grantId]);
     if (g.rows[0]?.status === 'active' && g.rows[0].client_status === 'active') return;
     // An end that came since this approval read the proposal declined it: the answer is the proposal's state.
     await this.refuseClosed(intent.id);
+    await this.declineEnded(intent, now);
     throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed; the intent cannot be approved');
+  }
+
+  /**
+   * Declines a pending proposal whose grant has ended, by the rule of a decline (`closeIntents`): one that rule keeps is left to be
+   * finished. The grant's status alone says it ended; a card purchase names no grant row, so none is touched.
+   */
+  private async declineEnded(intent: PendingIntent, now: Date): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const held = await tx.query<{ id: string }>('select id from agent.pending_intent where id = $1 for update', [intent.id]);
+      // Read behind the row's lock: an end that holds the row to decline has committed by now, so this sees it.
+      const ended = await tx.query(`select 1 from agent.grant where id = $1 and status <> 'active'`, [intent.grantId]);
+      if (ended.rows[0]) await closeIntents(tx, held.rows.map((i) => i.id), now);
+    });
   }
 
   /**

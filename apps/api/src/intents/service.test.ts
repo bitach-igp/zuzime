@@ -1148,6 +1148,81 @@ describe('the end of a grant and its proposals (T-2172, TST-AGT-001, TST-AGT-006
     expect((await approve(intent.id)).intent.status).toBe('approved');
   });
 
+  describe('a proposal waits for the member only while its assistant is connected (T-2252, TST-AGT-001, TST-AGT-006, TST-AGT-008)', () => {
+    const statusOf = async (id: string) => (await intents.get(id))!.status;
+    const listed = async () => (await intents.listForMember(principal.partyId, 'pending', clock.now(), 200)).map((x) => x.id);
+    /** Ends the grant's row alone, so its proposals are still pending. */
+    const revokeRow = (id: string) => db.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1`, [id, clock.now()]);
+
+    it('a proposal under an ended grant is refused: no row and no notice', async () => {
+      const g = await newGrant();
+      await end(g);
+      const notices = notified.length;
+      await expect(sendOf(g)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      expect((await db.query('select 1 from agent.pending_intent where grant_id = $1', [g])).rows).toEqual([]);
+      expect(notified).toHaveLength(notices);
+    });
+
+    /** The send as a refusal under the wallet lock leaves it, `meanwhile` happening while its transfer is under way. */
+    const refusedSend = (answer: 'thrown' | 'returned', meanwhile: () => Promise<unknown>) =>
+      services({
+        p2p: {
+          send: async (fromPartyId, _body, key, now) => {
+            const t = await app.services.transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId, toPartyId: to, amount: money(100n, 'ILS') }, now);
+            await meanwhile();
+            const failed = await app.services.transfers.apply(t.id, 'fail', now, { failureCode: 'INSUFFICIENT_FUNDS' });
+            if (answer === 'thrown') throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this transfer');
+            return failed as never;
+          },
+        },
+      });
+
+    it.each(['thrown', 'returned'] as const)('a send refused for its balance (%s) after the grant ended answers the refusal, and the proposal is declined', async (answer) => {
+      const g = await newGrant();
+      const i = await sendOf(g);
+      const svc = refusedSend(answer, () => end(g));
+      await expect(approve(i.id, svc)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', extra: { reason: 'send_ended' } });
+      expect(await intents.getForMember(principal.partyId, i.id, clock.now())).toMatchObject({ status: 'rejected', decidedAt: clock.now().toISOString() });
+      expect(await listed()).not.toContain(i.id);
+      expect(await journals(settleKey(intentKey(i.id)))).toBe(0);
+    });
+
+    it('the same refusal under an active grant leaves the proposal pending', async () => {
+      const i = await sendOf(await newGrant());
+      await expect(approve(i.id, refusedSend('thrown', async () => undefined))).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', extra: { reason: 'send_ended' } });
+      expect(await statusOf(i.id)).toBe('pending');
+      expect(await listed()).toContain(i.id);
+    });
+
+    it('a send whose money started stays the member\'s approval, though its answer was lost after the grant ended', async () => {
+      const g = await newGrant();
+      const i = await sendOf(g);
+      const svc = services({
+        p2p: {
+          send: async (...a) => {
+            await app.services.p2p.send(...a);
+            await end(g);
+            throw new Error('answer lost');
+          },
+        },
+      });
+      await expect(approve(i.id, svc)).rejects.toThrow('answer lost');
+      expect(await statusOf(i.id)).toBe('pending');
+      expect((await approve(i.id)).intent).toMatchObject({ status: 'approved', decidedBy: principal.partyId });
+      expect(await journals(settleKey(intentKey(i.id)))).toBe(1);
+    });
+
+    it('an approval that finds the grant ended declines the proposal and answers AGENT_NOT_ALLOWED', async () => {
+      const g = await newGrant();
+      const i = await sendOf(g);
+      await revokeRow(g);
+      await expect(approve(i.id)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+      expect(await statusOf(i.id)).toBe('rejected');
+      expect(await listed()).not.toContain(i.id);
+      expect(await app.services.transfers.byKey(intentKey(i.id))).toBeUndefined();
+    });
+  });
+
   it('the member\'s list and a grant\'s pending proposals each have an index', async () => {
     const r = await db.query<{ indexdef: string }>(`select indexdef from pg_indexes where schemaname = 'agent' and tablename = 'pending_intent' order by indexname`);
     expect(r.rows.map((x) => x.indexdef)).toEqual(

@@ -174,6 +174,26 @@ describe('/mcp specifics', () => {
     expect(await answer()).toMatchObject({ status: 200, body: { data: { id: cardId, status: 'active', last4: '7391' } } });
   });
 
+  it('a proposal whose grant ended after the token check answers as every AGENT_NOT_ALLOWED does, and the call is recorded (TST-AGT-006, TST-AGT-008, T-2252)', async () => {
+    const g = uuidv7();
+    const client = await grantOfOwnAssistant(g, ['p2p:propose']);
+    const ending = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, (at) => {
+      const ctx = toolContext(at);
+      return {
+        ...ctx,
+        proposeIntent: async (...a) => {
+          await db.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1`, [g, at]);
+          return ctx.proposeIntent(...a);
+        },
+      };
+    });
+    const token = await tokenFor(['p2p:propose'], { grantId: g, client });
+    const r = await ending.call(`Bearer ${token}`, { name: 'propose_p2p', arguments: { toPartyId: uuidv7(), amount: { minor: '100', currency: 'ILS' } } }, { now });
+    expect(r).toMatchObject({ status: 403, body: { error: 'insufficient_scope', scope: 'p2p:propose' } });
+    expect((await db.query('select tool, status from agent.call where grant_id = $1', [g])).rows).toEqual([{ tool: 'propose_p2p', status: 403 }]);
+    expect((await db.query('select 1 from agent.pending_intent where grant_id = $1', [g])).rows).toEqual([]);
+  });
+
   it('revoking the grant makes the next call 401 (TST-AGT-008)', async () => {
     const g = uuidv7();
     const client = await grantOfOwnAssistant(g, ['balances:read']);
