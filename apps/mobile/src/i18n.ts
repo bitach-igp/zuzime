@@ -363,6 +363,7 @@ const en = {
   'card.title': 'Your card',
   'card.onlyClosed.title': 'You have no open card',
   'card.onlyClosed.body': 'Your card is closed. If you need a new one, see Help.',
+  'card.onlyClosed.replace.body': 'Your card is closed. You can order a replacement.',
   'card.none.title': 'No card yet',
   'card.none.body': 'Verify your identity and your virtual card is issued within a minute.',
   'card.none.action': 'Verify identity',
@@ -2086,6 +2087,7 @@ const he: Record<CopyKey, string> = {
   'card.onlyClosed.title': 'אין לכם כרטיס פתוח',
   // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
   'card.onlyClosed.body': 'הכרטיס שלכם סגור. אם אתם צריכים כרטיס חדש, פנו לעזרה.',
+  'card.onlyClosed.replace.body': 'הכרטיס שלכם סגור. תוכלו להזמין כרטיס חלופי.',
   'card.none.title': 'אין כרטיס עדיין',
   'card.none.body': 'אמתו את הזהות והכרטיס הווירטואלי מונפק בתוך דקה.',
   'card.none.action': 'אימות זהות',
