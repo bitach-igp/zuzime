@@ -452,11 +452,48 @@ describe('T-2160: the billing events of one membership are applied in the order 
     await ended('evt_r3_ended', sub, 4);
     expect(await job.run()).toMatchObject({ applied: 2, failed: [] });
     expect((await memberships.get(m.id))!.status).toBe('cancelled');
+    expect(noticesFor(m.id).filter((n) => n.template === 'billing.paused')).toHaveLength(0);
     const told = noticesFor(m.id).length;
     await deliver(failedAt('evt_r3_late', sub, 'in_r3_next', 5));
     expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
     expect((await memberships.get(m.id))!.status).toBe('cancelled');
     expect(noticesFor(m.id)).toHaveLength(told);
+  });
+
+  const counted = async (membershipId: string) =>
+    (await db.query<{ n: number }>(`select count(*)::int as n from billing.entitlement_consumption where membership_id = $1 and key = 'invoice.paid'`, [membershipId])).rows[0]!.n;
+
+  it('TST-BIL-002 the payment of an older invoice that arrives after a newer failure was applied is counted, and the membership stays past due', async () => {
+    const { m, sub } = await membership();
+    await deliver(failedAt('evt_q1_a', sub, 'in_q1_a', 0));
+    await deliver(failedAt('evt_q1_b', sub, 'in_q1_b', 10));
+    await job.run();
+    const told = noticesFor(m.id).length;
+    await deliver(paidAt('evt_q1_a_paid', sub, 'in_q1_a', 20));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 2 });
+    expect(await counted(m.id)).toBe(1);
+    expect(noticesFor(m.id)).toHaveLength(told);
+    await deliver(paidAt('evt_q1_b_paid', sub, 'in_q1_b', 30));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    await running(sub, m.id);
+  });
+
+  it('TST-BIL-003 a stop between the count and the commit, then the event again and a second event of its invoice: one count', async () => {
+    const { m, sub } = await membership();
+    await deliver(failedAt('evt_q2_failed', sub, 'in_q2', 0));
+    await job.run();
+    await deliver(paidAt('evt_q2_paid', sub, 'in_q2', 10));
+    const boom = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    expect((await job.run()).failed).toHaveLength(1);
+    boom.mockRestore();
+    expect(await counted(m.id)).toBe(1);
+    restart();
+    // The invoice's other event carries the earlier time, so it is applied first.
+    await deliver(at('evt_q2_succeeded', 'invoice.payment_succeeded', 9, { ...(JSON.parse('{"amount_paid":4900}') as Record<string, unknown>), id: 'in_q2', object: 'invoice', subscription: sub, currency: 'usd' }));
+    expect(await job.run()).toMatchObject({ applied: 2, failed: [] });
+    expect(await counted(m.id)).toBe(1);
+    await running(sub, m.id);
   });
 
   it('a second run of failures in one process pauses collection again, and the payment after it resumes', async () => {
