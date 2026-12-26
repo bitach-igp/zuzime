@@ -1495,5 +1495,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2180](T-2180.md) | PLT | Each description in the API contract is read whole, and a rotated webhook secret says when it was made (reviewer) | REQ-NOT-002 | BUILT 2026-12-26 (#1641). |
 | [T-2165](T-2165.md) | ADM | The console has a page where finance ends a held payout (after T-2164; reviewer-money) | REQ-PO-002, REQ-ADM-002, REQ-ADM-005 | BUILT 2026-12-25 (#1639). |
 | [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | BUILT 2026-12-25 (#1640). |
-| [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | READY 2026-12-25 (build-ready). |
+| [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | BUILT 2026-12-26 (#1643). |
 | [T-2212](T-2212.md) | ADM | Staff forms keep what was typed when they are refused (after T-2203, T-2204; reviewer-money) | REQ-ADM-004, REQ-INS-008 | BUILT 2026-12-26 (#1642). |
