@@ -14,9 +14,10 @@
 //   again completes it.
 // - A grant, its approval and an accepted invite are refused for a closed account (T-2121), read under the person's
 //   lock. An acceptance in a caller's transaction reads it behind the account row the caller holds shared.
-// - Lock order of a grant's approval: the institution's admin lock (T-2120; here, not from the admin console), the
-//   person's lock, the grant's row, then the `org.staff` rows of its approvers and of the person, in ascending id
-//   (`approvals/standing.ts`), so two approvals that touch each other's people take turns; the audit chain's lock last.
+// - Lock order of a grant's approval: the institution's admin lock (T-2120; an approval from the admin console takes it
+//   too, for a role other than admin), the person's lock, the grant's row, then the `org.staff` rows of its approvers and
+//   of the person, in ascending id (`approvals/standing.ts`), so two approvals that touch each other's people take turns;
+//   the audit chain's lock last.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';

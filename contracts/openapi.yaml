@@ -2562,7 +2562,7 @@ paths:
     post:
       operationId: orderPhysicalCard
       summary: Order a physical card to a US or Israeli address
-      description: REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. Idempotent by key.
+      description: REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. Idempotent by key.
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
         required: true
@@ -2624,7 +2624,7 @@ paths:
     post:
       operationId: setCardStatus
       summary: Freeze, unfreeze or close (lost or stolen) a card
-      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing and closing work.
+      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`, and unfreezing a card that reads active answers it as it stands without asking the card processor; freezing and closing work. Outside the hold, freezing and unfreezing ask the card processor whatever status the card reads.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2653,7 +2653,7 @@ paths:
     post:
       operationId: cardDetailsToken
       summary: Short-lived token for the processor's PCI component that shows the card details
-      description: REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute.
+      description: REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute. Given for an active or a frozen card; for an inactive (not yet activated) or a closed card the answer is 422 VALIDATION_FAILED and the processor is not asked.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/StepUp" }

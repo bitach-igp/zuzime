@@ -671,8 +671,7 @@ describe('the requester\'s own approval of an institution\'s payout is written o
     await neverSent(p, loss);
   });
 
-  // A closed KYB refuses a repeat before it reaches the payout.
-  it.each(LOSSES.filter((l) => SAID[l][0] !== 'kyb_closed'))('%s after asking, met by a repeat: refused, the payout ends at once, and is never sent', async (loss) => {
+  it.each(LOSSES)('%s after asking, met by a repeat: refused, the payout ends at once, and is never sent', async (loss) => {
     const p = await askedOnly();
     await lose(p, loss);
     await expect(p.ask(p.b)).rejects.toMatchObject({ code: SAID[loss][1] });
@@ -795,5 +794,96 @@ describe('the requester\'s own approval of an institution\'s payout is written o
     advance(6 * MIN);
     expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', blocked: 'recovery_hold' });
     expect([await p.request(), p.asked()]).toMatchObject([{ requestedBy: p.party, approvals: 1 }, 0]);
+  });
+
+  describe('a repeat refused at the KYB check ends only an unapproved payout with nothing set aside or sent (T-2231, TST-PO-001, TST-PO-002)', () => {
+    /** Everything a repeat could change about a payout. */
+    const stands = async (p: Payout) => [await p.live(), await p.request(), await p.decisions(), await p.journals(), await p.balances(), p.asked()];
+    const refusedRepeat = async (p: Payout) => {
+      await p.block('kyb_closed');
+      await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    };
+    const leftAlone = async (p: Payout) => {
+      const before = await stands(p);
+      await refusedRepeat(p);
+      expect(await stands(p)).toEqual(before);
+    };
+    const terminalEvents = async (p: Payout) => (await app.services.transfers.history((await p.live()).id)).filter((e) => e.to === 'failed').length;
+
+    it.each([SMALL, BIG])('one whose approval is written stands (%s)', async (minor) => {
+      const p = await unsent(minor);
+      await leftAlone(p);
+      expect((await p.live()).state).toBe('created');
+    });
+
+    it.each(['reserve', 'settle'] as const)('one with its %s journal and no approval stands', async (step) => {
+      const p = await askedOnly();
+      if (step === 'reserve') await service().payouts.reserve(await p.live(), p.input(), now);
+      else {
+        const [from, to] = [await app.services.accounts.institutionAccount(p.party, 'ILS'), await app.services.accounts.systemAccount('partner_settlement', 'ILS')];
+        await app.services.ledger.post({ idempotencyKey: `${p.key}:settle`, kind: 'payout', transferId: (await p.live()).id, postings: [{ accountId: from, currency: 'ILS', amountMinor: SMALL }, { accountId: to, currency: 'ILS', amountMinor: -SMALL }] });
+      }
+      await leftAlone(p);
+      expect([(await p.live()).state, await p.journals()]).toEqual(['created', [step]]);
+    });
+
+    it('one waiting for its second approver, with its amount set aside, stands', async () => {
+      const p = await start(BIG);
+      await p.ask();
+      await leftAlone(p);
+      expect(await p.journals()).toEqual(['reserve']);
+    });
+
+    it('a sent one stands', async () => {
+      const p = await start(SMALL);
+      await p.ask();
+      expect(p.asked()).toBe(1);
+      await leftAlone(p);
+      expect((await p.live()).state).toBe('submitted');
+    });
+
+    it('a key that names another institution\'s payout changes nothing', async () => {
+      const [p, other] = [await askedOnly(), await start(SMALL)];
+      const before = await stands(p);
+      await other.block('kyb_closed');
+      const body = { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: toWire(p.amount), reference: 'roof' };
+      await expect(service().payouts.request(other.party, body, p.key, now, { kind: 'institution', requestedBy: other.a, requesterRole: 'finance' })).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+      expect(await stands(p)).toEqual(before);
+    });
+
+    it('a key that names another kind of operation of the institution changes nothing', async () => {
+      const p = await start(SMALL);
+      await app.services.transfers.create({ idempotencyKey: p.key, kind: 'deposit', fromPartyId: p.party, amount: p.amount }, now);
+      await leftAlone(p);
+      expect((await p.live()).state).toBe('created');
+    });
+
+    it('an ended one is answered FEATURE_OFF again and ends no second time', async () => {
+      const p = await askedOnly();
+      await refusedRepeat(p);
+      await ended(p);
+      await leftAlone(p);
+      expect(await terminalEvents(p)).toBe(1);
+    });
+
+    it('a request with no approval on it is closed as the payout ends', async () => {
+      const p = await askedOnly();
+      await db.query(`insert into ops.approval_request (id, kind, subject, payload, amount_minor, currency, required, scope, requested_by, status, expires_at, created_at) values ($1, 'payout', $2, '{}', $3, 'ILS', 1, $4, $5, 'pending', $6, $7)`, [uuidv7(), (await p.live()).id, SMALL.toString(), p.party, p.a, new Date(now.getTime() + 7 * DAY), now]);
+      await refusedRepeat(p);
+      await ended(p);
+      expect([await p.request(), await p.decisions()]).toMatchObject([{ status: 'expired', approvals: 0 }, []]);
+    });
+
+    it('a KYB read that fails ends nothing', async () => {
+      const p = await askedOnly();
+      const spy = vi.spyOn(app.services.kybGate, 'require').mockRejectedValueOnce(new Error('read failed'));
+      try {
+        await expect(p.ask(p.b)).rejects.toThrow('read failed');
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await p.live()).state).toBe('created');
+      await nothingWritten(p);
+    });
   });
 });

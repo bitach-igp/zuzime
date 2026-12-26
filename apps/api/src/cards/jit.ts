@@ -145,7 +145,7 @@ export class JitService {
     // the wallet balance. A replay answers what the first one did, without a second hold.
     const lookup = await this.d.db.query<LookupRow>(
       `select (select id from ledger.journal where idempotency_key = $1) as prior_journal,
-              c.id, c.party_id, c.status, c.currency, c.controls, c.workflow_id,
+              c.id, c.party_id, c.type, c.status, c.currency, c.controls, c.workflow_id,
               w.id as wallet_id, wb.balance_minor::text as wallet_balance, p.id as pending_id, t.status as token_status,
               o.id as other_wallet_id, ob.balance_minor::text as other_balance
          from (select 1) as one
@@ -198,8 +198,8 @@ export class JitService {
     const pending = row.pending_id ?? (await this.d.accounts.findMemberAccount(card.party_id, 'pending', currency));
 
     // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. No hold is read when no limit applies.
-    // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777).
-    const replaced = await replacedCards(this.d.db, row.workflow_id ?? '', now);
+    // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777, T-2241).
+    const replaced = row.type === 'physical' ? await closedPhysicalCards(this.d.db, card.party_id, now) : await replacedCards(this.d.db, row.workflow_id ?? '', now);
     if (await firstSpendLimitHit(this.d.db, { cardId: card.id, replaced, pendingAccount: pending, now, amount: req.amount, ...(controls.dailyLimit ? { dailyLimit: controls.dailyLimit } : {}), ...(controls.monthlyLimit ? { monthlyLimit: controls.monthlyLimit } : {}) })) return done(decline('LIMIT_EXCEEDED'));
 
     const funding = await this.funding(card.party_id, req, row, now);
@@ -325,6 +325,8 @@ export class JitService {
 
 /** Covers the last minute before a month begins, and an approval given while the issuer was still closing the card. */
 const CLOSE_MARGIN_MS = 86_400_000;
+/** A card closed before this holds nothing that a limit or the per-minute rule still counts. */
+const closedSince = (now: Date): Date => new Date(startOfUtcMonth(now).getTime() - CLOSE_MARGIN_MS);
 
 /**
  * The cards that the card of this workflow replaced, back to those closed a day before the start of the UTC month: an older one holds
@@ -341,8 +343,17 @@ export async function replacedCards(db: SqlClient, workflowId: string, now: Date
        select c.id, c.workflow_id from replaced r join cards.card c on c.id = case when r.workflow_id like 'card-replace:%' then split_part(r.workflow_id, ':', 2)::uuid end and c.updated_at >= $2
      )
      select id::text as id from replaced`,
-    [first, new Date(startOfUtcMonth(now).getTime() - CLOSE_MARGIN_MS)],
+    [first, closedSince(now)],
   );
+  return r.rows.map((x) => x.id);
+}
+
+/**
+ * The member's closed physical cards, back to the same bound. One physical card is open at a time, so these are the cards the open one
+ * replaced (T-2241). A physical card's workflow id does not name the one before it.
+ */
+export async function closedPhysicalCards(db: SqlClient, partyId: string, now: Date): Promise<string[]> {
+  const r = await db.query<{ id: string }>(`select id::text as id from cards.card where party_id = $1 and type = 'physical' and status = 'closed' and updated_at >= $2`, [partyId, closedSince(now)]);
   return r.rows.map((x) => x.id);
 }
 
@@ -351,7 +362,7 @@ export type SpendLimitHit = 'daily' | 'monthly';
 /**
  * The first spend limit the authorisation would break, the daily one before the monthly one, or undefined.
  * A limit applies only in the authorisation's currency. One read-only statement sums what this card, and the cards it
- * replaced (`replacedCards`), held on the pending purse, in the holds that count (`holdCounts`): from the start of the UTC month, and
+ * replaced (`replacedCards`, `closedPhysicalCards`), held on the pending purse, in the holds that count (`holdCounts`): from the start of the UTC month, and
  * (`filter`) from the start of the UTC day, which is never before it. No limit applying means no query. The caller maps either hit to LIMIT_EXCEEDED.
  */
 export async function firstSpendLimitHit(
@@ -377,6 +388,7 @@ interface LookupRow {
   prior_journal: string | null;
   id: string | null;
   party_id: string | null;
+  type: 'virtual' | 'physical' | null;
   status: CardRow['status'] | null;
   currency: Currency | null;
   controls: WireControls | null;
