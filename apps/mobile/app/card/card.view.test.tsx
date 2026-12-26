@@ -1138,6 +1138,60 @@ describe('TST-CRD-004 two card paths and only closed cards (T-1972)', () => {
   });
 });
 
+describe.each(['en', 'he'] as const)('TST-CRD-009 a replacement card from card home, %s (T-2244)', (locale) => {
+  const lost: Card = { ...physical, status: 'closed' };
+  const closedVirtual: Card = { ...virtual, status: 'closed' };
+  const home = async (items: Card[], opts: Parameters<typeof mount>[3] = {}) => {
+    const it = mount(CardHomeScreen, {}, async () => ({ items }), { locale, ...opts });
+    await settle();
+    return it;
+  };
+  const replace = () => screen.queryByRole('button', { name: t('card.lost.replace', locale) });
+  const primary = `rgb(${[1, 3, 5].map((i) => parseInt(mobileTheme.light.color.action.primary.slice(i, i + 2), 16)).join(', ')})`;
+  const filled = (id: string) => getComputedStyle(screen.getByTestId(id)).backgroundColor === primary;
+
+  it('after leaving the order form with no other card, card home offers the order and opens it', async () => {
+    const list: CardsApi['listCards'] = async () => ({ items: [lost] });
+    const form = mount(PhysicalCardScreen, {}, list, { locale });
+    form.router.push('/card/physical');
+    await settle();
+    expect(screen.getByTestId('physical-order')).toBeTruthy();
+    form.view.unmount();
+    const it = await home([lost]);
+    expect(shown()).toContain(t('card.onlyClosed.title', locale));
+    expect(shown()).toContain(t('card.onlyClosed.replace.body', locale));
+    expect(shown()).not.toContain(t('card.onlyClosed.body', locale));
+    expect(filled('card-replace')).toBe(true);
+    await press(t('card.lost.replace', locale));
+    expect(it.router.current()).toBe('/card/physical');
+  });
+
+  it('with a new virtual card on offer too, both are there and the new card is the first button', async () => {
+    const it = await home([closedVirtual, lost], { virtualFlag: true });
+    const buttons = screen.getAllByRole('button').map((b) => b.getAttribute('data-testid'));
+    expect(buttons).toEqual(['card-new', 'card-replace']);
+    expect([filled('card-new'), filled('card-replace')]).toEqual([true, false]);
+    await press(t('card.lost.replace', locale));
+    expect(it.router.current()).toBe('/card/physical');
+  });
+
+  it.each([false, true])('with ordering off the words point to Help and nothing is to be ordered (new card on offer: %s)', async (virtualFlag) => {
+    await home([virtualFlag ? closedVirtual : lost, ...(virtualFlag ? [lost] : [])], { flag: false, virtualFlag });
+    expect(replace()).toBeNull();
+    expect(shown()).toContain(t(virtualFlag ? 'card.new.body' : 'card.onlyClosed.body', locale));
+  });
+
+  it.each([true, false])('the lost screen of a virtual card beside an earlier closed physical one says what card home then offers (ordering: %s)', async (flag) => {
+    mount(LostCardScreen, { card: virtual.id }, async () => ({ items: [virtual, lost] }), { locale, flag });
+    await settle();
+    expect(shown().includes(t('card.lost.body', locale))).toBe(flag);
+    expect(shown().includes(t('card.lost.body.noReplacement', locale))).toBe(!flag);
+    cleanup();
+    await home([closedVirtual, lost], { flag });
+    expect(replace() !== null).toBe(flag);
+  });
+});
+
 describe.each(['en', 'he'] as const)('TST-CRD-009 an inactive card on the screens, %s (T-2138)', (locale) => {
   const waiting: Card = { ...physical, last4: '4242' };
   const SCREENS = [
@@ -1389,7 +1443,7 @@ describe.each(['en', 'he'] as const)('TST-CRD-002 the words of the card screens,
     ['a physical card, orders off', false, [virtual, open], open.id, false],
     ['a virtual card beside a physical one', true, [virtual, open], virtual.id, false],
     ['the only card, a virtual one', true, [virtual], virtual.id, false],
-    ['a virtual card with only a closed physical one beside it', true, [virtual, { ...physical, status: 'closed' }], virtual.id, false],
+    ['a virtual card with only a closed physical one beside it', true, [virtual, { ...physical, status: 'closed' }], virtual.id, true],
   ] as [string, boolean, Card[], string, boolean][])('the lost screen of %s words the replacement by what is offered after the report', async (_name, flag, items, card, named) => {
     mount(LostCardScreen, { card }, async () => ({ items }), { flag, locale });
     await settle();
