@@ -6,7 +6,7 @@
 // holds a usable credential. Each write that the in-memory version does as read-then-write is one
 // statement here, so two API instances cannot interleave inside it.
 import { sha256Url } from '../crypto/hash.ts';
-import type { PiiCipher } from '../crypto/pii.ts';
+import { PiiSealError, type PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { endSessionLocked, judgePasskeyRemoval, nextRevocationTry, passkeyStored, revocationKey, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
@@ -201,8 +201,20 @@ export class PostgresIdentityRepository implements IdentityRepository {
       deviceId: row.device_id,
       firstSeenAt: iso(row.first_seen_at),
       lastSeenAt: iso(row.last_seen_at),
-      ...(row.push_token_sealed ? { pushToken: this.pii.open(row.push_token_sealed, COL.devicePushToken) } : {}),
+      ...this.pushTokenOf(row.push_token_sealed),
     }));
+  }
+
+  /** A stored value that cannot be opened is no token (T-2242): the caller goes on, and the one line written names nothing. */
+  private pushTokenOf(sealed: Uint8Array | null): { pushToken?: string } {
+    if (!sealed) return {};
+    try {
+      return { pushToken: this.pii.open(sealed, COL.devicePushToken) };
+    } catch (e) {
+      if (!(e instanceof PiiSealError)) throw e;
+      console.warn(JSON.stringify({ level: 'warn', event: 'push_token_unreadable' }));
+      return {};
+    }
   }
 
   async setPushToken(partyId: string, deviceId: string, token: string | null): Promise<boolean> {
@@ -224,9 +236,20 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return this.db.transaction(async (tx) => {
       const r = await tx.query<Pick<DeviceRow, 'push_token_sealed'>>(`select push_token_sealed from identity.device where party_id = $1 and device_id = $2 for update`, [partyId, deviceId]);
       const sealed = r.rows[0]?.push_token_sealed;
-      if (!sealed || this.pii.open(sealed, COL.devicePushToken) !== token) return false;
+      if (!sealed || this.pushTokenOf(sealed).pushToken !== token) return false;
       await tx.query(`update identity.device set push_token_sealed = null where party_id = $1 and device_id = $2`, [partyId, deviceId]);
       return true;
+    });
+  }
+
+  async takePushToken(partyId: string, deviceId: string): Promise<string | undefined> {
+    // One transaction: the row is locked and read, then cleared, so the answer is the value that was cleared. A row with no token is not locked.
+    return this.db.transaction(async (tx) => {
+      const r = await tx.query<Pick<DeviceRow, 'push_token_sealed'>>(`select push_token_sealed from identity.device where party_id = $1 and device_id = $2 and push_token_sealed is not null for update`, [partyId, deviceId]);
+      const sealed = r.rows[0]?.push_token_sealed;
+      if (!sealed) return undefined;
+      await tx.query(`update identity.device set push_token_sealed = null where party_id = $1 and device_id = $2`, [partyId, deviceId]);
+      return this.pushTokenOf(sealed).pushToken;
     });
   }
 

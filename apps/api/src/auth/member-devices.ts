@@ -83,7 +83,7 @@ export class MemberDevices {
       if (named.size === 0) throw new DomainError('NOT_FOUND', 'Device not found');
       let ended = 0;
       for (const deviceId of named) ended += await this.tokens.revokeDevice(partyId, deviceId, 'device_signed_out', tx);
-      for (const d of await tx.listDevices(partyId)) if (named.has(d.deviceId) && d.pushToken) await tx.clearPushTokenIf(partyId, d.deviceId, d.pushToken);
+      for (const deviceId of named) await tx.dropPushToken(partyId, deviceId);
       // The device chose its id, so the row that is kept for good carries a hash of it. In memory there is no client to join: the row is then
       // written on its own, and a failure still undoes the sign-out.
       await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'member.device.sign_out', subject: partyId, reason: 'Signed a device out', payload: { device: sha256Url(id).slice(0, 22), sessions: ended } }, now, sql && inTx(sql));
