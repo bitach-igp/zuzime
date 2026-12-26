@@ -17,6 +17,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { refundKey } from '../wallet/closure.ts';
 import { runLoad } from '../wallet/loads.ts';
+import { followRefunds } from '../wallet/refund-follow.ts';
 import { ClosureRefunds, type FinanceActor, type HandSettlement } from './closure-refunds.ts';
 
 const NOW = new Date('2026-11-02T09:00:00Z');
@@ -490,6 +491,144 @@ describe('TST-WAL-005: a refund the provider may still pay is not settled by han
     expect(await steps(key)).toEqual(atTheEnd);
     expect(t.state).toBe(outcome === 'paid' ? 'settled' : 'failed');
     expect((await purse(party))[0]).toBe(wallet);
+  });
+});
+
+describe('TST-WAL-005, TST-LED-001: a refund with a call that has no answer is not ended by hand (T-2230)', () => {
+  const no = (code: 'UNSUPPORTED_METHOD' | 'DECLINED' | 'PROVIDER_UNAVAILABLE' = 'UNSUPPORTED_METHOD') => new FundingError(code, 'no');
+  const ENDS = [['paid', PAID], ['not_paid', NOT_PAID]] as const;
+  const callsOf = async (refundId: string) => (await db.query<{ seq: number }>(`select seq from ops.workflow_marker where kind = 'closure_refund_call' and subject_id = $1 order by seq`, [refundId])).rows.map((r) => r.seq);
+  const flagged = async (refundId: string) => (await db.query<{ f: string | null }>(`select payload->>'providerHasRefund' as f from ops.case where dedupe_key = $1`, [`closure_refund_by_hand:${refundId}`])).rows[0]!.f;
+  const refundOfLoad = async (party: string, loadId: string): Promise<Waiting> => {
+    const key = refundKey(party, loadId);
+    return { party, refunds: [{ id: (await app.services.transfers.byKey(key))!.id, key, loadId: (await app.services.loads.vendorLoadOf(loadId))! }] };
+  };
+
+  /** A marked refund with a call under way: a second run asks under the same key while the first is answered, and its own answer does not come. */
+  async function unanswered(pm = 'pm_ok'): Promise<Waiting> {
+    const party = await register();
+    const l = await load(party, 3_000n, pm);
+    let calls = 0;
+    const spy = vi.spyOn(funding(), 'refund').mockImplementation(async () => {
+      calls += 1;
+      if (calls > 1) throw no('PROVIDER_UNAVAILABLE');
+      await expect(close(party)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      throw no();
+    });
+    expect((await close(party)).state).toBe('refunding');
+    expect(calls).toBe(2);
+    spy.mockRestore();
+    return refundOfLoad(party, l.transfer.id);
+  }
+
+  /** A second run that read the refund as unmarked: it writes its call down when `go` is called, and the provider gives it no answer. */
+  async function lateCall(): Promise<Waiting & { go: () => Promise<void> }> {
+    const party = await register();
+    const l = await load(party, 3_000n);
+    let calls = 0;
+    let release!: () => void;
+    let second: Promise<string> | undefined;
+    const spy = vi.spyOn(funding(), 'refund').mockImplementation(async () => {
+      calls += 1;
+      if (calls > 1) throw no('PROVIDER_UNAVAILABLE');
+      const gate = new Promise<void>((r) => (release = r));
+      let reached!: () => void;
+      const atRecord = new Promise<void>((r) => (reached = r));
+      const real = db.transaction.bind(db);
+      vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+        reached();
+        await gate;
+        return real(fn);
+      });
+      second = close(party).then((v) => v.state, (e: DomainError) => e.code);
+      await Promise.race([atRecord, second.then((v) => expect.fail(`the second run answered ${v} with nothing written down`))]);
+      throw no();
+    });
+    expect((await close(party)).state).toBe('refunding');
+    const go = async () => {
+      release();
+      expect(await second).toBe('PROVIDER_UNAVAILABLE');
+      expect(calls).toBe(2);
+      spy.mockRestore();
+    };
+    return { ...(await refundOfLoad(party, l.transfer.id)), go };
+  }
+
+  it('the call is written down before the provider is asked, with no transaction open, and a refusal after it', async () => {
+    const party = await register();
+    const l = await load(party, 3_000n);
+    const seen: number[][] = [];
+    vi.spyOn(funding(), 'refund').mockImplementation(async (_input, key) => {
+      // PGlite has one connection: this read answers only when no transaction is open.
+      seen.push(await callsOf((await app.services.transfers.byKey(key))!.id));
+      throw no();
+    });
+    await close(party);
+    const { refunds: [r] } = await refundOfLoad(party, l.transfer.id);
+    expect(seen).toEqual([[1]]);
+    expect((await db.query(`select seq, value from ops.workflow_marker where kind = 'closure_refund_refused' and subject_id = $1`, [r!.id])).rows).toEqual([{ seq: 1, value: 'UNSUPPORTED_METHOD' }]);
+  });
+
+  it.each(ENDS)('%s is refused while a call has no answer, and nothing is posted', async (_name, body) => {
+    const { party, refunds: [r] } = await unanswered();
+    await refused(() => propose(r!.id, body), 'IDEMPOTENCY_CONFLICT', /may still pay/);
+    expect([await steps(r!.key), await purse(party), (await caseOf(r!.id))!.status]).toEqual([['hold'], [0n, 3_000n], 'open']);
+  });
+
+  it.each(ENDS)('a call that starts between the proposal and the approval refuses the approval of %s', async (_name, body) => {
+    const { party, refunds: [r], go } = await lateCall();
+    const p = await propose(r!.id, body);
+    await go();
+    await refused(() => approve(p), 'IDEMPOTENCY_CONFLICT', /may still pay/);
+    expect([await steps(r!.key), await purse(party), await stateOf(r!.id)]).toEqual([['hold'], [0n, 3_000n], 'submitted']);
+  });
+
+  it.each([
+    ['UNSUPPORTED_METHOD', 'paid', PAID, 'settled', 0n],
+    ['UNSUPPORTED_METHOD', 'not_paid', NOT_PAID, 'failed', 3_000n],
+    ['DECLINED', 'paid', PAID, 'settled', 0n],
+    ['DECLINED', 'not_paid', NOT_PAID, 'failed', 3_000n],
+  ] as const)('the same key is asked until it is answered: after %s, which answers the earlier call too, finance ends it %s', async (code, _name, body, state, wallet) => {
+    const { party, refunds: [r] } = await unanswered();
+    const ask = vi.spyOn(funding(), 'refund').mockRejectedValueOnce(no('PROVIDER_UNAVAILABLE')).mockRejectedValueOnce(no(code));
+    await expect(close(party)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await refused(() => propose(r!.id, body), 'IDEMPOTENCY_CONFLICT', /may still pay/);
+    expect((await close(party)).state).toBe('refunding');
+    expect(ask.mock.calls.map((c) => c[1])).toEqual([r!.key, r!.key]);
+    // Answered: a marked refund is not sent again.
+    await close(party);
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(await settle(r!.id, body)).toMatchObject({ status: 'approved', refundState: state });
+    expect((await purse(party))[0]).toBe(wallet);
+  });
+
+  it('answered with a refund, the provider pays it once and finance have nothing to end', async () => {
+    const { party, refunds: [r] } = await unanswered();
+    expect((await close(party)).state).toBe('closed');
+    expect([await stateOf(r!.id), await steps(r!.key), await flagged(r!.id), funding().refundCount(r!.loadId)]).toEqual(['settled', ['hold', 'settle'], 'true', 1]);
+    // The refund has its end, and the provider reads it as paid: finance have nothing to end.
+    await refused(() => propose(r!.id), 'IDEMPOTENCY_CONFLICT', /provider/);
+  });
+
+  it('answered with a refund that is pending, finance wait until the provider reads it failed', async () => {
+    const { party, refunds: [r] } = await unanswered('pm_slowrefund');
+    expect((await close(party)).state).toBe('refunding');
+    await refused(() => propose(r!.id, NOT_PAID), 'IDEMPOTENCY_CONFLICT', /may still pay/);
+    funding().settleRefund((await db.query<{ id: string }>(`select external_id as id from ops.external_ref where entity_type = 'refund' and entity_id = $1`, [r!.id])).rows[0]!.id, 'failed');
+    expect(await settle(r!.id, NOT_PAID)).toMatchObject({ status: 'approved', refundState: 'failed' });
+  });
+
+  it("the worker asks a marked refund again while a call has no answer, and not once it has one", async () => {
+    const { party, refunds: [r] } = await unanswered();
+    const ask = vi.spyOn(funding(), 'refund').mockRejectedValue(no());
+    const sweep = (minutes: number) => followRefunds({ ...app.services.loads.closedRefundDeps, port: funding(), closure: app.services.closure }, new Date(NOW.getTime() + minutes * 60_000), 500);
+    const mine = () => ask.mock.calls.filter((c) => c[1] === r!.key).length;
+    await sweep(11);
+    expect(mine()).toBe(1);
+    await sweep(25 * 60);
+    expect(mine()).toBe(1);
+    expect(await settle(r!.id)).toMatchObject({ status: 'approved', refundState: 'settled' });
+    expect(await purse(party)).toEqual([0n, 0n]);
   });
 });
 

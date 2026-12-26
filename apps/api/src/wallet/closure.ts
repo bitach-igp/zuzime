@@ -15,6 +15,9 @@
 // key, to the accounts of a refund at the provider, and the refund settles; the closing step follows. Not paid: the set-aside goes back to the
 // wallet, the refund ends `failed`, and its load is refunded again by the next Close. Neither is done while the provider may still pay it, and a
 // provider that says it has such a refund afterwards is a case.
+// A call of the provider is written down under the refund's row before it is made (T-2230, load-refunds.ts). While one has no answer the refund is
+// not ended by hand and is asked again under its key. The amount of a refund returned by hand that the provider may still pay stays out of every new
+// refund of the member in its currency: while it is in the wallet the closure reads `blocked`, until the provider reads that refund as failed.
 // A load is refunded only while each of its journals is in force (T-2013), read at the create and at the submit under the lock of the load's row,
 // where a ledger correction of the load looks for the refund. A refund refused at the submit gets its set-aside back and ends `cancelled`.
 // No refund is begun and the account is not closed while a payout of the member has no final state (T-1925, REQ-PO-002): the bank may still
@@ -53,7 +56,7 @@ import { TransferService, type Transfer, type TransferConversion } from '../tran
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { reopenableCase } from './load-cases.ts';
-import { BY_HAND_CASE, BY_HAND_MARKER, byHandCaseKey, closureRefundPrefix, endedByHand, loadOfRefund, paidByHand, PROVIDER_AFTER_HAND, refundCaseKey, refundKey } from './load-refunds.ts';
+import { BY_HAND_CASE, BY_HAND_MARKER, byHandCaseKey, CALL_MARKER, callUnanswered, closureRefundPrefix, endedByHand, loadOfRefund, paidByHand, PROVIDER_AFTER_HAND, REFUSED_MARKER, refundCaseKey, refundKey } from './load-refunds.ts';
 import { openCase } from '../ops/cases.ts';
 import { OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_UNCONFIRMED_CASE, perDiemOpenUnconfirmedKey, unresolvedOpenAttempts } from './member-accounts.ts';
 import { RAIL_CASE, railCaseKey as creditRailCaseKey, STUCK_CASE as CREDIT_STUCK_CASE, stuckCaseKey as creditStuckCaseKey } from './per-diem-credit.ts';
@@ -258,7 +261,7 @@ export class ClosureService {
       if (leftToRefund(found, currency) <= 0n) continue;
       for (const load of await this.refundableLoads(partyId, currency)) {
         if (cancelled.has(load.transferId)) continue;
-        const left = leftToRefund(await this.balances(partyId), currency);
+        const left = await this.leftForNew(partyId, currency, await this.balances(partyId));
         if (left <= 0n) break;
         const amount = money(left < load.refundable ? left : load.refundable, currency);
         // A key another Close used first answers with its transfer: the amount is that transfer's.
@@ -342,13 +345,18 @@ export class ClosureService {
       if (await paidByHand(this.d.db, t.id)) await this.tellFinance(t);
       return this.applyRefund(t, await this.readRefund(known), now);
     }
-    if (await paidByHand(this.d.db, t.id)) return t;
+    // T-2230: a marked refund is sent again only while a call of it has no answer.
+    if ((await paidByHand(this.d.db, t.id)) && !(await callUnanswered(this.d.db, t.id))) return t;
+    const call = await this.recordCall(t);
+    if (call === undefined) return (await this.d.transfers.get(t.id))!;
     let answer: Refund;
     try {
       // The vendor refunds in the instrument's currency: for a converted load, that is the conversion's leg.
       answer = await this.d.port.refund({ loadId, amount: t.conversion?.received ?? t.amount }, t.idempotencyKey);
     } catch (e) {
       if (e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE') throw unavailable();
+      // T-2230: any other refusal is final, and is kept before it is acted on.
+      if (e instanceof FundingError) await putMarker(this.d.db, { kind: REFUSED_MARKER, subjectId: t.id, seq: call, value: e.code });
       // T-2132: only a refund whose amount is aside can wait for finance; one without (made before T-2011) ends as any refusal ends it.
       if (e instanceof FundingError && e.code === 'UNSUPPORTED_METHOD' && (await this.journalsOf(t)).held) return this.leaveToFinance(t, now);
       if (e instanceof FundingError) return this.giveBack(t, e.code, e.message.slice(0, 200), now);
@@ -358,6 +366,24 @@ export class ClosureService {
     // A refund the provider failed pays nobody, so there is nothing to check before paying by hand.
     if (answer.status !== 'failed') await this.tellFinance(t, { answer, now });
     return this.applyRefund(t, answer, now);
+  }
+
+  /**
+   * T-2230: before the provider is asked, the call is written down under the lock of the refund's row, where finance's end of it reads it: the refund
+   * is `submitted`, neither paid nor returned. Its number, or undefined when the refund has moved on and the provider is not asked.
+   */
+  private async recordCall(t: Transfer): Promise<number | undefined> {
+    try {
+      return await this.d.db.transaction(async (tx) => {
+        await this.stillAt(t, 'submitted', (j) => !j.returned && !j.settled)(tx);
+        const { seq } = (await tx.query<{ seq: number }>('select coalesce(max(seq), 0)::int + 1 as seq from ops.workflow_marker where kind = $1 and subject_id = $2', [CALL_MARKER, t.id])).rows[0]!;
+        await putMarker(tx, { kind: CALL_MARKER, subjectId: t.id, seq, value: t.idempotencyKey });
+        return seq;
+      });
+    } catch (e) {
+      if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
+      return undefined;
+    }
   }
 
   /**
@@ -414,11 +440,12 @@ export class ClosureService {
 
   /**
    * Under the lock of the refund's row, which it takes: the refund waits to be paid by hand, with its set-aside in force and neither paid nor
-   * returned, and it has no reference but those `byHandReferences` read.
+   * returned, every call of the provider for it has an answer (T-2230), and it has no reference but those `byHandReferences` read.
    */
   async requireByHand(tx: SqlClient, refund: Transfer, references: readonly string[]): Promise<void> {
     await this.stillAt(refund, 'submitted', (j) => j.held !== undefined && !j.settled && !j.returned)(tx);
     if (!(await paidByHand(tx, refund.id))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The refund does not wait to be paid by hand');
+    if (await callUnanswered(tx, refund.id)) throw stillPayable();
     const now = await tx.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'refund' and entity_id = $1`, [refund.id]);
     if (now.rows.some((r) => !references.includes(r.external_id))) throw stillPayable();
   }
@@ -820,7 +847,7 @@ export class ClosureService {
     const underWay = await this.underWay(partyId, found, now);
     if (underWay) return underWay;
     // A load can still take what is left (its refund was cancelled in this run): the next Close refunds it.
-    for (const currency of CURRENCIES) if (leftToRefund(found, currency) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
+    for (const currency of CURRENCIES) if ((await this.leftForNew(partyId, currency, found)) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
     return this.blocked(partyId, 'NO_REFUND_SOURCE', now);
   }
 
@@ -1022,7 +1049,7 @@ export class ClosureService {
     );
     const open = r.rows.filter((x) => !x.final);
     const corrected = await this.corrected(open.map((x) => x.id));
-    const payable = await this.returnedStillPayable(partyId, open.map((x) => x.id));
+    const payable = new Set((await this.returnedStillPayable(partyId)).map((x) => x.load));
     return open
       .filter((x) => !corrected.has(x.id) && !payable.has(x.id))
       .map((x): RefundableLoad => {
@@ -1036,23 +1063,31 @@ export class ClosureService {
   }
 
   /**
-   * T-2134: those of these loads with a refund returned by hand that holds a provider reference not read as `failed`, such as one kept after
-   * finance's approval by a call that was in flight. It asks the provider, so no lock or transaction is held.
+   * What the wallet can give to new refunds. The amount of a refund returned by hand that the provider may still pay stays out of it (T-2230).
+   * `balances` are read before the provider is asked, so an amount finance return in between is not in them without being counted.
    */
-  private async returnedStillPayable(partyId: string, loadIds: readonly string[]): Promise<Set<string>> {
-    const r = await this.d.db.query<{ id: string; key: string }>(
-      `select f.id, f.idempotency_key as key from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and f.idempotency_key like $2
+  private async leftForNew(partyId: string, currency: Currency, balances: readonly PurseBalance[]): Promise<bigint> {
+    const left = leftToRefund(balances, currency);
+    if (left <= 0n) return left;
+    return (await this.returnedStillPayable(partyId)).filter((r) => r.currency === currency).reduce((n, r) => n - r.minor, left);
+  }
+
+  /**
+   * T-2134: the member's refunds returned by hand that hold a provider reference not read as `failed`, such as one kept after finance's approval by a
+   * call that was in flight: the load of each and its amount in the purse. It asks the provider, so no lock or transaction is held.
+   */
+  private async returnedStillPayable(partyId: string): Promise<{ load: string; currency: Currency; minor: bigint }[]> {
+    const r = await this.d.db.query<{ id: string; key: string; currency: Currency; amount_minor: string }>(
+      `select f.id, f.idempotency_key as key, f.currency::text as currency, f.amount_minor::text from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and f.idempotency_key like $2
           and exists (select 1 from ledger.journal n where n.transfer_id = f.id and n.kind = 'reversal' and n.metadata->>'byHand' = 'true')
           and exists (select 1 from ops.external_ref x where x.entity_type = 'refund' and x.entity_id = f.id)`,
       [partyId, `${closureRefundPrefix(partyId)}%`],
     );
-    const out = new Set<string>();
+    const out: { load: string; currency: Currency; minor: bigint }[] = [];
     for (const refund of r.rows) {
-      const load = loadOfRefund(refund.key);
-      if (!loadIds.includes(load) || out.has(load)) continue;
       await this.byHandReferences(refund.id).catch((e: unknown) => {
         if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
-        out.add(load);
+        out.push({ load: loadOfRefund(refund.key), currency: refund.currency, minor: BigInt(refund.amount_minor) });
       });
     }
     return out;

@@ -26,6 +26,7 @@ import { mendClosures } from './closure-mend.ts';
 import { LedgerCorrections } from '../approvals/ledger-correction.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
 import { StaffIdpLinks } from '../institutions/staff-idp-link.ts';
+import { ClosureRefunds } from '../admin/closure-refunds.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -484,6 +485,36 @@ describe("TST-WAL-005: a refund's amount is set aside first (T-2011)", () => {
       expect(await purse(m)).toEqual([pm === 'pm_ok' ? 0n : 3_000n, 0n]);
     });
 
+    it('the record of the call, before the call: the next run asks under the same key and finishes (T-2230)', async () => {
+      const m = await register('+12125556119');
+      const l = await load(m, 3_000n);
+      const key = keyOf(m, l);
+      const ask = vi.spyOn(funding(), 'refund');
+      const real = db.transaction.bind(db);
+      const spy = vi.spyOn(db, 'transaction').mockImplementation(async (fn) => {
+        let recorded = false;
+        const out = await real((tx) =>
+          fn({
+            query: ((t: string, p?: readonly unknown[]) => {
+              if (t.includes('insert into ops.workflow_marker') && p?.[0] === 'closure_refund_call') recorded = true;
+              return tx.query(t, p);
+            }) as typeof tx.query,
+          }),
+        );
+        if (recorded) throw stopped;
+        return out;
+      });
+      await expect(close2(m)).rejects.toBe(stopped);
+      spy.mockRestore();
+      expect(ask).not.toHaveBeenCalled();
+      expect([(await refundOf(key)).state, await steps(key)]).toEqual(['submitted', ['hold']]);
+      expect(await close2(m)).toMatchObject({ state: 'closed', refunds: [{ state: 'settled' }] });
+      expect(ask.mock.calls.map((c) => c[1])).toEqual([key]);
+      ask.mockRestore();
+      expect(funding().refundCount(await vendorOf(l))).toBe(1);
+      expect(await booked(key)).toEqual([HELD(3_000), PAID(3_000)]);
+    });
+
     it('a refusal whose amount was given back is recorded with its code by the next run, which does not ask the provider', async () => {
       const m = await register('+12125556120');
       const l = await load(m, 3_000n);
@@ -567,6 +598,30 @@ describe("TST-WAL-005: a refund's amount is set aside first (T-2011)", () => {
       expect(await booked(keyOf(m, l))).toEqual([HELD(3_000), BACK(3_000)]);
       expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'REFUND_FAILED', refunds: [{ state: 'failed', failureCode: 'REFUND_REFUSED' }] });
       expect(await purse(m)).toEqual([3_000n, 0n]);
+    });
+
+    it('the amount was returned before this run wrote its call down: it does not ask the provider (T-2230)', async () => {
+      const m = await register('+12125556507');
+      const l = await load(m, 3_000n);
+      const ask = vi.spyOn(funding(), 'refund').mockRejectedValue(new FundingError('DECLINED', 'no'));
+      const query = db.query.bind(db);
+      let ran = false;
+      // This run has read the refund as unmarked; another is refused, gives the amount back and stops before it records the end.
+      const spy = vi.spyOn(db, 'query').mockImplementation((async (t: string, p?: readonly unknown[]) => {
+        const out = await query(t, p);
+        if (!ran && p?.[0] === 'closure_refund_by_hand') {
+          ran = true;
+          const reached = stopAfter(app.services.ledger, 'post', posted(':hold:reversal'));
+          await expect(close2(m)).rejects.toBe(stopped);
+          reached();
+        }
+        return out;
+      }) as typeof db.query);
+      await close2(m);
+      spy.mockRestore();
+      expect(ran).toBe(true);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(await booked(keyOf(m, l))).toEqual([HELD(3_000), BACK(3_000)]);
     });
 
     it('the refund was paid: a no that comes late returns nothing, and the next run records the settle without asking', async () => {
@@ -2040,5 +2095,96 @@ describe('TST-WAL-005: a refund the provider cannot make goes to finance as a ca
     vi.spyOn(funding(), 'refund').mockRejectedValue(new FundingError('VALIDATION_FAILED', 'no'));
     expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'REFUND_FAILED', refunds: [{ state: 'failed', failureCode: 'VALIDATION_FAILED' }] });
     expect([(await casesOf(m.partyId)).length, await purse(m)]).toEqual([0, [3_000n, 0n]]);
+  });
+});
+
+describe('TST-WAL-005, TST-LED-001: a refund returned by hand that the provider may still pay keeps its amount (T-2230)', () => {
+  afterEach(() => void vi.restoreAllMocks());
+  const funding = () => host.simulators.funding;
+  const close2 = (m: Member) => app.services.closure.close(m.partyId, NOW);
+  const purse = async (m: Member, currency: 'USD' | 'ILS' = 'USD') => {
+    const p = (await app.services.accounts.purses(m.partyId)).find((x) => x.currency === currency)!;
+    return [p.available.minor, p.holds.minor];
+  };
+  /** A spend (above zero) or money received (below zero). */
+  const spend = async (m: Member, minor: bigint, currency: 'USD' | 'ILS' = 'USD') => bump(await app.services.accounts.memberAccount(m.partyId, 'wallet', currency), minor);
+  const vendorOf = async (l: { transfer: { id: string } }) => (await app.services.loads.vendorLoadOf(l.transfer.id))!;
+  const refundOf = async (m: Member, l: { transfer: { id: string } }, n = '') => app.services.transfers.byKey(`${refundKey(m.partyId, l.transfer.id)}${n}`);
+  let loads = 0;
+  const add = (m: Member, minor: bigint, purse2: 'USD' | 'ILS' = 'USD') => runLoad(app.services.loads, { payerPartyId: m.partyId, memberPartyId: m.partyId, method: 'card', amount: money(minor, 'USD'), paymentMethodId: 'pm_ok', ...(purse2 === 'ILS' ? { purse: purse2 } : {}) }, `t2230-load-${++loads}`, NOW);
+  const rates = () => app.services.rates.publishFromPort('USD/ILS', 3_700_000n, NOW);
+  /** What the provider says of the references kept by `keepReference`. */
+  let says: 'pending' | 'succeeded' | 'failed' = 'pending';
+
+  /**
+   * The next Close meets a provider that cannot refund, finance find the refund of `l` unpaid and return it, and then a reference is kept for it,
+   * as of a call that was under way: the provider reads it as `says`.
+   */
+  async function returnedPayable(m: Member, l: { transfer: { id: string } }): Promise<void> {
+    const no = vi.spyOn(funding(), 'refund').mockRejectedValue(new FundingError('UNSUPPORTED_METHOD', 'no refunds here'));
+    expect((await close2(m)).state).toBe('refunding');
+    no.mockRestore();
+    const t = (await refundOf(m, l))!;
+    const finance = new ClosureRefunds({ db, approvals: app.services.approvals, audit: app.services.audit, closure: app.services.closure, transfers: app.services.transfers, market: 'US' });
+    const actor = (subject: string) => ({ partyId: uuidv7(), role: 'finance' as const, subject });
+    const p = await finance.propose(t.id, { outcome: 'not_paid' }, `t2230-${t.id}`, actor('finance-a'), NOW);
+    await finance.approve(t.id, p.id, actor('finance-b'), NOW);
+    await linkRef(db, { entityType: 'refund', entityId: t.id, provider: 'simulator', externalId: `re_t2230_${t.id}` });
+    says = 'pending';
+    const real = funding().getRefund.bind(funding());
+    vi.spyOn(funding(), 'getRefund').mockImplementation(async (id) => (id.startsWith('re_t2230_') ? { refundId: id, loadId: 'ld', amount: money(1n, 'USD'), status: says } : real(id)));
+  }
+
+  it('no other load gives it back while the provider may pay it; once it reads failed, the next Close refunds and closes', async () => {
+    const m = await register('+12125558801');
+    const older = await add(m, 3_000n);
+    const newer = await add(m, 3_000n);
+    await spend(m, 3_000n);
+    await returnedPayable(m, newer);
+    const ask = vi.spyOn(funding(), 'refund');
+    for (const read of ['pending', 'succeeded'] as const) {
+      says = read;
+      expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'REFUND_FAILED' });
+      // Past the minute in which finance's end of the refund is the reason given.
+      expect(await app.services.closure.close(m.partyId, new Date(NOW.getTime() + 120_000))).toMatchObject({ state: 'blocked', blockedReason: 'NO_REFUND_SOURCE' });
+    }
+    expect(ask).not.toHaveBeenCalled();
+    expect(await refundOf(m, older)).toBeUndefined();
+    expect([await purse(m), (await app.services.identity.findUser(m.partyId))!.status]).toEqual([[3_000n, 0n], 'active']);
+    says = 'failed';
+    expect(await close2(m)).toMatchObject({ state: 'closed' });
+    expect(ask.mock.calls.map((c) => c[0].amount)).toEqual([money(3_000n, 'USD')]);
+    expect([funding().refundCount(await vendorOf(older)), funding().refundCount(await vendorOf(newer))]).toEqual([0, 1]);
+    expect(await purse(m)).toEqual([0n, 0n]);
+  });
+
+  it('of a wallet that holds more, only the rest is refunded', async () => {
+    const m = await register('+12125558802');
+    const older = await add(m, 4_000n);
+    const newer = await add(m, 3_000n);
+    await spend(m, 4_000n);
+    await returnedPayable(m, newer);
+    await spend(m, -2_000n);
+    expect(await close2(m)).toMatchObject({ state: 'blocked' });
+    expect((await refundOf(m, older))!.amount).toEqual(money(2_000n, 'USD'));
+    expect(await purse(m)).toEqual([3_000n, 0n]);
+    says = 'failed';
+    expect(await close2(m)).toMatchObject({ state: 'closed' });
+    expect((await refundOf(m, newer, ':2'))!.amount).toEqual(money(3_000n, 'USD'));
+    expect([funding().refundCount(await vendorOf(older)), funding().refundCount(await vendorOf(newer))]).toEqual([1, 1]);
+  });
+
+  it.each([['USD', 'ILS'], ['ILS', 'USD']] as const)('the %s amount stays out of %s purse refunds alone: the other purse is refunded in full', async (held, other) => {
+    await rates();
+    const m = await register(held === 'USD' ? '+12125558803' : '+12125558804');
+    const older = await add(m, 3_000n, held);
+    const newer = await add(m, 3_000n, held);
+    const each = (await purse(m, held))[0]! / 2n;
+    await spend(m, each, held);
+    await returnedPayable(m, newer);
+    await add(m, 5_000n, other);
+    expect(await close2(m)).toMatchObject({ state: 'blocked' });
+    expect(await refundOf(m, older)).toBeUndefined();
+    expect([await purse(m, held), await purse(m, other)]).toEqual([[each, 0n], [0n, 0n]]);
   });
 });
