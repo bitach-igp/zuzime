@@ -250,6 +250,16 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
   });
 
+  it('T-2232: the words of a payment on a failed load cover a load that ended and a load still open with a reversed journal', () => {
+    const { label, hint } = KIND_WORDS.load_paid_after_failure;
+    expect(label).toBe('Payment on an ended load or a reversed journal');
+    expect(hint).toContain('had failed, or was cancelled or reversed');
+    expect(hint).toContain('still open with a reversed journal');
+    expect(hint).toContain('journal_reversed');
+    expect(hint).toContain('deciding this case does not end it');
+    expect(hint).toContain("check the load's journals and the member's wallet");
+  });
+
   it('T-1833: the two eSIM kinds have a label and a hint that says what to check before anything else', () => {
     const { addon_fulfilment_unknown: unknown, addon_refund_closed: closed } = KIND_WORDS;
     expect(unknown.label).toBe('Travel eSIM purchase, outcome unknown');

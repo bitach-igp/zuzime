@@ -1226,6 +1226,53 @@ describe('TST-WAL-005, TST-LED-001: a refusal that stopped after it reversed the
     await finished(m);
   });
 
+  describe('a provider return of a refused load, stopped after each of its reversals (T-2232)', () => {
+    /** A refusal that booked to suspense and left the load with the credit, its hold still standing. */
+    const refused = async () => {
+      phone += 1;
+      const partyId = await register(`+12125550${phone}`);
+      const p = await pulled(app.services.loads, partyId, { method: 'ach', pm: 'pm_bank', minor: 4_000n });
+      await app.services.loads.applyVendorLoad(p.vendorLoadId, NOW);
+      await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [partyId]);
+      host.simulators.funding.settle(p.vendorLoadId);
+      await recordCreditBegan(db, { transferId: p.transfer.id, workflowId: p.key, provider: 'simulator', attempt: 1 });
+      const spy = vi.spyOn(app.services.ledger, 'reverse').mockRejectedValue(new Error('stopped'));
+      await expect(release(p.transfer.id)).rejects.toThrow('stopped');
+      spy.mockRestore();
+      expect((await cases('load_member_closed')).find((c) => c.dedupe_key === `load-member-closed:${p.transfer.id}`)!.payload).toMatchObject({ stage: 'after_credit' });
+      return { partyId, ...p };
+    };
+
+    const NEXT = {
+      'the release job': (m: Awaited<ReturnType<typeof refused>>) => release(m.transfer.id),
+      'the sweep': (m: Awaited<ReturnType<typeof refused>>) => app.services.loads.applyVendorLoad(m.vendorLoadId, DUE),
+    };
+
+    it.each([1, 2].flatMap((n) => (['the release job', 'the sweep'] as const).map((next) => [n, next] as const)))('stopped after reversal %i, %s ends it with the provider\'s code, each journal reversed once', async (n, next) => {
+      const m = await refused();
+      const getLoad = host.simulators.funding.getLoad.bind(host.simulators.funding);
+      vi.spyOn(host.simulators.funding, 'getLoad').mockImplementation(async (id) => ({ ...(await getLoad(id)), status: 'failed', failureCode: 'R01' }));
+      const reverse = app.services.ledger.reverse.bind(app.services.ledger);
+      let done = 0;
+      const spy = vi.spyOn(app.services.ledger, 'reverse').mockImplementation(async (...a: Parameters<typeof reverse>) => {
+        const out = await reverse(...a);
+        done += 1;
+        if (done === n) throw new Error('stopped');
+        return out;
+      });
+      await expect(app.services.loads.fail((await app.services.transfers.get(m.transfer.id))!, 'R01', DUE)).rejects.toThrow('stopped');
+      spy.mockRestore();
+      expect((await app.services.transfers.get(m.transfer.id))!.state).toBe('pending_hold');
+
+      expect(await NEXT[next](m)).toMatchObject({ state: 'failed', failureCode: 'R01' });
+      for (const key of [holdKey(m.key), closedKey(m.key)]) expect(await count(`select count(*)::int as n from ledger.journal r join ledger.journal j on j.id = r.reverses_id where j.idempotency_key = $1`, [key]), key).toBe(1);
+      expect(await suspenseNet(m.transfer.id)).toBe(0n);
+      expect(await partnerNet(m.transfer.id)).toBe(0n);
+      expect((await usd(m.partyId)).holds.minor).toBe(0n);
+      expect((await usd(m.partyId)).available.minor).toBe(0n);
+    });
+  });
+
   it('a hold that still stands is not finished from the records', async () => {
     await leftAlone(await stopped('hold_reversal'));
   });
