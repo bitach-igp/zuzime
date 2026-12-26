@@ -720,3 +720,28 @@ describe('one order at a time (T-1927)', () => {
     }
   });
 });
+
+describe('card details open for an activated card (TST-CRD-002, TST-CRD-009, REQ-CRD-002)', () => {
+  it('the details token of an inactive card is refused without asking the processor; activated or frozen it is given; closed it is refused', async () => {
+    await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
+    const ordered = await order(IL, 'details-order-1');
+    expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
+    const { id } = ordered.body as CardBody;
+    const post = (path: string, body: unknown, key: string) => call('POST', `/v1/cards/${id}/${path}`, body, { 'idempotency-key': key, 'x-step-up': stepUpToken });
+    const details = () => call('POST', `/v1/cards/${id}/details-token`, undefined, { 'x-step-up': stepUpToken });
+    const given = { status: 200, body: { token: expect.stringMatching(/^sdt_/), expiresAt: expect.any(String) } };
+    const spy = vi.spyOn(host.simulators['card-issuing'], 'showDetailsToken');
+
+    expect(await details()).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(spy).not.toHaveBeenCalled();
+    expect((await post('activate', { last4: await printed(id) }, 'details-activate-1')).status).toBe(200);
+    expect(await details()).toMatchObject(given);
+    expect((await post('status', { status: 'frozen' }, 'details-freeze-1')).status).toBe(200);
+    expect(await details()).toMatchObject(given);
+    expect((await post('status', { status: 'closed' }, 'details-close-1')).status).toBe(200);
+    spy.mockClear();
+    expect(await details()).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

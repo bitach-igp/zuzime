@@ -1,7 +1,7 @@
 // Narrow API surfaces per screen, bound to the typed SDK client in `sdkApi()`. View models depend
 // on these interfaces only, so tests inject fakes and no screen touches `fetch` or vendor code.
 import { createContext, useContext } from 'react';
-import { ERROR_CODES, money, type Money } from '@zuz/domain';
+import { ERROR_CODES, money, toWire, type Money } from '@zuz/domain';
 import { ApiError, type ApiProblem, type Client, type Schemas } from '@zuz/sdk';
 import type { Locale } from './i18n.ts';
 import type { PushRegistrar } from './push.ts';
@@ -180,7 +180,8 @@ export interface PasskeysAndDevicesApi {
 
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
-  createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
+  /** `expectedPrice`: the price shown. A higher one now is refused with QUOTE_EXPIRED and the price in the problem (T-2226). */
+  createAddonOrder(input: { sku: string; expectedPrice: Money }, idempotencyKey: string): Promise<AddonOrder>;
   /** The member's own orders, newest first, a page at a time (T-1836). */
   listAddonOrders(query?: { kind?: AddonOrderDetail['kind']; cursor?: string }, signal?: AbortSignal): Promise<AddonOrderPage>;
   getAddonOrder(id: string, signal?: AbortSignal): Promise<AddonOrderDetail>;
@@ -836,7 +837,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     },
     club: {
       listCatalogue: () => client.get('/catalogue'),
-      createAddonOrder: ({ sku }, idempotencyKey) => client.post('/addon-orders', { body: { sku, quantity: 1 }, idempotencyKey }),
+      createAddonOrder: ({ sku, expectedPrice }, idempotencyKey) => client.post('/addon-orders', { body: { sku, quantity: 1, expectedPrice: toWire(expectedPrice) }, idempotencyKey }),
       listAddonOrders: (query, signal) => client.get('/addon-orders', { ...(query ? { query } : {}), ...(signal ? { signal } : {}) }),
       getAddonOrder: (id, signal) => client.get('/addon-orders/{id}', { path: { id }, ...(signal ? { signal } : {}) }),
       getCapabilities: (signal) => client.get('/me/capabilities', signal ? { signal } : {}),
@@ -1065,8 +1066,8 @@ export function problemOf(e: unknown): ApiProblem | undefined {
   return e instanceof ApiError ? e.problem : undefined;
 }
 
-/** A money extra of a refusal (`remaining`, `available`) with the problem's `currency`, as minor units; undefined when either is missing or malformed (T-1423). */
-export function problemMoney(e: unknown, member: 'remaining' | 'available'): Money | undefined {
+/** A money extra of a refusal (`remaining`, `available`, `price`) with the problem's `currency`, as minor units; undefined when either is missing or malformed (T-1423). */
+export function problemMoney(e: unknown, member: 'remaining' | 'available' | 'price'): Money | undefined {
   const p = problemOf(e);
   const minor = p?.[member];
   const currency = p?.['currency'];

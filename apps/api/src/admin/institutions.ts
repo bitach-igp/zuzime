@@ -6,10 +6,10 @@
 // once; the org_* role leaves the member's token at their next sign-in.
 // T-1932: a removal ends the person's open staff grants of that institution in the same transaction as
 // the row. A grant change, an approval, a proposal and a removal of one person each take that person's
-// lock first, then the approval rows, then the staff row (then the audit chain); the token role lives
-// outside SQL and follows the row after the commit.
-// T-2120: an account closure, and a team change that removes or demotes an admin, take the institution's
-// admin lock before the person's, and count the other admins behind it.
+// lock before any row, then the approval rows, then the staff row (then the audit chain); the token role
+// lives outside SQL and follows the row after the commit.
+// T-2120, T-2250: an account closure, a directory removal, and a team change that removes or demotes an
+// admin, take the institution's admin lock before the person's, and count the other admins behind it.
 // T-2121: a grant, its approval and an accepted invite read the account's status again under the person's
 // lock and are refused for a closed account.
 // T-2155: a removal or a lower role that leaves the institution with no active admin is made only when the

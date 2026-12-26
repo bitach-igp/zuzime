@@ -221,11 +221,30 @@ export function doneWords(done: string | undefined): string | undefined {
   }
 }
 
-/** A refusal, carried back on the redirect, in words. */
-export function errorWords(code: string | undefined): string | undefined {
+/** What every refused resolution of an unanswered membership request ends with (T-2221). */
+const STILL_OPEN = 'The case is still open and nothing changed. Leave it open and do not dismiss it: a dismissal is final, and the request goes on holding the member.';
+
+/** A refusal, carried back on the redirect, in words. `c` is the case on the page. */
+export function errorWords(code: string | undefined, c?: OpsCase): string | undefined {
+  // T-2221: the words of a refused resolution are true of an unanswered membership request whose case is still open, and of nothing else.
+  const stillHeld = c !== undefined && isUnconfirmed(c) && isOpen(c);
   switch (code) {
     case undefined:
       return undefined;
+    case 'request_settling':
+      return stillHeld ? `A call to the billing provider for this request may still be on its way. Resolve it again a little later. ${STILL_OPEN}` : errorWords('CONFLICT');
+    case 'unaccounted_subscription':
+      return stillHeld
+        ? `The billing provider holds a live subscription of this customer that carries no requestKey in its metadata and that no membership accounts for. Look up the customer of the payer (funderPartyId) there, end only what should not be there among those with no requestKey, then resolve again. A subscription that carries a requestKey may belong to this request or to another open one: do not end it for lacking a membership. ${STILL_OPEN}`
+        : errorWords('CONFLICT');
+    case 'more_than_one_subscription':
+      return stillHeld
+        ? `The billing provider holds more than one live subscription for this request: they carry the same requestKey in their metadata. Look up the customer of the payer (funderPartyId) there, end only the ones of these that should not be there, then resolve again. A subscription with another requestKey may belong to another open request: do not end it for lacking a membership. ${STILL_OPEN}`
+        : errorWords('CONFLICT');
+    case 'resolve_UNAVAILABLE':
+      return stillHeld ? `The billing provider could not be read. Try again. ${STILL_OPEN}` : errorWords('UNAVAILABLE');
+    case 'resolve_FORBIDDEN':
+      return stillHeld ? `Finance or an admin resolves this case. ${STILL_OPEN}` : errorWords('FORBIDDEN');
     case 'fx_missing':
       return 'Say what the statement shows, its reference and why. Nothing was sent.';
     case 'fx_CONFLICT':
