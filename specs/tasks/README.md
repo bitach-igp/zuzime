@@ -1505,6 +1505,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2222](T-2222.md) | INS | An institution's withdrawal or bank pull with no answer is said as not confirmed, and pressing again is the same request (reviewer-money) | REQ-PO-001, REQ-INS-009 | BUILT 2026-12-26 (#1644). |
 | [T-2225](T-2225.md) | MKT | An add-on order is not made at a higher price than the one it was asked at (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-26 (#1645). |
 | [T-2253](T-2253.md) | AUTH | The console's sign-in callback carries the browser's address (reviewer-money) | REQ-AUTH-008 | BUILT 2026-12-26 (#1657). |
+| [T-2221](T-2221.md) | ADM | The console names each answer to the resolution of an unanswered membership request (reviewer-money) | REQ-BIL-002, REQ-ADM-005 | BUILT 2026-12-26 (#1658). |
 | [T-2227](T-2227.md) | INS | A withdrawal form that was sent is not sent again while the list opens (after T-2222; reviewer-money) | REQ-INS-004 | BUILT 2026-12-26 (#1655). |
 | [T-2223](T-2223.md) | INS | A new allowance schedule with no answer is not made twice, and a run that is still paying says so (after T-2222; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-26 (#1652). |
 | [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | BUILT 2026-12-26 (#1651). |
