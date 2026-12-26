@@ -229,7 +229,7 @@ function summaryOf(r: Row): string {
       case LOAD_PAID_AFTER_EXPIRY_CASE:
         return ['payment after the page expired', amountText(p['amount']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
       case LOAD_PAID_AFTER_FAILURE_CASE:
-        return ['payment on an ended load', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
+        return [p['reason'] === 'journal_reversed' ? 'payment on a load with a reversed journal' : 'payment on an ended load', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
       case CLOSED_CASE:
         return ['load for a closed member', loadWord(p['stage']), uuidText(p['transferId'])];
       case CLOSED_REFUND_FAILED_CASE:

@@ -567,8 +567,9 @@ export class LoadService implements LoadActivities {
     // of a closed member's load too, as it did under T-1351: that load is left to its failure.
     const closed = fresh.state === 'pending_hold' && (await this.closedMember(transfer));
     const posted = await loadJournals(this.d.db, transfer);
-    // A release that began is resumed by the sweep: with a reversed journal and the money at the vendor it is left as it is (T-2159). A held load is refused.
-    if (fresh.state === 'pending' && vendor && (await this.toldReversed(fresh, { status: vendor.status, loadId: vendor.loadId, ids: livePaymentIds(vendor) }, now))) return fresh;
+    // A held load, or a release that began, with a reversed journal and the money at the vendor is left as it is and finance is told (T-2159,
+    // T-2232): nothing is posted or credited. A held load of a closed member is refused below and left to its failure.
+    if (!closed && vendor && (await this.toldReversed(fresh, { status: vendor.status, loadId: vendor.loadId, ids: livePaymentIds(vendor) }, now))) return fresh;
     refuseReversed(posted);
     if (standing(posted.release)) return this.finishRelease(fresh, posted.release.id, now);
     // The hold already converted: the release moves the credited amount within the purse currency.
@@ -627,7 +628,8 @@ export class LoadService implements LoadActivities {
     const decide = async (): Promise<boolean> => {
       // A refund found `created` was never sent: it is cancelled here, counts as none, and the return reverses `:closed` itself (T-1396).
       let refund = code === MEMBER_CLOSED ? undefined : await countedRefund(this.d.transfers, transfer, now);
-      const keys = [...STEPS.map((s) => keyOf[s](workflowId)), ...(code === MEMBER_CLOSED || refund ? [] : [closedKey(workflowId)])];
+      // A return that reverses the suspense booking does so first (T-2232): stopped after any reversal, it is not read as a stopped refusal (`refusalStopped`).
+      const keys = [...(code === MEMBER_CLOSED || refund ? [] : [closedKey(workflowId)]), ...STEPS.map((s) => keyOf[s](workflowId))];
       if (refund) await openClosedReturnedCase(this.d.db, current, refund, code, now);
       for (const key of keys) {
         const posted = await this.d.db.query<{ id: string }>(`select id from ledger.journal j where idempotency_key = $1 and not exists (select 1 from ledger.journal r where r.reverses_id = j.id)`, [key]);
@@ -802,7 +804,7 @@ export class LoadService implements LoadActivities {
 
   /**
    * A closed member's refusal that stopped after its closing failure reversed the hold: the suspense booking stands, and the money is left with the
-   * credit (the `after_credit` case) or its refund was sent. A vendor return reverses the booking or cancels an unsent refund, and is not this.
+   * credit (the `after_credit` case) or its refund was sent. With no refund sent, a vendor return reverses the booking before the hold and is not this.
    */
   private async refusalStopped(load: Transfer): Promise<boolean> {
     const r = await this.d.db.query(
