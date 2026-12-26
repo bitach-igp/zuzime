@@ -1,7 +1,10 @@
 // Dunning, pause/resume and the 10-month term (T-0303). Consumes BillingPort events from the
 // webhook store: a failed invoice moves the membership to past_due and schedules the vendor's
-// smart retry (3, 5, 7 days); the third failure pauses collection and the membership; a paid
-// invoice resumes it; the tenth paid invoice ends the academic-year term at period end.
+// smart retry (3, 5, 7 days); the third failure pauses collection and the membership; the payment
+// of the last failed invoice, or of a newer one, resumes it; the tenth paid invoice ends the academic-year term at period end.
+// An invoice counts as one paid invoice, however many events say that it was paid (T-2220): a further one is recorded and changes nothing.
+// The payment of an older invoice is counted and leaves the status, the number of failures and collection as they are. An invoice is as
+// old as the provider's time of the first event applied of it; the marker of an applied invoice event keeps that time and the invoice's id.
 // A paid invoice takes no further failure (T-2160): one that arrives after the payment was applied is recorded and changes nothing,
 // and so is a failure of a membership that is paused or cancelled already.
 // The funder is told by push, through NoticeGate (T-1854), which finds their devices and language and asks their preferences.
@@ -32,6 +35,16 @@ export function termEnd(createdAt: string, termMonths: number): string {
 
 /** The record, among the dedupe markers, that this invoice's payment was applied. */
 const paidMarker = (invoiceId: string): string => `invoice-paid:${invoiceId}`;
+
+type InvoiceEvent = Extract<BillingEvent, { type: 'invoice.paid' | 'invoice.payment_failed' }>;
+
+/** What the marker of an applied invoice event keeps. `failure` numbers a membership's applied failures, in the order applied. */
+interface Kept {
+  membershipId: string;
+  invoiceId?: string | undefined;
+  occurredAt?: string | undefined;
+  failure?: number;
+}
 
 export class DunningService {
   private readonly db: Database;
@@ -67,11 +80,15 @@ export class DunningService {
     if (event.type === 'invoice.payment_failed') {
       // Also where collection has stopped already: there is nothing left to pause, and the events that follow must not wait behind this.
       const spent = m.status === 'paused' || m.status === 'cancelled' || (event.invoiceId !== undefined && (await this.seen(paidMarker(event.invoiceId))));
-      if (!spent) return this.onFailed(m, event.eventId, now);
+      if (!spent) return this.onFailed(m, event, now);
       await this.marker(this.db, event.eventId, now);
       return this.result(m, await this.paidCount(m.id));
     }
-    if (event.type === 'invoice.paid') return this.onPaid(m, event.eventId, event.invoiceId, now);
+    if (event.type === 'invoice.paid') {
+      if (event.invoiceId === undefined || !(await this.seen(paidMarker(event.invoiceId)))) return this.onPaid(m, event, now);
+      await this.marker(this.db, event.eventId, now);
+      return this.result(m, await this.paidCount(m.id));
+    }
     const s = event.subscription.status;
     if (s === 'cancelled' && m.status !== 'cancelled') await this.commit(m.id, event.eventId, now, 'cancelled');
     else await this.marker(this.db, event.eventId, now);
@@ -96,27 +113,30 @@ export class DunningService {
     return (await this.memberships.get(m.id))!;
   }
 
-  private async onFailed(m: Membership, eventId: string, now: Date): Promise<DunningResult> {
+  private async onFailed(m: Membership, event: InvoiceEvent, now: Date): Promise<DunningResult> {
+    const { eventId } = event;
     const attempt = m.dunningAttempts + 1;
     if (attempt >= MAX_ATTEMPTS) {
       const ref = await this.subRef(m.id);
-      await this.unlessDone(ref, (s) => s === 'paused' || s === 'cancelled', () => this.billing.pause(ref, `dunning-pause:${m.id}:${eventId}`));
-      await this.tell(m, 'billing.paused', { reason: 'payment_failed', attempt: String(attempt) }, now, eventId);
-      await this.commit(m.id, eventId, now, 'paused', { dunningAttempts: attempt });
+      const found = await this.unlessDone(ref, (s) => s === 'paused' || s === 'cancelled', () => this.billing.pause(ref, `dunning-pause:${m.id}:${eventId}`));
+      // A subscription that has ended is not paused: there is no pause to tell of.
+      if (found !== 'cancelled') await this.tell(m, 'billing.paused', { reason: 'payment_failed', attempt: String(attempt) }, now, eventId);
+      await this.commit(m.id, eventId, now, 'paused', { dunningAttempts: attempt }, event);
       return this.result((await this.memberships.get(m.id))!, await this.paidCount(m.id), attempt);
     }
     const retryDays = DUNNING_SCHEDULE_DAYS[attempt - 1]!;
     const nextRetryAt = new Date(now.getTime() + retryDays * 86_400_000).toISOString();
     await this.tell(m, 'billing.payment_failed', { attempt: String(attempt), retryDays: String(retryDays) }, now, eventId);
-    await this.commit(m.id, eventId, now, 'past_due', { dunningAttempts: attempt });
+    await this.commit(m.id, eventId, now, 'past_due', { dunningAttempts: attempt }, event);
     return { ...this.result((await this.memberships.get(m.id))!, await this.paidCount(m.id), attempt), nextRetryAt };
   }
 
-  private async onPaid(m: Membership, eventId: string, invoiceId: string | undefined, now: Date): Promise<DunningResult> {
-    await this.db.query(`insert into billing.entitlement_consumption (idempotency_key, membership_id, key, amount, period_start) values ($1, $2, 'invoice.paid', 1, $3) on conflict do nothing`, [`paid:${eventId}`, m.id, now.toISOString().slice(0, 10)]);
+  private async onPaid(m: Membership, event: InvoiceEvent, now: Date): Promise<DunningResult> {
+    const { eventId, invoiceId, occurredAt } = event;
+    await this.db.query(`insert into billing.entitlement_consumption (idempotency_key, membership_id, key, amount, period_start) values ($1, $2, 'invoice.paid', 1, $3) on conflict do nothing`, [`paid:${invoiceId ?? eventId}`, m.id, now.toISOString().slice(0, 10)]);
     const paid = await this.paidCount(m.id);
-    const reactivate = m.status === 'paused' || m.status === 'past_due';
-    if (m.status === 'paused') {
+    const reactivate = (m.status === 'paused' || m.status === 'past_due') && !(await this.olderThanLastFailure(m.id, event));
+    if (reactivate && m.status === 'paused') {
       const ref = await this.subRef(m.id);
       await this.unlessDone(ref, (s) => s !== 'paused', () => this.billing.resume(ref, `resume:${m.id}:${eventId}`));
     }
@@ -128,35 +148,64 @@ export class DunningService {
     // The state change, the event's marker and the invoice's, or none of them.
     await this.db.transaction(async (tx) => {
       if (reactivate) await this.memberships.setStatus(m.id, 'active', now, { dunningAttempts: 0 }, tx);
-      await this.marker(tx, eventId, now);
+      await this.marker(tx, eventId, now, { membershipId: m.id, invoiceId, occurredAt });
       if (invoiceId !== undefined) await this.marker(tx, paidMarker(invoiceId), now);
     });
     return this.result((await this.memberships.get(m.id))!, paid);
   }
 
   /**
+   * Whether the paid invoice is older than the one whose failure was applied last, this payment counted among its events. It is not
+   * when it is that invoice, nor when either of the two has no id or no time.
+   */
+  private async olderThanLastFailure(membershipId: string, { invoiceId, occurredAt }: InvoiceEvent): Promise<boolean> {
+    if (invoiceId === undefined || occurredAt === undefined) return false;
+    const r = await this.db.query<{ older: boolean }>(
+      `with kept as (
+         select payload->>'invoiceId' as invoice, (payload->>'occurredAt')::timestamptz as at, (payload->>'failure')::int as failure
+           from ops.inbound_event where provider = 'stripe' and payload->>'type' = 'dunning' and payload->>'membershipId' = $1
+       ), last as (select invoice from kept where failure is not null order by failure desc limit 1)
+       select coalesce(last.invoice <> $2
+                and least($3::timestamptz, (select min(at) from kept where invoice = $2)) < (select min(at) from kept where invoice = last.invoice), false) as older
+         from last`,
+      [membershipId, invoiceId, occurredAt],
+    );
+    return r.rows[0]?.older ?? false;
+  }
+
+  /**
    * A vendor call for an event, which is applied again until it succeeds. One the vendor refuses because the subscription is where the
    * call would leave it, or has ended, is done (T-2160): the keys an adapter keeps do not outlive its process.
+   * Answers the status that made a refused call done, and nothing when the call went through.
    */
-  private async unlessDone(subscriptionId: string, done: (status: SubscriptionStatus) => boolean, call: () => Promise<unknown>): Promise<void> {
+  private async unlessDone(subscriptionId: string, done: (status: SubscriptionStatus) => boolean, call: () => Promise<unknown>): Promise<SubscriptionStatus | undefined> {
     try {
       await call();
+      return undefined;
     } catch (e) {
-      if (!(e instanceof BillingError && e.code === 'INVALID_STATE') || !done((await this.billing.get(subscriptionId)).status)) throw e;
+      if (!(e instanceof BillingError && e.code === 'INVALID_STATE')) throw e;
+      const { status } = await this.billing.get(subscriptionId);
+      if (!done(status)) throw e;
+      return status;
     }
   }
 
-  /** The state change and the dedupe marker, or neither. */
-  private async commit(id: string, eventId: string, now: Date, status: Membership['status'], extra: { dunningAttempts?: number } = {}): Promise<void> {
+  /** The state change and the dedupe marker, or neither. The marker of a failure keeps its invoice and its number. */
+  private async commit(id: string, eventId: string, now: Date, status: Membership['status'], extra: { dunningAttempts?: number } = {}, failure?: InvoiceEvent): Promise<void> {
     await this.db.transaction(async (tx) => {
       await this.memberships.setStatus(id, status, now, extra, tx);
-      await this.marker(tx, eventId, now);
+      await this.marker(tx, eventId, now, failure ? { membershipId: id, invoiceId: failure.invoiceId, occurredAt: failure.occurredAt, failure: await this.nextFailure(tx, id) } : undefined);
     });
   }
 
+  private async nextFailure(client: SqlClient, membershipId: string): Promise<number> {
+    const r = await client.query<{ n: number }>(`select coalesce(max((payload->>'failure')::int), 0) + 1 as n from ops.inbound_event where provider = 'stripe' and payload->>'type' = 'dunning' and payload->>'membershipId' = $1`, [membershipId]);
+    return r.rows[0]!.n;
+  }
+
   /** The dedupe marker is a processed record by construction (processed_at = now): it never reads as a pending webhook. */
-  private async marker(client: SqlClient, eventId: string, now: Date): Promise<void> {
-    await client.query(`insert into ops.inbound_event (provider, event_id, signature_ok, payload, market, processed_at) values ('stripe', $1, true, $2, $3, $4) on conflict do nothing`, [`dunning:${eventId}`, JSON.stringify({ type: 'dunning' }), this.market, now]);
+  private async marker(client: SqlClient, eventId: string, now: Date, kept?: Kept): Promise<void> {
+    await client.query(`insert into ops.inbound_event (provider, event_id, signature_ok, payload, market, processed_at) values ('stripe', $1, true, $2, $3, $4) on conflict do nothing`, [`dunning:${eventId}`, JSON.stringify({ type: 'dunning', ...kept }), this.market, now]);
   }
 
   private async paidCount(membershipId: string): Promise<number> {
