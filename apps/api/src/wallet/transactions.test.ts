@@ -382,6 +382,61 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
     expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 99_800n, balance: 99_800n });
   });
 
+  it('which journals add nothing to spending: those out of force, and a reversal of a reversal while what it restores is counted (T-2234)', async () => {
+    const who = await person();
+    await load(who, 100_000n, 'ILS');
+    tick();
+    const fees = await il.services.accounts.systemAccount('fee_income', 'ILS');
+    await il.services.ledger.post({ idempotencyKey: 'fee-in-line', kind: 'fee', effectiveAt: now, postings: [{ accountId: who.wallet.ILS, currency: 'ILS', amountMinor: 100n }, { accountId: fees, currency: 'ILS', amountMinor: -100n }] });
+    const auth = await authorize(who, 500n);
+    const fee = await journalId('fee-in-line');
+    const hold = await journalId(`jit:${auth}`);
+    const ids = [fee, hold];
+    const nothing = async (since?: Date) => [...(await il.services.transactions.reversedAmong(ids, since))].sort();
+    const sorted = (...of: string[]) => of.sort();
+    const undo = async (id: string) => {
+      tick();
+      const r = await il.services.ledger.reverse(id, `${key('undo')}:reverse`, { effectiveAt: now });
+      ids.push(r.id);
+      return r.id;
+    };
+
+    expect(await nothing()).toEqual([]);
+    const correction = await undo(fee);
+    expect(await nothing()).toEqual([fee]);
+    const back = await undo(correction); // the fee is in force again and is what counts
+    expect(await nothing()).toEqual(sorted(correction, back));
+    expect(await nothing(now)).toEqual([correction]); // asked from after the fee: the row that put it back counts
+    const again = await undo(back);
+    const feeLine = [fee, back, again];
+    expect(await nothing()).toEqual(sorted(...feeLine)); // the first correction counts, once
+
+    await undo(hold);
+    expect(await nothing()).toEqual(sorted(...feeLine, hold));
+    tick();
+    await clear(auth, 200n);
+    const claim = await journalId(`jit:${auth}:late`);
+    ids.push(claim);
+    expect(await nothing()).toEqual(sorted(...feeLine));
+    const claimCorrection = await undo(claim);
+    expect(await nothing()).toEqual(sorted(...feeLine, hold, claim));
+    const claimBack = await undo(claimCorrection);
+    expect(await nothing()).toEqual(sorted(...feeLine, claimCorrection, claimBack));
+
+    // A cancelled send stays reversed by its transfer: taking the cancel's reversal back is the row that counts.
+    tick();
+    const { transfer } = await send(who, await person(), 60_000n, 'ILS');
+    tick();
+    await il.services.p2p.cancel(who.partyId, transfer.id, now);
+    const sent = (await store.query<{ id: string; cancel: string }>(`select h.id, r.id as cancel from ledger.journal h join ledger.journal r on r.reverses_id = h.id where h.transfer_id = $1 and h.reverses_id is null`, [transfer.id])).rows[0]!;
+    ids.splice(0, ids.length, sent.id, sent.cancel);
+    const taken = await undo(sent.cancel);
+    expect(await nothing()).toEqual([sent.cancel]);
+    const cancelledAgain = await undo(taken);
+    const takenAgain = await undo(cancelledAgain); // the first taking back still counts, so this one does not
+    expect(await nothing()).toEqual(sorted(sent.cancel, cancelledAgain, takenAgain));
+  });
+
   it.each(['ILS', 'USD'] as const)('a held send gives the recipient no row until released, then one p2p row in %s; the sender has one row throughout', async (receives) => {
     const from = await person();
     const to = await person();

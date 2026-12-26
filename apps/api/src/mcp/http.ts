@@ -41,7 +41,7 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
       let cursor: string | undefined;
       do {
         const page = await d.transactions.page(accountId, partyId, cursor, 100, since);
-        const reversed = await d.transactions.reversedAmong(page.items.map((t) => t.id));
+        const reversed = await d.transactions.reversedAmong(page.items.map((t) => t.id), since);
         rows.push(...page.items.map((t) => ({ ...t, amount: fromWire(t.amount) as Money, hasReversal: reversed.has(t.id) })).filter(match ?? (() => true)));
         cursor = page.nextCursor;
         // With a filter, only a further match says one was left out: read on to it or to the end of the feed.
