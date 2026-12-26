@@ -11,11 +11,12 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
+import { CARD_SPEND_ENTITLEMENT, closedPhysicalCards, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
 import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
 import { endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
+import { parseShipTo, PhysicalCardService } from './physical.ts';
 import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 let db: TestDatabase;
@@ -1063,5 +1064,153 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     expect((await m.spend(1n, at(5_000))).answer).toBe(LIM);
     await correct(authIds[1]!, lateKey(authIds[1]!));
     expect((await m.spend(1n, at(6_000))).answer).toBe('APPROVED');
+  });
+});
+
+describe('a physical card keeps the spend of the closed physical cards (T-2241, TST-CRD-003, TST-CRD-005, TST-CRD-009)', () => {
+  const N = new Date('2026-11-15T12:00:00Z');
+  const at = (ms: number) => new Date(N.getTime() + ms);
+  const DAY = 86_400_000;
+  const LIM = 'LIMIT_EXCEEDED';
+  const SHIP = parseShipTo({ name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' });
+
+  /** A T2 member with money, an open virtual card, and an active physical card under the same limits. */
+  async function member(limits: { daily?: bigint; monthly?: bigint }) {
+    const party = uuidv7(NOW);
+    const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${party}`, sessionId: s.sessionId, status: 'approved' }), now: NOW });
+    const purse = await app.services.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `load:${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: purse, currency: 'ILS', amountMinor: -100_000n }] });
+    const physical = new PhysicalCardService(db, sim, app.services.kyc, app.services.cards, new StaticFlags(undefined, { 'card.physical': true }));
+    const wire = controlsToWire({ ...DEFAULT_VIRTUAL_CONTROLS, ...(limits.daily ? { dailyLimit: money(limits.daily, 'ILS') } : {}), ...(limits.monthly ? { monthlyLimit: money(limits.monthly, 'ILS') } : {}) });
+    const limit = (id: string) => db.query(`update cards.card set controls = $2 where id = $1`, [id, JSON.stringify(wire)]);
+    const row = async (id: string) => (await db.query<{ id: string; processor_card_id: string; last4: string }>(`select id, processor_card_id, last4 from cards.card where id = $1`, [id])).rows[0]!;
+    const virtual = await row((await db.query<{ id: string }>(`select id from cards.card where party_id = $1 and type = 'virtual'`, [party])).rows[0]!.id);
+    await limit(virtual.id);
+
+    let n = 0;
+    let live = '';
+    /** Orders a physical card and activates it. */
+    const order = async (now: Date) => {
+      const card = await physical.order(party, SHIP, `phys-order-${++n}`, now);
+      await physical.activate(party, card.id, (await row(card.id)).last4, `phys-activate-${party}-${n}`, now);
+      live = card.id;
+    };
+    await order(new Date('2026-08-01T12:00:00Z'));
+    await limit(live);
+    const close = (now: Date) => physical.close(party, live, 'lost', `phys-close-${party}-${n}`, now);
+    const replace = async (now: Date) => {
+      await close(now);
+      await order(now);
+    };
+    const spendOn = async (id: string, amount: bigint, now: Date, jit: JitService = app.services.jit) => {
+      const authId = uuidv7(now);
+      const { decision } = await jit.decide({ authId, cardId: (await row(id)).processor_card_id, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', receivedAt: now.toISOString() }, now);
+      return { authId, answer: decision.approve ? 'APPROVED' : decision.reason };
+    };
+    const spend = (amount: bigint, now: Date) => spendOn(live, amount, now);
+    return { party, virtual, live: () => live, replace, spend, spendOn };
+  }
+
+  it('daily: the closed card\'s spend brings the new one to its limit, and the next day counts afresh', async () => {
+    const m = await member({ daily: 1_000n });
+    expect((await m.spend(900n, N)).answer).toBe('APPROVED');
+    await m.replace(at(60_000));
+    expect((await m.spend(101n, at(120_000))).answer).toBe(LIM);
+    expect((await m.spend(100n, at(130_000))).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(140_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, at(DAY))).answer).toBe('APPROVED');
+  });
+
+  it('monthly: across two closed cards and three days, and the next month counts afresh', async () => {
+    const m = await member({ monthly: 1_000n });
+    expect((await m.spend(400n, at(-2 * DAY))).answer).toBe('APPROVED');
+    await m.replace(at(-DAY));
+    expect((await m.spend(500n, at(-86_000_000))).answer).toBe('APPROVED');
+    await m.replace(at(-60_000));
+    expect((await m.spend(101n, N)).answer).toBe(LIM);
+    expect((await m.spend(100n, N)).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(1_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, new Date('2026-12-01T00:00:00Z'))).answer).toBe('APPROVED');
+  });
+
+  it('a reversed hold of the closed card does not count', async () => {
+    const m = await member({ daily: 1_000n });
+    const first = await m.spend(1_000n, N);
+    expect(first.answer).toBe('APPROVED');
+    await m.replace(at(60_000));
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe(LIM);
+    const hold = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [holdKey(first.authId)])).rows[0]!;
+    await app.services.ledger.reverse(hold.id, `fix:${hold.id}`);
+    expect((await m.spend(1_000n, at(130_000))).answer).toBe('APPROVED');
+  });
+
+  it('physical and virtual cards are counted apart, and another member\'s closed cards count nothing here', async () => {
+    const other = await member({ daily: 1_000n });
+    expect((await other.spend(1_000n, N)).answer).toBe('APPROVED');
+    await other.replace(at(60_000));
+    const m = await member({ daily: 1_000n });
+    expect((await m.spendOn(m.virtual.id, 1_000n, N)).answer).toBe('APPROVED');
+    await db.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [m.virtual.id, at(30_000)]);
+    await m.replace(at(60_000));
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe('APPROVED');
+    // And a closed physical card takes nothing from the virtual one.
+    const n = await member({ daily: 1_000n });
+    expect((await n.spend(1_000n, N)).answer).toBe('APPROVED');
+    await n.replace(at(60_000));
+    expect((await n.spendOn(n.virtual.id, 1_000n, at(120_000))).answer).toBe('APPROVED');
+  });
+
+  it('the per-minute rule counts the approvals of the closed cards', async () => {
+    const m = await member({});
+    const times = async (n: number, from: number) => {
+      for (let i = 0; i < n; i++) expect((await m.spend(1n, at(from + i))).answer).toBe('APPROVED');
+    };
+    await times(4, 0);
+    await m.replace(at(5_000));
+    await times(3, 10_000);
+    await m.replace(at(15_000));
+    await times(VELOCITY_LIMIT_PER_MINUTE - 7, 20_000);
+    expect((await m.spend(1n, at(30_000))).answer).toBe(LIM);
+    expect((await m.spend(1n, at(60_010))).answer).toBe('APPROVED');
+  });
+
+  it('at the start of a month, an approval written after the close was stamped counts', async () => {
+    const edge = Date.UTC(2026, 10, 1);
+    const near = (ms: number) => new Date(edge + ms);
+    const m = await member({ monthly: 1_000n });
+    expect((await m.spend(900n, near(1_000))).answer).toBe('APPROVED');
+    await m.replace(near(-1_000));
+    expect((await m.spend(101n, near(5_000))).answer).toBe(LIM);
+    expect((await m.spend(100n, near(6_000))).answer).toBe('APPROVED');
+  });
+
+  it('the closed physical cards are read back to those closed around the start of the month, and not further', async () => {
+    const m = await member({});
+    const ids: string[] = [];
+    for (const day of ['2026-08-10', '2026-09-10', '2026-10-31', '2026-11-05', '2026-11-10']) {
+      ids.push(m.live());
+      await m.replace(new Date(`${day}T12:00:00Z`));
+    }
+    expect((await closedPhysicalCards(db, m.party, N)).sort()).toEqual(ids.slice(2).sort());
+    expect(await closedPhysicalCards(db, m.party, new Date('2027-01-15T12:00:00Z'))).toEqual([]);
+  });
+
+  it('a card that replaced none costs no query more, and a physical card one', async () => {
+    const m = await member({ daily: 10_000n, monthly: 20_000n });
+    const log: string[] = [];
+    const spy = { query: ((text: string, params?: readonly unknown[]) => (log.push(text), db.query(text, params))) as Database['query'], transaction: db.transaction.bind(db) } as Database;
+    const jit = new JitService({ db: spy, port: sim, ledger: app.services.ledger, accounts: app.services.accounts, memberships: app.services.memberships, entitlements: app.services.entitlements, plans: app.services.plans, flags: app.services.flags, intents: app.services.intents });
+    const reads = async (id: string) => {
+      log.length = 0;
+      expect((await m.spendOn(id, 100n, N, jit)).answer).toBe('APPROVED');
+      return { all: log.length, cards: log.filter((t) => /\b(from|join) cards\.card\b(?!_)/.test(t)).length };
+    };
+    const virtual = await reads(m.virtual.id);
+    expect(virtual.cards).toBe(1);
+    expect(await reads(m.live())).toEqual({ all: virtual.all + 1, cards: 2 });
+    await m.replace(at(60_000));
+    expect(await reads(m.live())).toEqual({ all: virtual.all + 1, cards: 2 });
   });
 });

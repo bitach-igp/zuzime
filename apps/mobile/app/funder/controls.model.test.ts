@@ -38,9 +38,11 @@ function setup(script: { fail?: Error[]; status?: Card['status']; locale?: 'en' 
   const calls: Call[] = [];
   const fail = [...(script.fail ?? [])];
   let n = 0;
+  let reading: (() => Promise<void>) | undefined;
   const cards: Pick<CardsApi, 'updateControls' | 'setStatus'> & FunderCardsApi = {
     async funderControls(id) {
       expect(id).toBe('c1');
+      await reading?.();
       return card;
     },
     async updateControls(_id, patch, key) {
@@ -61,7 +63,15 @@ function setup(script: { fail?: Error[]; status?: Card['status']; locale?: 'en' 
     },
   };
   const model = createControlsModel({ cards, newKey: () => `key-${++n}-0000`, ...(script.locale ? { locale: script.locale } : {}) }, 'c1');
-  return { model, calls, card: () => card };
+  return {
+    model,
+    calls,
+    card: () => card,
+    /** Another change has been made to the card. */
+    moved: (status: Card['status']) => (card = { ...card, status }),
+    /** Every read from now on runs this first. */
+    onRead: (run: () => Promise<void>) => (reading = run),
+  };
 }
 
 describe('T-0412 P09 funder card controls', () => {
@@ -202,5 +212,68 @@ describe('T-2123 the recovery hold on unfreeze (TST-AUTH-003, TST-CRD-004)', () 
     await model.unfreeze();
     await model.freeze();
     expect(model.store.get()).toMatchObject({ card: { status: 'frozen' }, error: undefined, notice: 'controls.frozen' });
+  });
+});
+
+// T-2243: after a 422 the card is read again, and the words are about the card as it is.
+describe('T-2243 a funder’s change that another change overtook (TST-CRD-004, TST-CRD-005)', () => {
+  const refused = () => new Problem('VALIDATION_FAILED', 422);
+  const presses = [
+    ['a freeze', (m: ReturnType<typeof createControlsModel>) => m.freeze()],
+    ['an unfreeze', (m: ReturnType<typeof createControlsModel>) => m.unfreeze()],
+    ['a control', (m: ReturnType<typeof createControlsModel>) => m.setToggle('online', false)],
+  ] as const;
+  const found = [
+    ['active', 'controls.error.notMade'],
+    ['frozen', 'controls.error.notMade'],
+    ['closed', 'controls.error.closed'],
+    ['inactive', 'controls.error.closed'],
+  ] as const;
+
+  describe.each(presses)('%s', (_name, press) => {
+    it.each(found)('a card read again as %s is shown, with its words, and the next press is a new request', async (status, words) => {
+      const t = setup({ fail: [refused()] });
+      await t.model.load();
+      t.moved(status);
+      await press(t.model);
+      expect(t.model.store.get()).toMatchObject({ mode: 'ready', card: { status }, error: words, busy: false, needsStepUp: false, notice: undefined });
+      expect(t.calls).toHaveLength(1);
+      await press(t.model);
+      expect(t.calls[1]!.key).not.toBe(t.calls[0]!.key);
+    });
+
+    it('a failed read says the general words, keeps the card shown, and the next press is a new request', async () => {
+      const t = setup({ fail: [refused()] });
+      await t.model.load();
+      const shown = t.model.store.get().card;
+      t.moved('frozen');
+      t.onRead(() => Promise.reject(new TypeError('Network request failed')));
+      await press(t.model);
+      expect(t.model.store.get()).toMatchObject({ mode: 'ready', error: 'common.error.generic', busy: false });
+      expect(t.model.store.get().card).toEqual(shown);
+      await press(t.model);
+      expect(t.calls[1]!.key).not.toBe(t.calls[0]!.key);
+    });
+  });
+
+  it('a press while the card is read again sends nothing', async () => {
+    const t = setup({ fail: [refused()] });
+    await t.model.load();
+    let release!: () => void;
+    let asked!: () => void;
+    const reading = new Promise<void>((r) => (asked = r));
+    t.onRead(() => (asked(), new Promise<void>((r) => (release = r))));
+    const first = t.model.freeze();
+    await reading;
+    await t.model.unfreeze();
+    expect(t.calls).toHaveLength(1);
+    release();
+    await first;
+    expect(t.model.store.get()).toMatchObject({ busy: false, error: 'controls.error.notMade' });
+  });
+
+  it('the words are in both languages', () => {
+    expect(COPY.en['controls.error.notMade']).toBe('The change was not made. Check the card and try again.');
+    expect(COPY.he['controls.error.notMade']).toBe('השינוי לא בוצע. בדקו את הכרטיס ונסו שוב.');
   });
 });
