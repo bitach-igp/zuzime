@@ -9,6 +9,7 @@
 // T-1276: Approve is left out while the kind's flag reads off, and after a refusal no retry can change; an
 // approved load says what its load came to.
 // T-2107: a refusal marked `send_ended` leaves Decline only; an approved send that failed says it did not go through.
+// T-2243: a card change answered 422 ends its attempt, so the next press is a new request; a money approval keeps its key.
 import { format, fromWire, type Money } from '@zuz/domain';
 import { errorIs, problemOf, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
@@ -316,6 +317,11 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
         }
         if (errorIs(e, { code: 'AGENT_NOT_ALLOWED' })) return store.patch({ needsStepUp: false, declineOnly: true, error: p });
         if (errorIs(e, { code: 'FORBIDDEN' }) && current.change?.action === 'set_daily_limit') return store.patch({ needsStepUp: false, current: { ...current, change: { ...current.change, lockedByFunder: true } } });
+        // A card change answered 422 is over: the next press is a new request. A proposal that moves money keeps its key.
+        if (kind === 'limit_change' && errorIs(e, { code: 'VALIDATION_FAILED' })) {
+          unanswered = undefined;
+          store.patch({ attemptKey: undefined });
+        }
         const unknown = outcomeUnknown(e);
         if (unknown) unanswered = key;
         // A read made while this approval was out may already have the answer.

@@ -2,7 +2,8 @@
 // sets online, ATM, where it works and which categories it refuses, and can freeze it. Every key the funder sets is
 // locked for the member, who sees the reason in M21; "Hand back" releases a key to the member. A retry of the same
 // change keeps its Idempotency-Key, so a timeout or a passkey prompt never turns one tap into two changes; a new change
-// takes a new key. Freezing needs no passkey; unfreezing does, as it does for the member.
+// takes a new key. Freezing needs no passkey; unfreezing does, as it does for the member. After a 422 the card is read
+// again, and the words are about the card as it is (T-2243).
 import { errorIs, type CardControlsPatch, type FunderCard, type FunderCardChangesApi, type FunderCardsApi } from '../../src/api.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -118,8 +119,16 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
       }
       // A definite refusal is final for that change: its key is spent, a retry is a new request.
       if (errorIs(e, { code: 'NOT_FOUND' }) || errorIs(e, { code: 'VALIDATION_FAILED' }) || errorIs(e, { code: 'FORBIDDEN' })) pending.delete(change);
+      // Still busy while the card is read, so no press lands on the card as it was.
+      if (errorIs(e, { code: 'VALIDATION_FAILED' })) return store.patch({ ...(await afterRefusal()), busy: false });
       store.patch({ busy: false, error: refusal(e) });
     }
+  };
+  /** The card after a 422, and the words for it: closed or not activated, or else the change was not made. */
+  const afterRefusal = async (): Promise<Partial<ControlsState>> => {
+    const card = await deps.cards.funderControls(cardId).catch(() => undefined);
+    if (!card) return { error: 'common.error.generic' };
+    return { card, error: card.status === 'closed' || card.status === 'inactive' ? 'controls.error.closed' : 'controls.error.notMade' };
   };
   const patch = (body: CardControlsPatch, notice: CopyKey = 'card.controls.saved') => run(`controls:${JSON.stringify(body)}`, (key) => deps.cards.updateControls(cardId, body, key), notice);
   const card = () => store.get().card;
