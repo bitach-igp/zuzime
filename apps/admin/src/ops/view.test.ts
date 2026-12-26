@@ -512,3 +512,81 @@ describe('T-2213: the hints and the payloads their writers send', () => {
     expect(endedHint).toContain('(subscriptionId); the payload also names the member (memberPartyId)');
   });
 });
+
+describe('T-2221 (TST-BIL-002, TST-ADM-005): the answers to the resolution of an unanswered membership request', () => {
+  const orphan = (reason: string) => suspense({ id: 'case-m', kind: 'membership_orphan_subscription', payload: { membershipId: 'm-1', memberPartyId: 'p-1', funderPartyId: 'p-2', reason } });
+  const unconfirmed = orphan('REQUEST_UNCONFIRMED');
+  const STILL_OPEN = 'The case is still open and nothing changed. Leave it open and do not dismiss it: a dismissal is final, and the request goes on holding the member.';
+  const GENERAL = 'Something went wrong. Nothing changed; try again.';
+  beforeEach(() => {
+    held.data = memoryAdminData();
+    held.actor = FIN;
+  });
+  const pageWords = async (c: OpsCase, searchParams: Record<string, string>) => {
+    vi.spyOn(held.data, 'getOpsCase').mockResolvedValue(c);
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    const html = renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: c.id }), searchParams: Promise.resolve(searchParams) }));
+    return /<p class="tag red" role="alert">([^<]*)<\/p>/.exec(html)?.[1]?.replaceAll('&#x27;', "'");
+  };
+  /** The action is refused with `refusal`: the query of the redirect, and the words the page then shows. */
+  const refused = async (c: OpsCase, fields: Record<string, string>, refusal: AdminDataError) => {
+    vi.spyOn(held.data, 'getOpsCase').mockResolvedValue(c);
+    vi.spyOn(held.data, 'decideOpsCase').mockRejectedValue(refusal);
+    vi.spyOn(held.data, 'recordDeposit').mockRejectedValue(refusal);
+    const { POST } = await import('../../app/ops/[caseId]/actions/route.ts');
+    const r = await POST(new Request('https://admin.example/x', { method: 'POST', body: new URLSearchParams(fields) }), { params: Promise.resolve({ caseId: c.id }) });
+    const query = Object.fromEntries(new URL(r.headers.get('location')!, 'https://admin.example').searchParams);
+    return { query, words: await pageWords(c, query) };
+  };
+  const resolve = { action: 'decide', decision: 'resolved', note: 'Checked at the provider', version: 'a1'.repeat(16) };
+  const dismiss = { ...resolve, decision: 'dismissed' };
+  const unavailable = () => new AdminDataError('UNAVAILABLE', 'x');
+  const forbidden = () => new AdminDataError('FORBIDDEN', 'x');
+
+  it.each([
+    ['request_settling', 'A call to the billing provider for this request may still be on its way. Resolve it again a little later.'],
+    ['unaccounted_subscription', 'The billing provider holds a live subscription of this customer that carries no requestKey in its metadata and that no membership accounts for. Look up the customer of the payer (funderPartyId) there, end only what should not be there among those with no requestKey, then resolve again. A subscription that carries a requestKey may belong to this request or to another open one: do not end it for lacking a membership.'],
+    ['more_than_one_subscription', 'The billing provider holds more than one live subscription for this request: they carry the same requestKey in their metadata. Look up the customer of the payer (funderPartyId) there, end only the ones of these that should not be there, then resolve again. A subscription with another requestKey may belong to another open request: do not end it for lacking a membership.'],
+  ])('%s has words of its own', async (reason, words) => {
+    const answer = await refused(unconfirmed, resolve, new AdminDataError('CONFLICT', 'x', reason));
+    expect(answer).toEqual({ query: { error: reason }, words: `${words} ${STILL_OPEN}` });
+  });
+
+  it('a 503 says the billing provider could not be read, and a 403 who resolves the case', async () => {
+    expect((await refused(unconfirmed, resolve, unavailable())).words).toBe(`The billing provider could not be read. Try again. ${STILL_OPEN}`);
+    expect((await refused(unconfirmed, resolve, forbidden())).words).toBe(`Finance or an admin resolves this case. ${STILL_OPEN}`);
+  });
+
+  it('the same 503 and 403 keep their words on another kind of case, on a dismissal and on recording a deposit', async () => {
+    for (const refusal of [unavailable(), forbidden()]) {
+      const words = errorWords(refusal.code);
+      expect(words).not.toBe(GENERAL);
+      for (const c of [orphan('PROVIDER_UNAVAILABLE'), suspense({ id: 'case-b', kind: 'balance_break' })]) expect((await refused(c, resolve, refusal)).words).toBe(words);
+      expect(await refused(unconfirmed, dismiss, refusal)).toEqual({ query: { error: refusal.code }, words });
+      const record = { action: 'record', institutionId: 'inst-1', key: 'form-key-1', decision: 'resolved' };
+      expect(await refused(suspense(), record, refusal)).toEqual({ query: { error: refusal.code }, words });
+    }
+  });
+
+  it('the words of a refused resolution are for this case while it is open: any other case shows the general words of the answer', async () => {
+    const answers = [
+      ['request_settling', 'CONFLICT'],
+      ['unaccounted_subscription', 'CONFLICT'],
+      ['more_than_one_subscription', 'CONFLICT'],
+      ['resolve_UNAVAILABLE', 'UNAVAILABLE'],
+      ['resolve_FORBIDDEN', 'FORBIDDEN'],
+    ] as const;
+    const others = [orphan('PROVIDER_UNAVAILABLE'), suspense({ id: 'case-b', kind: 'balance_break' }), { ...unconfirmed, status: 'resolved' as const }, { ...unconfirmed, status: 'dismissed' as const }];
+    for (const [code, general] of answers) {
+      for (const c of others) expect(await pageWords(c, { error: code }), `${code} on ${c.kind}, ${c.status}`).toBe(errorWords(general));
+      for (const status of ['open', 'investigating'] as const) expect(await pageWords({ ...unconfirmed, status }, { error: code }), `${code}, ${status}`).toContain(STILL_OPEN);
+    }
+  });
+
+  it('a conflict with another field keeps its words, and a made-up code in the address shows the general ones', async () => {
+    for (const field of [undefined, 'rate', 'made_up']) {
+      expect(await refused(unconfirmed, resolve, new AdminDataError('CONFLICT', 'x', field))).toEqual({ query: { error: 'CONFLICT' }, words: errorWords('CONFLICT') });
+    }
+    expect(await pageWords(unconfirmed, { error: 'made_up' })).toBe(GENERAL);
+  });
+});

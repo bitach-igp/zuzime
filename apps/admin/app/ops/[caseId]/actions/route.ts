@@ -2,6 +2,7 @@
 // the institution finance chose. The deposit's fields come from the case, never the form, so nothing is retyped;
 // the form's key makes a double submit record once. Refusals come back on the redirect, and the page words them.
 // A decision sends the version of the case the person had on the screen (T-2001).
+import { DECISION_REASONS } from '../../../../src/data/http.ts';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { AdminDataError } from '../../../../src/data/types.ts';
 import { depositPrefill, parseNote } from '../../../../src/ops/view.ts';
@@ -68,8 +69,12 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
         return to('error=INVALID');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${action.startsWith('fx_end_') ? `fx_${e.field === 'fill_known' || e.field === 'settlement_in_force' ? e.field : e.code}` : e.field === 'case_changed' ? e.field : e.code}`);
-    throw e;
+    if (!(e instanceof AdminDataError)) throw e;
+    if (action.startsWith('fx_end_')) return to(`error=fx_${e.field === 'fill_known' || e.field === 'settlement_in_force' ? e.field : e.code}`);
+    if (e.field && DECISION_REASONS.includes(e.field)) return to(`error=${e.field}`);
+    // T-2221: a resolution's 503 and 403 are marked as such, and the page words them by the case.
+    const resolving = action === 'decide' && field(form, 'decision') === 'resolved';
+    return to(`error=${resolving && (e.code === 'UNAVAILABLE' || e.code === 'FORBIDDEN') ? `resolve_${e.code}` : e.code}`);
   }
 }
 
