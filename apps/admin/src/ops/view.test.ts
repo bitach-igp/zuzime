@@ -285,6 +285,15 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.closure_refund_by_hand.hint).toContain('RUN-17');
   });
 
+  it('T-2165: the case of a payout with an unknown outcome links to the held payouts, and says what to ask the bank by', () => {
+    const c = suspense({ kind: 'payout_outcome_unknown', payload: { transferId: '01932e5a-0000-7000-8000-00000000fa01' } });
+    expect(caseLink(c)).toEqual({ href: '/payouts/held', words: 'Open the held payouts' });
+    expect(caseLink({ ...c, payload: {} })).toEqual({ href: '/payouts/held', words: 'Open the held payouts' });
+    expect(hintOf(c)).toContain('ask the bank named in this case by the payout’s key or its reference');
+    expect(hintOf(c)).toContain('held payouts page');
+    expect(hintOf(c)).not.toMatch(/not.paid|no such payout/i);
+  });
+
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
     const contract = /^ {4}OpsCaseKind:\n {6}type: string\n {6}enum: \[([^\]]+)\]/m.exec(readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8'))![1]!.split(/,\s*/).sort();
     expect([...KINDS].sort()).toEqual(contract);
