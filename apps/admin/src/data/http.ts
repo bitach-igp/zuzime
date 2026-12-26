@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow, PayoutEndOutcomeUnknownError, type HeldPayout, type PayoutEndRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -550,6 +550,61 @@ const closureRefundWrite = async (refundId: string, asked: (r: Schemas['AdminClo
     if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
     if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
     if (Object.hasOwn(CLOSURE_REFUND_REFUSALS, detail)) throw new AdminDataError(e.problem.code === 'VALIDATION_FAILED' ? 'INVALID' : 'CONFLICT', e.message, CLOSURE_REFUND_REFUSALS[detail]);
+    return mapError(e);
+  }
+};
+
+/** A held payout (T-2165), field by field. */
+const heldPayout = (r: Schemas['AdminHeldPayout'], market: Market): HeldPayout => {
+  if (!r?.id || !r.state || !r.payoutKey) throw new Error('The answer was not a held payout');
+  const p = r.proposal;
+  return {
+    id: r.id,
+    market,
+    payerKind: r.payerKind,
+    amount: fromWire(r.amount),
+    ...(r.ibanLast4 ? { ibanLast4: r.ibanLast4 } : {}),
+    state: r.state,
+    createdAt: r.createdAt,
+    heldAt: r.heldAt,
+    payoutKey: r.payoutKey,
+    ...(r.bankReference ? { bankReference: r.bankReference } : {}),
+    ...(p ? { proposal: { id: p.id, outcome: p.outcome, ...(p.reference ? { reference: p.reference } : {}), ...(p.paidOn ? { paidOn: p.paidOn } : {}), requestedBy: p.requestedBy, expiresAt: p.expiresAt } } : {}),
+  };
+};
+/** The API's texts that are answered in words of their own (`admin/payout-end.ts`, `payouts/service.ts`, `approvals/service.ts`). */
+const PAYOUT_END_REFUSALS: Record<string, string> = {
+  'A proposal for this payout is open: it is approved or rejected first': 'open',
+  'This Idempotency-Key was used for another proposal': 'key_used',
+  'This payout is not waiting for its outcome': 'not_waiting',
+  'Only a payout held as unconfirmed is ended here': 'not_held',
+  'The money of this payout is going back already': 'going_back',
+  'The account that paid is closed': 'closed',
+  'This payout has ended or cannot be returned': 'not_returnable',
+  'Request already approved': 'decided',
+  'Request already rejected': 'decided',
+  'Request expired': 'decided',
+  'reference must not be an account or card number': 'reference_account',
+  'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes': 'reference_shape',
+  'paidOn is a day from the day of the payout to today': 'paid_on_range',
+  'paidOn is the day it was paid, as yyyy-mm-dd': 'paid_on_format',
+  'reason must not quote an account or card number': 'reason_account',
+  'reason is required, at most 500 characters': 'reason_length',
+};
+/** A decision write. Only the API's own refusal says what happened, and done is only the asked payout's answer that `asked` accepts. */
+const payoutEndWrite = async (payoutId: string, asked: (r: Schemas['AdminPayoutEnd']) => boolean, write: (signal: AbortSignal) => Promise<Schemas['AdminPayoutEnd']>): Promise<PayoutEndRow> => {
+  try {
+    const r = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+    if (!r?.id || r.payoutId !== payoutId.toLowerCase() || !asked(r)) throw new Error('The answer was not the one asked for');
+    return { id: r.id, status: r.status, outcome: r.outcome, payoutState: r.payoutState };
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new PayoutEndOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+    const detail = e.problem.detail ?? '';
+    if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
+    if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    if (Object.hasOwn(PAYOUT_END_REFUSALS, detail)) throw new AdminDataError(e.problem.code === 'VALIDATION_FAILED' ? 'INVALID' : 'CONFLICT', e.message, PAYOUT_END_REFUSALS[detail]);
     return mapError(e);
   }
 };
@@ -1270,6 +1325,39 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async rejectClosureRefundResolution({ refundId, market, key, proposalId, reason }) {
       return closureRefundWrite(refundId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/closure-refunds/{id}/resolution/reject', { path: { id: refundId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
+    },
+    async listHeldPayouts({ market, cursor }) {
+      // Each market's API answers its own payouts alone, and a cursor is one market's.
+      const markets = await Promise.all(
+        (market ? [market] : configured).map(async (m) => {
+          try {
+            return await addonRead(async () => {
+              const r = await marketClient(m)
+                .get('/admin/payouts/held', { query: market && cursor ? { cursor } : {} })
+                .catch((e: unknown) => {
+                  if (e instanceof ApiError && e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+                  throw e;
+                });
+              return { market: m, items: r.items.map((p) => heldPayout(p, m)), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+            }, 'The held payouts could not be read');
+          } catch (e) {
+            if (e instanceof AdminDataError && e.code !== 'FORBIDDEN') return { market: m, items: [], unread: true };
+            throw e;
+          }
+        }),
+      );
+      return { markets };
+    },
+    async proposePayoutEnd(input) {
+      const body = { outcome: input.outcome, ...(input.outcome === 'paid' ? { reference: input.reference, paidOn: input.paidOn } : {}) };
+      return payoutEndWrite(input.payoutId, (r) => r.outcome === input.outcome, (signal) => marketClient(input.market).post('/admin/payouts/{id}/end-proposals', { path: { id: input.payoutId }, body, idempotencyKey: input.key, signal }));
+    },
+    async approvePayoutEnd({ payoutId, market, key, proposalId }) {
+      // An approval the API keeps without ending the payout (T-2124) still waits, and says so.
+      return payoutEndWrite(payoutId, (r) => r.id === proposalId && (r.status === 'approved' || r.status === 'awaiting_second_approval'), (signal) => marketClient(market).post('/admin/payouts/{id}/end-proposals/approve', { path: { id: payoutId }, body: { proposalId }, idempotencyKey: key, signal }));
+    },
+    async rejectPayoutEnd({ payoutId, market, key, proposalId, reason }) {
+      return payoutEndWrite(payoutId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/payouts/{id}/end-proposals/reject', { path: { id: payoutId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
     },
     async listAssistantClients(status) {
       try {
