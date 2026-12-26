@@ -5,7 +5,7 @@ import { exportJWK, generateKeyPair } from 'jose';
 import { Secret } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, type App, type AppOptions } from '../app.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -235,6 +235,17 @@ describe("a member's devices (T-1745, REQ-AUTH-007)", () => {
       await app.services.identity.upsertDevice({ partyId: m.phone.partyId, deviceId: m.tablet.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[own]' });
       expect((await remove(m.phone, m.tablet.deviceId)).status).toBe(204);
       expect([await alive(there), await push(there), await push(m.tablet)]).toEqual([true, 'ExponentPushToken[theirs]', undefined]);
+    });
+
+    it('clears the push token of the device without reading it (T-2242, TST-AUTH-007, TST-NOT-001)', async () => {
+      const m = await member();
+      const read = vi.spyOn(PostgresIdentityRepository.prototype, 'listDevices').mockRejectedValue(new Error('a token was read'));
+      try {
+        expect((await remove(m.phone, m.tablet.deviceId)).status).toBe(204);
+      } finally {
+        read.mockRestore();
+      }
+      expect([await push(m.tablet), await push(m.phone)]).toEqual([undefined, `ExponentPushToken[${m.phone.deviceId}]`]);
     });
 
     it('writes one audit row, without the push token, the name or the id the device gave', async () => {

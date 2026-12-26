@@ -486,9 +486,9 @@ describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ
         const moving = s.instance(
           Object.assign(Object.create(plain) as Repo, {
             // `this` is the repository of the recovery's own transaction, which has read the devices by now.
-            async clearPushTokenIf(this: Repo, partyId: string, deviceId: string, pushToken: string) {
+            async takePushToken(this: Repo, partyId: string, deviceId: string) {
               if (deviceId === 'ipad-1') await this.setPushToken(other, deviceId, token('theirs'));
-              return plain.clearPushTokenIf.call(this, partyId, deviceId, pushToken);
+              return plain.takePushToken.call(this, partyId, deviceId);
             },
           }),
         );
