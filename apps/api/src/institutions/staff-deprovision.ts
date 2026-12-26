@@ -10,6 +10,8 @@
 //   shares that row, so it either commits first and is ended with the rest, or reads the ended link.
 // - `create` and `update` events never grant or raise anything. The last active admin is removed anyway (the IdP is the authority):
 //   an `institution.admin.none` audit row and a notification make that visible.
+// - The removal's transaction takes the institution's admin lock first, then the link's row, then the person's lock, and asks
+//   `otherActiveAdmins` behind it (T-2250; docs/ops/lock-order.md): an admin whose account is closed is not active.
 import { createHash } from 'node:crypto';
 import { DomainError, guarded, type Metrics } from '@zuz/domain';
 import { OrgIdPError, parseWebhookSignature, webhookTimestampFresh, type NotifyPort, type OrgIdPPort, type ScimEvent } from '@zuz/ports';
@@ -21,7 +23,7 @@ import type { Database, SqlClient } from '../db.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { simulatorVerifier, type Verified, type WebhookVerifier } from '../webhooks/verify.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { lockStaffPerson, ORG_ROLE } from '../admin/institutions.ts';
+import { lockInstitutionAdmins, lockStaffPerson, ORG_ROLE, otherActiveAdmins } from '../admin/institutions.ts';
 import { linkLockKey, StaffIdpLinks } from './staff-idp-link.ts';
 import type { InstitutionTeam } from './team.ts';
 
@@ -205,6 +207,8 @@ export class StaffDeprovisioner {
   private async deprovision(institutionId: string, subject: string, eventId: string, now: Date, how: { reason: string; payload?: Record<string, unknown>; linkId?: string }): Promise<Done | undefined> {
     return this.d.db.transaction(async (tx) => {
       const txdb = inTx(tx);
+      // The institution's admin lock comes before the link's row and the person's lock (T-2250).
+      await lockInstitutionAdmins(tx, institutionId);
       const link = (await tx.query<{ party_id: string; linked_at: string | Date }>('select party_id, linked_at from org.staff_idp_link where institution_id = $1 and idp_subject = $2 and unlinked_at is null and ($3::uuid is null or id = $3::uuid) for update', [institutionId, subject, how.linkId ?? null])).rows[0];
       if (!link) return undefined;
       // The person's lock comes before their rows (T-1932).
@@ -212,7 +216,7 @@ export class StaffDeprovisioner {
       const member = (await tx.query<{ role: string }>('select role from org.staff where party_id = $1 and institution_id = $2 and active for update', [link.party_id, institutionId])).rows[0];
       // Also for someone already removed: the grants still open for them here end.
       const removed = await this.d.team.deactivate(institutionId, link.party_id, now, tx);
-      const adminNone = removed && member?.role === 'admin' && (await tx.query("select 1 from org.staff where institution_id = $1 and active and role = 'admin'", [institutionId])).rowCount === 0;
+      const adminNone = removed && member?.role === 'admin' && !(await otherActiveAdmins(tx, institutionId, link.party_id));
       await this.d.audit.record({ ...SYSTEM, action: 'institution.staff.deprovision', subject: link.party_id, reason: how.reason, payload: { institutionId, eventId, removed, adminNone, ...how.payload } }, now, txdb);
       if (adminNone) await this.d.audit.record({ ...SYSTEM, action: 'institution.admin.none', subject: institutionId, reason: `Directory event ${eventId} removed the last active admin`, payload: { institutionId, eventId } }, now, txdb);
       // The unlink clock must not precede the link's own (a check on the table): never earlier than linked_at.
