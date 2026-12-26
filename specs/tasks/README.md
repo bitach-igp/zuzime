@@ -1511,3 +1511,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2223](T-2223.md) | INS | A new allowance schedule with no answer is not made twice, and a run that is still paying says so (after T-2222; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-26 (#1652). |
 | [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | BUILT 2026-12-26 (#1651). |
 | [T-2254](T-2254.md) | FND | Two tests do not fail because a test runner is busy | — | BUILT 2026-12-26 (#1653). |
+| [T-2243](T-2243.md) | CRD | A card change that another change overtook can be sent again from the app, for an assistant's proposal and for a funder (after T-2226; reviewer-money) | REQ-CRD-004, REQ-CRD-005, REQ-AGT-006 | READY 2026-12-26 (build-ready). |
