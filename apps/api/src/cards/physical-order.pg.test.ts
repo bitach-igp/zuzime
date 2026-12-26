@@ -58,16 +58,39 @@ run('one physical card order at a time on real Postgres', () => {
     for (const db of [owner, ...sides]) await db.close();
   });
 
-  it.each([['two keys', 'pg-order-b'], ['one key', 'pg-order-a']])('two connections ordering at once with %s leave one row', async (_name, second) => {
+  const approved = async (): Promise<string> => {
     const member = uuidv7(NOW);
     const kyc = await app.services.kyc.start(member, 'T2', `kyc-${member}`, NOW);
     await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${member}`, sessionId: kyc.sessionId, status: 'approved' }), now: NOW });
+    return member;
+  };
+  const service = (side: PgDatabase) => new PhysicalCardService(side, sim, app.services.kyc, app.services.cards, flags);
+
+  it.each([['two keys', 'pg-order-b'], ['one key', 'pg-order-a']])('two connections ordering at once with %s leave one row', async (_name, second) => {
+    const member = await approved();
     sim.reset();
-    const order = (side: PgDatabase, key: string) => new PhysicalCardService(side, sim, app.services.kyc, app.services.cards, flags).order(member, SHIP, key, NOW);
+    const order = (side: PgDatabase, key: string) => service(side).order(member, SHIP, key, NOW);
     const [a, b] = await Promise.all([order(sides[0]!, 'pg-order-a'), order(sides[1]!, second)]);
     const rows = (await owner.query<{ id: string; workflow_id: string }>(`select id, workflow_id from cards.card where party_id = $1`, [member])).rows;
     expect(rows).toEqual([{ id: a.id, workflow_id: `card-physical:${member}:1` }]);
     expect(b.id).toBe(a.id);
+    expect(sim.made.size).toBe(1);
+  }, 60_000);
+
+  it('two orders at once after a close leave one card, with the closed card\'s controls and locks (TST-CRD-005, TST-CRD-009)', async () => {
+    const member = await approved();
+    // One call alone is not held: no meeting is open.
+    const first = await service(owner).order(member, SHIP, 'pg-first-order', NOW);
+    const controls = { dailyLimit: { minor: '20000', currency: 'ILS' }, blockedMccs: ['7995'], atm: true, online: false, agentPurchases: { mode: 'off' } };
+    await owner.query(`update cards.card set controls = $2, locked_by_funder = $3 where id = $1`, [first.id, JSON.stringify(controls), ['dailyLimit', 'online']]);
+    await service(owner).close(member, first.id, 'lost', 'pg-close-first', NOW);
+    sim.reset();
+    const order = (side: PgDatabase, key: string) => service(side).order(member, SHIP, key, NOW);
+    const [a, b] = await Promise.all([order(sides[0]!, 'pg-after-a'), order(sides[1]!, 'pg-after-b')]);
+    expect(b.id).toBe(a.id);
+    expect(a.id).not.toBe(first.id);
+    const rows = (await owner.query<{ id: string; status: string; controls: unknown; locked_by_funder: string[] }>(`select id, status, controls, locked_by_funder from cards.card where party_id = $1 and status <> 'closed'`, [member])).rows;
+    expect(rows).toEqual([{ id: a.id, status: 'inactive', controls, locked_by_funder: ['dailyLimit', 'online'] }]);
     expect(sim.made.size).toBe(1);
   }, 60_000);
 });

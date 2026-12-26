@@ -3,6 +3,7 @@
 // the card like any other (cards.card, status inactive until activation) and keep nothing about the
 // shipment or the PIN: the address goes to the processor once, tracking and the activation stamp are
 // read back from it, and the PIN is set inside the processor's SDK so it never reaches this API.
+// A card ordered after the last one was closed has that card's controls and funder locks (T-2241); card limits count its spend (jit.ts).
 import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort, type CardShipTo } from '@zuz/ports';
@@ -11,7 +12,7 @@ import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issuerRefusal, issueWorkflowId, type CardService, type CardView } from './service.ts';
+import { controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issuerRefusal, issueWorkflowId, type CardService, type CardView, type WireControls } from './service.ts';
 
 export const PHYSICAL_FLAG = 'card.physical';
 /** last_event_id marker on tokens deleted because the card was closed (lost, stolen, damaged). */
@@ -70,6 +71,8 @@ interface Row {
   type: 'virtual' | 'physical';
   status: 'inactive' | 'active' | 'frozen' | 'closed';
   workflow_id: string;
+  controls: WireControls;
+  locked_by_funder: string[];
 }
 
 export class PhysicalCardService {
@@ -107,8 +110,8 @@ export class PhysicalCardService {
     // REQ-CRD-010: the issuer decides where it mails; refuse before it is called and before anything is written.
     const countries = this.port.shipToCountries ?? DEFAULT_SHIP_TO_COUNTRIES;
     if (!countries.includes(shipTo.country)) throw new DomainError('VALIDATION_FAILED', `shipTo.country must be ${countries.join(' or ')}`, { countries: [...countries] });
-    // One statement gives both the open card and the place. The marker is read after it: a row seen here has its key's marker.
-    const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'physical'`, [partyId])).rows;
+    // One statement gives the open card, the place and the card ordered last. The marker is read after it: a row seen here has its key's marker.
+    const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'physical' order by issued_at desc, id desc`, [partyId])).rows;
     const kept = await getMarker(this.db, keyMarker(idempotencyKey), partyId);
     const same = had.find((c) => c.workflow_id === physicalWorkflowId(partyId, idempotencyKey) || (kept !== undefined && c.workflow_id === physicalWorkflowId(partyId, kept)));
     if (same) return this.view(same.id, partyId, undefined, true);
@@ -120,14 +123,18 @@ export class PhysicalCardService {
     const approved = await this.db.query<{ session_id: string }>(`select session_id from identity.kyc_session where party_id = $1 and tier = 'T2' and status = 'approved' order by decided_at desc limit 1`, [partyId]);
     const cardholderId = cardholder.rows[0]?.cardholder_id ?? (await this.provider(() => this.port.createCardholder({ partyId, kycSessionId: approved.rows[0]!.session_id }, `${issueWorkflowId(partyId)}:cardholder`))).cardholderId;
     await putMarker(this.db, { kind: keyMarker(idempotencyKey), subjectId: partyId, value: String(place) });
+    // No physical card is open here, so the one ordered last is closed and this order replaces it: the new card takes its controls and the
+    // funder's locks. A closed card's controls do not change, so every request for this place sends the issuer the same.
+    const closed = had[0];
+    const controls = closed ? controlsFromWire(closed.controls) : DEFAULT_VIRTUAL_CONTROLS;
     // The address goes to the issuing port and nowhere else.
-    const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls: DEFAULT_VIRTUAL_CONTROLS, shipTo }, `${wf}:card`));
+    const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, `${wf}:card`));
     await provisionPendingAccounts(this.db, partyId); // T-0413: the authorisation path only reads accounts
     await this.db.query(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
-       values ($1, $2, $3, $4, $5, 'physical', $6, $7, $8, $9, '{}', $10, $11, $11)
+       values ($1, $2, $3, $4, $5, 'physical', $6, $7, $8, $9, $12, $10, $11, $11)
        on conflict do nothing`,
-      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.status, card.last4, card.currency, JSON.stringify(controlsToWire(card.controls)), wf, now],
+      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.status, card.last4, card.currency, JSON.stringify(closed?.controls ?? controlsToWire(card.controls)), wf, now, closed?.locked_by_funder ?? []],
     );
     // The row of this place: ours, or the one a request running beside this one wrote.
     const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [wf]);
