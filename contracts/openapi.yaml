@@ -3276,7 +3276,12 @@ paths:
         charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole
         number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off
         answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it
-        charges nothing, so an order not yet charged is answered as created.
+        charges nothing, so an order not yet charged is answered as created. A new order is never made at a price after credit higher
+        than `expectedPrice`, or without it the price read at the start of the request: it answers QUOTE_EXPIRED (409) with the
+        price now in `price` (a string of minor units) and its `currency`, charges nothing, uses no credit and keeps no order, so
+        the same key may be sent again with the new price. A lower price goes through at the lower price. A key that has its order is
+        answered with it whatever `expectedPrice` says. A negative or malformed `expectedPrice`, or one in another currency than the
+        item's, is VALIDATION_FAILED (422).
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
         - { $ref: "#/components/parameters/StepUp" }
@@ -10324,6 +10329,9 @@ components:
         sku: { type: string }
         quantity: { type: integer, minimum: 1, maximum: 10, default: 1 }
         disclosuresAcknowledged: { type: boolean, description: Required for insurance (REQ-INSR-001) }
+        expectedPrice:
+          $ref: "#/components/schemas/Money"
+          description: "The price after credit the member was shown, for the whole quantity, zero or more, in the item's currency. A higher price now is QUOTE_EXPIRED."
     AddonOrder:
       type: object
       required: [id, sku, state, price, creditApplied]
