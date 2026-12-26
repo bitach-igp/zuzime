@@ -270,6 +270,83 @@ describe('spending_summary from the ledger feed (TST-AGT-007, T-1869)', () => {
     expect((await summary(tip, { accountId }))[0]!.byCategory).toEqual({ '5912': '190' });
   });
 
+  const undo = async (id: string) => (await app.services.ledger.reverse(id, `undo-${uuidv7(now)}`, { effectiveAt: now })).id;
+  const journal = async (key: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key])).rows[0]!.id;
+  /** The shekel summary by category; its weeks add up to the same. */
+  async function counted(who: Person): Promise<Record<string, string>> {
+    const [purse] = await summary(who, { accountId: who.wallet.ILS });
+    const total = (sums: Record<string, string>) => Object.values(sums).reduce((a, v) => a + BigInt(v), 0n);
+    expect(total(purse!.byWeek)).toBe(total(purse!.byCategory));
+    return purse!.byCategory;
+  }
+  /** A member with a load, an ordinary card payment of 70 and another of 500. */
+  async function spender(name: string): Promise<{ who: Person; auth: string }> {
+    const who = await person(name);
+    await load(who, 100_000n, 'ILS', `${name}-load`);
+    await authorize(who, 70n);
+    return { who, auth: await authorize(who, 500n) };
+  }
+
+  it('counts each card spend once while it is in force: corrected, put back, corrected again, claimed late and the claim corrected (T-2234)', async () => {
+    now = ASK;
+    /** What the purse gave less what came back to it, its load apart, from the ledger. */
+    const paid = async (who: Person) => 100_000n + BigInt((await db.query<{ n: string }>('select sum(amount_minor)::text as n from ledger.posting where account_id = $1', [who.wallet.ILS])).rows[0]!.n);
+
+    const back = await spender('putback');
+    expect(await counted(back.who)).toEqual({ '5912': '570' });
+    const correction = await undo(await journal(`jit:${back.auth}`));
+    expect(await counted(back.who)).toEqual({ '5912': '70' });
+    const restored = await undo(correction);
+    expect([await counted(back.who), await paid(back.who)]).toEqual([{ '5912': '570' }, 570n]);
+    await undo(restored);
+    expect([await counted(back.who), await paid(back.who)]).toEqual([{ '5912': '70' }, 70n]);
+
+    const late = await spender('claimed');
+    await undo(await journal(`jit:${late.auth}`));
+    expect(await counted(late.who)).toEqual({ '5912': '70' });
+    await clear(late.auth, 200n);
+    expect((await own(late.who, late.who.wallet.ILS)).filter((t) => t.kind === 'card').map((t) => `${t.amount.minor} ${t.state}`).sort()).toEqual(['70 pending', '700 settled']);
+    expect(await counted(late.who)).toEqual({ '5912': '770' });
+    const claimCorrection = await undo(await journal(`jit:${late.auth}:late`));
+    expect(await counted(late.who)).toEqual({ '5912': '70' });
+    await undo(claimCorrection);
+    expect(await counted(late.who)).toEqual({ '5912': '770' });
+  });
+
+  it('counts a correction that takes money out once, also after it was put back and made again (T-2234)', async () => {
+    now = ASK;
+    const who = await person('takenout');
+    await load(who, 900n, 'ILS', 'takenout-load');
+    const correction = await undo(await journal('takenout-load:settle'));
+    expect(await counted(who)).toEqual({ reversal: '900' });
+    const restored = await undo(correction);
+    expect(await counted(who)).toEqual({});
+    await undo(restored);
+    expect(await counted(who)).toEqual({ reversal: '900' });
+  });
+
+  it('counts the row that puts a correction back when the spend it restores is older than the 90 days (T-2234)', async () => {
+    now = new Date(ASK.getTime() - 91 * DAY);
+    const old = await spender('longago');
+    now = ASK;
+    const restored = await undo(await undo(await journal(`jit:${old.auth}`)));
+    expect(await counted(old.who)).toEqual({ reversal: '500' });
+    await undo(await undo(restored)); // corrected and put back once more: still one movement
+    expect(await counted(old.who)).toEqual({ reversal: '500' });
+  });
+
+  it('counts one row of a correction put back and made again when the first correction is older than the 90 days (T-2234)', async () => {
+    now = new Date(ASK.getTime() - 91 * DAY);
+    const who = await person('longtaken');
+    await load(who, 900n, 'ILS', 'longtaken-load');
+    const correction = await undo(await journal('longtaken-load:settle'));
+    now = ASK;
+    const again = await undo(await undo(correction));
+    expect(await counted(who)).toEqual({ reversal: '900' });
+    await undo(await undo(again));
+    expect(await counted(who)).toEqual({ reversal: '900' });
+  });
+
   it('puts a row in its ISO week in UTC: just after Sunday midnight in Israel is still the week before', async () => {
     const late = await person('late');
     const minutes = (ASK.getTime() - Date.parse('2026-11-16T00:30:00+02:00')) / 60_000; // Sunday 22:30 UTC
