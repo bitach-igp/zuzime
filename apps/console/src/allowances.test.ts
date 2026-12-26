@@ -4,6 +4,7 @@
 // key; a rerun shows the earlier result and pays nobody twice; FEATURE_OFF is the off state. T-0627: a new
 // schedule's amount is checked before the call, and the form shows the dates it would run. T-1812: finance stops a schedule
 // from its page; the button is driven with the real server action over a stubbed `fetch`, the page rendered as the server does.
+// T-2223: a new schedule keeps its key until there is a clear answer, and only a run the API answers as completed reads as paid.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -27,12 +28,13 @@ vi.mock('next/navigation', () => ({
 }));
 
 import SchedulePage from '../app/allowances/[scheduleId]/page.tsx';
-import { runAllowance } from '../app/allowances/actions.ts';
+import { createSchedule as createAction, runAllowance } from '../app/allowances/actions.ts';
 import { NewSchedule } from '../app/allowances/Allowances.tsx';
 import { RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
 import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
 import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
+import type { Kept } from './keyed.ts';
 import { encodeLanding } from './session.ts';
 
 const SCHEDULE = '0190a0a0-0000-7000-8000-0000000000c1';
@@ -164,11 +166,11 @@ describe('a new schedule (T-0627)', () => {
     const schedule = { id: 's1', name: 'Shiur Alef weekly', amount: { minor: '15000', currency: 'ILS' as const }, cadence: 'weekly' as const, cohort: { kind: 'all' as const, memberCount: 3 }, nextDate: '2026-11-10' };
     let n = 0;
     const deps: ScheduleDeps = { create: async (body, key) => (calls.push([body, key]), { ok: true, value: schedule }), stepUp: async () => true, newKey: () => `key-${++n}` };
-    expect(await createSchedule(deps, draft(), 'IL')).toEqual({ kind: 'done', schedule });
-    expect(await createSchedule(deps, draft({ amountText: '' }), 'IL')).toEqual({ kind: 'invalid', problems: ['amount'] });
+    expect(await createSchedule(deps, draft(), 'IL', new Map())).toEqual({ kind: 'done', schedule });
+    expect(await createSchedule(deps, draft({ amountText: '' }), 'IL', new Map())).toEqual({ kind: 'invalid', problems: ['amount'] });
     expect(calls.map(([, k]) => k)).toEqual(['key-1']);
-    expect(await createSchedule({ create: async () => ({ ok: false, code: 'FEATURE_OFF' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'off' });
-    expect(await createSchedule({ create: async () => ({ ok: false, code: 'VALIDATION_FAILED' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL')).toEqual({ kind: 'error', code: 'VALIDATION_FAILED' });
+    expect(await createSchedule({ create: async () => ({ ok: false, code: 'FEATURE_OFF' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL', new Map())).toEqual({ kind: 'off' });
+    expect(await createSchedule({ create: async () => ({ ok: false, code: 'VALIDATION_FAILED' }), stepUp: async () => true, newKey: () => 'k' }, draft(), 'IL', new Map())).toEqual({ kind: 'error', code: 'VALIDATION_FAILED' });
   });
 });
 
@@ -188,13 +190,13 @@ describe('a new schedule takes a step-up (T-1886, REQ-AUTH-006)', () => {
 
   it('STEP_UP_REQUIRED leads to one prompt and one retry with the same key', async () => {
     const { deps, calls } = fake(true);
-    expect(await createSchedule(deps, draft, 'IL')).toEqual({ kind: 'done', schedule });
+    expect(await createSchedule(deps, draft, 'IL', new Map())).toEqual({ kind: 'done', schedule });
     expect(calls).toEqual({ create: ['key-1', 'key-1'], stepUp: 1 });
   });
 
   it('a cancelled prompt makes no second call and is the cancelled outcome, with its message in both languages', async () => {
     const { deps, calls } = fake(false);
-    expect(await createSchedule(deps, draft, 'IL')).toEqual({ kind: 'cancelled' });
+    expect(await createSchedule(deps, draft, 'IL', new Map())).toEqual({ kind: 'cancelled' });
     expect(calls).toEqual({ create: ['key-1'], stepUp: 1 });
     for (const l of ['en', 'he'] as const) expect(t('allowances.stepUp.cancelled.schedule', l)).toBeTruthy();
   });
@@ -439,5 +441,118 @@ describe('what a run and a new schedule say (T-2211, REQ-INS-003/004)', () => {
     expect(COPY.en['allowances.stepUp.cancelled.schedule']).toMatch(/schedule was not created/);
     expect(COPY.en['allowances.stepUp.cancelled.schedule']).not.toMatch(/paid/i);
     expect(COPY.en['allowances.stepUp.cancelled']).toMatch(/Nothing was paid/);
+  });
+});
+
+describe('a new schedule with no clear answer (T-2223, REQ-INS-003, TST-INS-003)', () => {
+  type Reply = { status: number; body: unknown; raw?: string } | 'down';
+  const problem = (status: number, code: string): Reply => ({ status, body: { type: 't', title: 't', status, code, detail: 'words of the API' } });
+  const made: Reply = { status: 201, body: { id: 's1', name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 2 } } };
+  const draft = (over: Partial<ScheduleDraft> = {}): ScheduleDraft => ({ name: 'Weekly', amountText: '150', cadence: 'weekly', ...over });
+  let replies: Reply[] = [];
+  let keys: string[] = [];
+  let kept: Kept = new Map();
+  let n = 0;
+
+  beforeEach(() => {
+    replies = [];
+    keys = [];
+    kept = new Map();
+    n = 0;
+    state.access = 'access-tok';
+    state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
+    vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+    vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
+    vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      keys.push(new Headers(init?.headers).get('idempotency-key')!);
+      const r = replies.shift();
+      if (!r || r === 'down') throw new TypeError('fetch failed');
+      return new Response(r.raw ?? JSON.stringify(r.body), { status: r.status });
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  const press = (over: Partial<ScheduleDraft> = {}) => createSchedule({ create: createAction, stepUp: async () => true, newKey: () => `schedule-key-${++n}` }, draft(over), 'IL', kept);
+
+  it.each<[string, Reply]>([
+    ['no answer', 'down'],
+    ['a 503', problem(503, 'PROVIDER_UNAVAILABLE')],
+    ['a 500 that is not the API\'s own words', { status: 500, body: null, raw: '<html>Error</html>' }],
+    ['a 502 that is not the API\'s own words', { status: 502, body: null, raw: '<html>Bad gateway</html>' }],
+    ['a request time-out', problem(408, 'VALIDATION_FAILED')],
+    ['a 409', problem(409, 'IDEMPOTENCY_CONFLICT')],
+  ])('%s is not confirmed, and pressing again sends the same key until there is an answer', async (_name, reply) => {
+    replies = [reply, reply, made, made];
+    expect(await press()).toEqual({ kind: 'unknown' });
+    expect(await press()).toEqual({ kind: 'unknown' });
+    expect((await press()).kind).toBe('done');
+    expect(keys).toEqual(['schedule-key-1', 'schedule-key-1', 'schedule-key-1']);
+    // Once it is answered, the same contents pressed again are a new request.
+    expect((await press()).kind).toBe('done');
+    expect(keys[3]).toBe('schedule-key-2');
+  });
+
+  it('a 422 is a refusal, and the next press is a new request', async () => {
+    replies = [problem(422, 'VALIDATION_FAILED'), made];
+    expect(await press()).toEqual({ kind: 'error', code: 'VALIDATION_FAILED' });
+    expect((await press()).kind).toBe('done');
+    expect(keys).toEqual(['schedule-key-1', 'schedule-key-2']);
+  });
+
+  it('a passkey call that fails made nothing: it reads as cancelled', async () => {
+    replies = [problem(401, 'STEP_UP_REQUIRED')];
+    expect(await createSchedule({ create: createAction, stepUp: () => Promise.reject(new Error('network')), newKey: () => 'schedule-key' }, draft(), 'IL', kept)).toEqual({ kind: 'cancelled' });
+    expect(keys).toEqual(['schedule-key']);
+  });
+
+  it('a later refusal or a cancelled passkey does not settle a press that was not confirmed', async () => {
+    replies = ['down', problem(422, 'VALIDATION_FAILED'), problem(401, 'STEP_UP_REQUIRED'), made];
+    expect(await press()).toEqual({ kind: 'unknown' });
+    expect(await press()).toEqual({ kind: 'unknown' });
+    expect(await createSchedule({ create: createAction, stepUp: () => Promise.reject(new Error('network')), newKey: () => 'unused-key' }, draft(), 'IL', kept)).toEqual({ kind: 'unknown' });
+    expect((await press()).kind).toBe('done');
+    expect(new Set(keys)).toEqual(new Set(['schedule-key-1']));
+  });
+
+  it.each<[string, Partial<ScheduleDraft>]>([['name', { name: 'Other' }], ['amount', { amountText: '151' }], ['cadence', { cadence: 'monthly' }]])(
+    'another %s is another request, and the first contents keep their key',
+    async (_name, change) => {
+      replies = ['down', 'down', 'down'];
+      await press();
+      await press(change);
+      // The name is compared as it is sent.
+      await press({ name: ' Weekly ' });
+      expect(keys).toEqual(['schedule-key-1', 'schedule-key-2', 'schedule-key-1']);
+    },
+  );
+
+  it('the words say to press again without changing anything, or to look in the list first, in both languages', () => {
+    expect(COPY.en['allowances.form.unknown']).toMatch(/could not confirm/);
+    expect(COPY.en['allowances.form.unknown']).toMatch(/Stay on this page.*again without changing anything/);
+    expect(COPY.en['allowances.form.unknown']).toMatch(/list of schedules/);
+    expect(COPY.he['allowances.form.unknown']).toMatch(/הישארו בדף.*בלי לשנות דבר/);
+    expect(COPY.he['allowances.form.unknown']).toMatch(/רשימת התוכניות/);
+  });
+});
+
+describe('a run that is still paying (T-2223, REQ-INS-004, TST-INS-004)', () => {
+  const answered = (over: Partial<RunResult>): RunResult => ({ ...preview(['20000', '20000'], '40000'), ...over });
+  const outcome = (run: RunResult) => executeRun(fakeDeps({ runs: [{ ok: true, value: run }] }).deps, SCHEDULE, '2026-11-20');
+
+  it.each<[string, Partial<RunResult>, string]>([
+    ['running with pending', { status: 'running', pending: 2 }, 'running'],
+    ['running without pending', { status: 'running' }, 'running'],
+    ['completed', { status: 'completed', failures: 0 }, 'completed'],
+    ['failed', { status: 'failed', failures: 1 }, 'failed'],
+  ])('a run answered %s reads as that', async (_name, over, kind) => {
+    const run = answered(over);
+    expect(await outcome(run)).toEqual({ kind, run });
+  });
+
+  it('only a completed answer reads as paid', async () => {
+    expect(await outcome(answered({ status: 'preview' }))).toEqual({ kind: 'unknown' });
   });
 });
