@@ -1513,6 +1513,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2223](T-2223.md) | INS | A new allowance schedule with no answer is not made twice, and a run that is still paying says so (after T-2222; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-26 (#1652). |
 | [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | BUILT 2026-12-26 (#1651). |
 | [T-2254](T-2254.md) | FND | Two tests do not fail because a test runner is busy | — | BUILT 2026-12-26 (#1653). |
+| [T-2230](T-2230.md) | WAL | A closure refund the provider may still pay is not refunded a second way (after T-2216; reviewer-money) | REQ-WAL-005, REQ-LED-001 | BUILT 2026-12-26 (#1665). |
 | [T-2232](T-2232.md) | WAL | A held load whose journal was reversed waits for finance quietly, and a return that stopped is finished as a return (after T-2213, T-2221; reviewer-money) | REQ-WAL-002, REQ-LED-001, REQ-ADM-002 | BUILT 2026-12-26 (#1663). |
 | [T-2243](T-2243.md) | CRD | A card change that another change overtook can be sent again from the app, for an assistant's proposal and for a funder (after T-2226; reviewer-money) | REQ-CRD-004, REQ-CRD-005, REQ-AGT-006 | BUILT 2026-12-26 (#1661). |
 | [T-2241](T-2241.md) | CRD | A replacement physical card keeps the limits, the funder's locks and the counted spend of the one it replaces (after T-2240; reviewer-money) | REQ-CRD-005, REQ-CRD-009, REQ-CRD-003 | BUILT 2026-12-26 (#1660). |
