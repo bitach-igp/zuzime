@@ -3,7 +3,7 @@
 // the id in its address (T-1836): the activation code is held in memory only, never logged and never put in a route. Usage is read
 // from the order, by its id (T-1837).
 import { fromWire, type Money } from '@zuz/domain';
-import { definiteRefusal, errorIs, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi } from '../../src/api.ts';
+import { definiteRefusal, errorIs, problemMoney, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
@@ -128,6 +128,15 @@ export function planRow(item: CatalogueItem): PlanRow {
 
 const differs = (a: Money, b: Money) => a.minor !== b.minor || a.currency !== b.currency;
 
+/** The API's refusal of a price below the one now (T-2226): no order was made, so nothing was charged. */
+const isDearer = (e: unknown): boolean => errorIs(e, { code: 'QUOTE_EXPIRED' }) && definiteRefusal(e) !== undefined;
+
+/** The checkout at the price the refusal gave. A credit only lowers a price, so the list price shown is never below it. */
+function repriced(c: Checkout, total: Money): Checkout {
+  const price = total.minor > c.plan.price.minor ? total : c.plan.price;
+  return { plan: { ...c.plan, price }, total, creditApplied: c.creditApplied && total.minor < price.minor };
+}
+
 /** Only a charged order has one: `created` has taken no money, and the failed states are told by what the read says was charged. */
 function receiptOf(o: Pick<AddonOrder, 'state'> & Partial<Pick<AddonOrder, 'price' | 'creditApplied'>>, shown: Money): Receipt | undefined {
   if (o.state !== 'charged' && o.state !== 'fulfilling' && o.state !== 'fulfilled') return undefined;
@@ -159,7 +168,7 @@ export interface HeldOrder {
 }
 
 /** What is said of a purchase that was answered where no screen could say so. */
-export type LateWord = 'esim.was.bought' | 'esim.notConfirmed' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
+export type LateWord = 'esim.was.bought' | 'esim.notConfirmed' | 'esim.price.refused' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
 /** The screen that was attached last: an answer to an earlier one is not in front of the member. */
 let newestScreen = 0;
 
@@ -336,6 +345,19 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     if (cur.orders.some((h) => h.unseen && !h.order.installUrl)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.installUrl ? h : { ...h, unseen: false })) });
   };
 
+  async function loadPlans() {
+    store.patch({ status: 'loading', error: undefined, notCapable: !deps.device.info.esimCapable });
+    try {
+      const [page, caps] = await Promise.all([deps.club.listCatalogue(), deps.club.getCapabilities().catch(() => undefined)]);
+      const plans = page.items.filter((i) => i.kind === 'esim').map(planRow);
+      const ent = caps?.entitlements['esim.dataGb'];
+      const credit = ent ? { remaining: Number(ent.remaining), unit: unitName(ent.unit ?? 'GB') } : undefined;
+      store.patch({ status: plans.length ? 'ready' : 'empty', plans, ...(credit ? { credit } : {}) });
+    } catch (e) {
+      store.patch({ status: 'error', error: failure(e) });
+    }
+  }
+
   return {
     store,
 
@@ -397,18 +419,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       if (cur.orders.some((h) => h.unseen && h.order.id === id)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.id === id ? { ...h, unseen: false } : h)) });
     },
 
-    async loadPlans() {
-      store.patch({ status: 'loading', error: undefined, notCapable: !deps.device.info.esimCapable });
-      try {
-        const [page, caps] = await Promise.all([deps.club.listCatalogue(), deps.club.getCapabilities().catch(() => undefined)]);
-        const plans = page.items.filter((i) => i.kind === 'esim').map(planRow);
-        const ent = caps?.entitlements['esim.dataGb'];
-        const credit = ent ? { remaining: Number(ent.remaining), unit: unitName(ent.unit ?? 'GB') } : undefined;
-        store.patch({ status: plans.length ? 'ready' : 'empty', plans, ...(credit ? { credit } : {}) });
-      } catch (e) {
-        store.patch({ status: 'error', error: failure(e) });
-      }
-    },
+    loadPlans,
 
     select(sku) {
       const plan = store.get().plans.find((p) => p.sku === sku);
@@ -466,8 +477,10 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       };
       const plan = s.checkout.plan.title;
       const { total } = s.checkout;
-      /** The price first seen under the key that goes out. */
+      /** The price first seen under the key that goes out: what an order found under it is compared with. */
       let shown = total;
+      /** The most a new order may cost: the lower of that and the total on the screen. */
+      let ceiling = total;
       let sent = '';
       const quoted = checkoutKey;
       try {
@@ -480,18 +493,22 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
             sent = key;
             shown = openPrices.get(key)?.first ?? total;
             openPrices.set(key, { first: shown });
-            return deps.club.createAddonOrder({ sku }, key);
+            ceiling = shown.currency === total.currency && shown.minor < total.minor ? shown : total;
+            return deps.club.createAddonOrder({ sku, expectedPrice: ceiling }, key);
           },
           (a) => typeof a?.id === 'string' && a.id !== '' && typeof a.state === 'string',
           {
             gone: () => !current(),
+            refused: isDearer,
             word: (ending): LateWord => {
-              if ('error' in ending) return errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'esim.unconfirmed' : 'esim.failed';
+              if ('error' in ending) return errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'esim.unconfirmed' : isDearer(ending.error) ? 'esim.price.refused' : 'esim.failed';
               const { state } = ending.answer;
               return state === 'refunded' ? 'esim.refunded' : state === 'failed' ? 'esim.failed' : state === 'created' ? 'esim.notConfirmed' : 'esim.was.bought';
             },
           },
         );
+        // An order at the price just asked for is at a price this screen showed.
+        if (o.price && !differs(fromWire(o.price), ceiling)) shown = ceiling;
         const receipt = receiptOf(o, shown);
         const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}), ...(receipt ? { receipt } : {}) };
         if (o.state === 'failed' || o.state === 'refunded') {
@@ -526,6 +543,9 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         }
         deps.router.push(href('/club/esim/install', { order: order.id }));
       } catch (e) {
+        const dearer = isDearer(e);
+        // The price refused is no longer what is shown under this key: the next press sends the total on its screen.
+        if (dearer) openPrices.delete(sent);
         const conflict = errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e) !== undefined;
         if (conflict) {
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
@@ -538,6 +558,16 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
         // Another try may have answered it meanwhile: its word is what to say.
         const answered = asks.words(ask.member, 'esim').some((w) => w.intent[0] === sku);
+        if (dearer) {
+          gate.pause();
+          const price = problemMoney(e, 'price');
+          if (price) return store.patch({ busy: false, checkout: repriced(s.checkout, price), error: answered ? undefined : 'esim.price.refused' });
+          // No price to show: the plans are read again, and one is chosen from them before anything is bought.
+          checkoutKey = undefined;
+          store.patch({ busy: false, checkout: undefined });
+          await loadPlans();
+          return store.patch({ error: 'common.error.generic' });
+        }
         store.patch({ busy: false, error: conflict ? 'esim.unconfirmed' : open || answered ? undefined : failure(e) });
       }
     },

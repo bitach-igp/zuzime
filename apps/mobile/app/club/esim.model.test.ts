@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ERROR_CODES } from '@zuz/domain';
+import { ERROR_CODES, type Money } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { AddonOrder, AddonOrderDetail, CatalogueItem, ClubApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
@@ -1051,5 +1051,266 @@ describe('TST-ESIM-002 what an order answer means for the plan at checkout (T-22
     // Choosing a plan anew starts clean.
     next.select('p');
     expect(next.store.get().priceNow).toBeUndefined();
+  });
+});
+
+describe('TST-ESIM-002 a price that rose is read before it is paid (T-2226, REQ-ESIM-002, REQ-MKT-001)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  /** `refused`: the API's answer to a price below the one now, with the members of its problem body. */
+  type Answer = 'lost' | { refused: object } | { state: AddonOrder['state']; price: string };
+  const dearer = (minor: string) => ({ refused: { price: minor, currency: 'USD' } });
+  const refusal = (extra: object) => new ApiError(409, { type: 'about:blank', title: 'QUOTE_EXPIRED', status: 409, code: 'QUOTE_EXPIRED', ...extra } as ApiProblem);
+  function rig(...answers: Answer[]) {
+    let at = 0;
+    let keys = 0;
+    let listed = '1500';
+    let after: string | undefined;
+    let currency: 'USD' | 'ILS' = 'USD';
+    const currencies: string[] = [];
+    let reads = 0;
+    let down = false;
+    let before = () => {};
+    const sent: [string, bigint][] = [];
+    const club = {
+      listCatalogue: async () => {
+        reads += 1;
+        if (down) throw new TypeError('Network request failed');
+        return { items: [{ sku: 'p', kind: 'esim', title: 'Israel 5 GB / 30 days', price: { minor: listed, currency }, ...(after !== undefined ? { creditApplies: true, priceAfterCredit: { minor: after, currency } } : {}) }] };
+      },
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async ({ expectedPrice }: { sku: string; expectedPrice: Money }, key: string) => {
+        sent.push([key, expectedPrice.minor]);
+        currencies.push(expectedPrice.currency);
+        before();
+        const a = answers.shift()!;
+        if (a === 'lost') throw new TypeError('Network request failed');
+        if ('refused' in a) throw refusal(a.refused);
+        return { id: 'o1', sku: 'p', state: a.state, price: usd(a.price), creditApplied: usd('0'), ...(a.state === 'fulfilled' ? { fulfilment: { iccid: '899', installUrl: INSTALL } } : {}) };
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const screen = async () => {
+      const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
+      model.attach();
+      await model.loadPlans();
+      return model;
+    };
+    const checkout = async () => {
+      const model = await screen();
+      model.select('p');
+      return model;
+    };
+    return {
+      screen,
+      checkout,
+      router,
+      sent,
+      reads: () => reads,
+      read: () => void (at += READ_MS),
+      reprice: (minor: string, afterCredit?: string) => void ((listed = minor), (after = afterCredit)),
+      currencies,
+      inShekels: () => void (currency = 'ILS'),
+      fail: () => void (down = true),
+      onSend: (f: () => void) => void (before = f),
+    };
+  }
+  const INSTALL_AT = '/club/esim/install?order=o1';
+  const total = (model: { store: { get(): { checkout?: { total: Money } | undefined } } }) => model.store.get().checkout?.total.minor;
+  beforeEach(() => forgetEsimPurchase());
+
+  it('TST-ESIM-001 a press sends the total on the checkout, the price after credit where there is one', async () => {
+    const r = rig({ state: 'fulfilled', price: '1500' }, { state: 'fulfilled', price: '600' }, { state: 'fulfilled', price: '0' });
+    await (await r.checkout()).buy();
+    r.reprice('1500', '600');
+    await (await r.checkout()).buy();
+    r.reprice('1500', '0');
+    await (await r.checkout()).buy();
+    expect(r.sent).toEqual([['key-1', 1500n], ['key-2', 600n], ['key-3', 0n]]);
+  });
+
+  it('a higher price becomes the total, and the next press that has waited buys at it', async () => {
+    const r = rig(dearer('2000'), { state: 'fulfilled', price: '2000' });
+    const model = await r.checkout();
+    await model.buy();
+    expect(model.store.get()).toMatchObject({ busy: false, error: 'esim.price.refused', order: undefined, install: undefined, priceNow: undefined });
+    expect(model.store.get().checkout).toMatchObject({ plan: { sku: 'p', price: { minor: 2000n, currency: 'USD' } }, total: { minor: 2000n, currency: 'USD' }, creditApplied: false });
+    expect([model.openLine(), r.router.history, heldPurchases.get().orders]).toEqual([undefined, ['/club/esim'], []]);
+    // One press, one request; and a fast second tap is not a read one.
+    await model.buy();
+    expect(r.sent).toEqual([['key-1', 1500n]]);
+    r.read();
+    await model.buy();
+    expect([r.sent, r.router.current()]).toEqual([[['key-1', 1500n], ['key-1', 2000n]], INSTALL_AT]);
+    expect(model.store.get().order?.receipt).toMatchObject({ charged: { minor: 2000n }, changed: false });
+  });
+
+  it.each([
+    ['part of the price', '900', '1500', true],
+    ['none of it', '1500', '1500', false],
+    ['none of a price above the list price shown', '2000', '2000', false],
+  ] as const)('the credit line follows the new total: the credit covers %s', async (_name, now, list, creditApplied) => {
+    const r = rig(dearer(now));
+    r.reprice('1500', '0');
+    const model = await r.checkout();
+    await model.buy();
+    expect(model.store.get().checkout).toMatchObject({ total: { minor: BigInt(now) }, plan: { price: { minor: BigInt(list) } }, creditApplied });
+  });
+
+  it('a press that finishes an earlier try sends the price first shown under its key, where the screen shows more; a refusal then shows the price now', async () => {
+    const r = rig('lost', dearer('2000'), { state: 'fulfilled', price: '2000' });
+    await (await r.checkout()).buy();
+    r.reprice('2000');
+    const next = await r.checkout();
+    expect(total(next)).toBe(2000n);
+    await next.buy();
+    expect([next.store.get().error, total(next)]).toEqual(['esim.price.refused', 2000n]);
+    r.read();
+    await next.buy();
+    expect(r.sent).toEqual([['key-1', 1500n], ['key-1', 1500n], ['key-1', 2000n]]);
+    expect(r.router.current()).toBe(INSTALL_AT);
+  });
+
+  it.each([
+    ['a lower list price', '1500', undefined, '1500'],
+    ['a credit that makes it free', '2000', '0', '0'],
+  ])('a press that finishes an earlier try sends no more than the total on the screen: %s', async (_name, list, credit, now) => {
+    const r = rig('lost', { state: 'fulfilled', price: now });
+    r.reprice('2000');
+    await (await r.checkout()).buy();
+    r.reprice(list, credit);
+    const next = await r.checkout();
+    expect(total(next)).toBe(BigInt(now));
+    await next.buy();
+    expect(r.sent).toEqual([['key-1', 2000n], ['key-1', BigInt(now)]]);
+    // A charge at the total on the screen is the price shown.
+    expect(next.store.get().order?.receipt).toMatchObject({ charged: { minor: BigInt(now) }, changed: false });
+    expect(heldPurchases.get().orders.map((h) => h.shown?.minor)).toEqual([BigInt(now)]);
+    expect(r.router.current()).toBe(INSTALL_AT);
+  });
+
+  it('where the currency of the price has changed, a press sends the total on the screen', async () => {
+    const r = rig('lost', 'lost');
+    r.reprice('2000');
+    await (await r.checkout()).buy();
+    r.reprice('9000');
+    r.inShekels();
+    await (await r.checkout()).buy();
+    expect([r.sent.map((s) => s[1]), r.currencies]).toEqual([[2000n, 9000n], ['USD', 'ILS']]);
+  });
+
+  it('an order not charged yet at the total on the screen says nothing of another price', async () => {
+    const r = rig('lost', { state: 'created', price: '1500' });
+    r.reprice('2000');
+    await (await r.checkout()).buy();
+    r.reprice('1500');
+    const next = await r.checkout();
+    await next.buy();
+    expect(next.store.get()).toMatchObject({ error: 'esim.notConfirmed', priceNow: undefined });
+  });
+
+  it('an order an earlier try made at its price is compared with that price', async () => {
+    const r = rig('lost', { state: 'fulfilled', price: '2000' });
+    r.reprice('2000');
+    await (await r.checkout()).buy();
+    r.reprice('1500');
+    const next = await r.checkout();
+    await next.buy();
+    expect(next.store.get().order?.receipt).toMatchObject({ charged: { minor: 2000n }, changed: false });
+    expect(heldPurchases.get().orders.map((h) => h.shown?.minor)).toEqual([2000n]);
+  });
+
+  it('no answer keeps the key and its first price', async () => {
+    const r = rig('lost', 'lost', { state: 'fulfilled', price: '1500' });
+    await (await r.checkout()).buy();
+    r.reprice('2000');
+    await (await r.checkout()).buy();
+    const last = await r.checkout();
+    await last.buy();
+    expect(r.sent).toEqual([['key-1', 1500n], ['key-1', 1500n], ['key-1', 1500n]]);
+    expect(r.router.current()).toBe(INSTALL_AT);
+  });
+
+  it.each([
+    ['no price', {}],
+    ['a price that is not minor units', { price: '20.00', currency: 'USD' }],
+    ['a price in no known currency', { price: '2000', currency: 'EUR' }],
+  ])('with %s the general words show and the plans are read again before anything can be bought', async (_name, extra) => {
+    const r = rig({ refused: extra }, { state: 'fulfilled', price: '2000' });
+    const model = await r.checkout();
+    r.onSend(() => r.reprice('2000'));
+    await model.buy();
+    r.onSend(() => {});
+    expect(model.store.get()).toMatchObject({ busy: false, status: 'ready', checkout: undefined, error: 'common.error.generic', plans: [{ price: { minor: 2000n } }] });
+    expect(r.reads()).toBe(2);
+    // With no checkout there is nothing to buy.
+    r.read();
+    await model.buy();
+    expect(r.sent).toHaveLength(1);
+    model.select('p');
+    await model.buy();
+    expect([r.sent.map((s) => s[1]), r.router.current()]).toEqual([[1500n, 2000n], INSTALL_AT]);
+  });
+
+  it('where the plans cannot be read again, the screen says so and nothing can be bought', async () => {
+    const r = rig({ refused: {} });
+    const model = await r.checkout();
+    r.onSend(() => r.fail());
+    await model.buy();
+    expect(model.store.get()).toMatchObject({ busy: false, status: 'error', checkout: undefined, error: 'common.error.generic' });
+  });
+
+  it('refused after the screen was left, it is told as a changed price, and a press sends the total on the screen', async () => {
+    const r = rig(dearer('2000'), { state: 'fulfilled', price: '2000' });
+    const first = await r.checkout();
+    r.onSend(() => first.close());
+    await first.buy();
+    r.onSend(() => {});
+    r.reprice('2000');
+    const next = await r.checkout();
+    expect(next.lateWords()).toMatchObject([{ sku: 'p', word: 'esim.price.refused' }]);
+    await next.buy();
+    expect([next.store.get().error, r.sent]).toEqual(['esim.price.refused', [['key-1', 1500n]]]);
+    r.read();
+    await next.buy();
+    expect([r.sent.map((s) => s[1]), r.router.current()]).toEqual([[1500n, 2000n], INSTALL_AT]);
+  });
+
+  it('where another try under the key bought meanwhile, the screen does not say that nothing was charged', async () => {
+    const calls: { resolve(o: object): void; reject(e: Error): void }[] = [];
+    const club = {
+      listCatalogue: async () => ({ items: [{ sku: 'p', kind: 'esim', title: 'p', price: usd('1500') }] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: () => new Promise((resolve, reject) => void calls.push({ resolve, reject })),
+    } as unknown as ClubApi;
+    const press = async () => {
+      const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+      model.attach();
+      await model.loadPlans();
+      model.select('p');
+      return { model, done: model.buy() };
+    };
+    const first = await press();
+    first.model.close();
+    const second = await press();
+    calls[0]!.resolve({ id: 'o1', sku: 'p', state: 'fulfilled', fulfilment: { iccid: '899', installUrl: INSTALL } });
+    await first.done;
+    calls[1]!.reject(refusal({ price: '2000', currency: 'USD' }));
+    await second.done;
+    expect(second.model.store.get()).toMatchObject({ busy: false, error: undefined, checkout: { total: { minor: 2000n } } });
+    expect(second.model.lateWords()).toMatchObject([{ sku: 'p', word: 'esim.was.bought' }]);
+  });
+
+  it('a price refused where the member did not see it is not what the next press sends', async () => {
+    const r = rig('lost', dearer('2500'), { state: 'fulfilled', price: '1800' });
+    await (await r.checkout()).buy();
+    const left = await r.checkout();
+    r.onSend(() => left.close());
+    await left.buy();
+    r.onSend(() => {});
+    // The earlier try is still open under its key; the screen shows the list price of now.
+    r.reprice('1800');
+    const next = await r.checkout();
+    await next.buy();
+    expect(r.sent).toEqual([['key-1', 1500n], ['key-1', 1500n], ['key-1', 1800n]]);
   });
 });
