@@ -139,7 +139,8 @@ describe('T-2009: with the session as it is (TST-AUTH-007)', () => {
   it('after a sign-out, a revoked session and a closure, neither request writes: 401, and the row keeps what it holds', async () => {
     const changes: [string, (w: Awaited<ReturnType<typeof world>>) => Promise<unknown>][] = [
       ['sign-out', (w) => w.tokens.signOut(w.pair.refreshToken)],
-      ['every session ended, as a recovery does', (w) => w.tokens.revokeAll(w.partyId, 'otp_recovery')],
+      ['every session ended', (w) => w.tokens.revokeAll(w.partyId, 'otp_recovery')],
+      ['the sessions alone, as a recovery ends them', (w) => w.tokens.revokeSessionsOnly(w.partyId, 'otp_recovery')],
       ['closure', (w) => w.identity.setUserStatus(w.partyId, 'closed')],
     ];
     for (const [name, change] of changes) {
@@ -151,6 +152,16 @@ describe('T-2009: with the session as it is (TST-AUTH-007)', () => {
       await w.identity.setPushToken(w.partyId, w.deviceId, T2);
       for (const op of ['registerPushToken', 'removePushToken'] as const) expect(await w.send(op), `${name} ${op}`).toMatchObject({ status: 401 });
       expect(await tokenOf(w.partyId, w.deviceId), name).toBe(T2);
+    }
+  });
+
+  // T-2242: what is ended with a session does not depend on the reason text.
+  it('ending every session clears the token; the call of a recovery leaves it for the recovery (TST-NOT-001)', async () => {
+    for (const [end, left] of [['revokeAll', undefined], ['revokeSessionsOnly', T1]] as const) {
+      const w = await world();
+      expect(await w.send('registerPushToken')).toMatchObject({ status: 204 });
+      await w.tokens[end](w.partyId, 'otp_recovery');
+      expect(await tokenOf(w.partyId, w.deviceId), end).toBe(left);
     }
   });
 
