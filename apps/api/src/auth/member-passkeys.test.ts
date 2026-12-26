@@ -363,9 +363,9 @@ describe("a member's passkeys (T-1744, REQ-AUTH-006)", () => {
       expect((await send('POST', '/v1/me/push-token', auth(there), { pushToken: tokenOf(m.tablet) })).status).toBe(204);
       expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
       expect(sent).not.toHaveBeenCalled();
-      // Nor when the token went to them between the read of the device and the clear, which then clears nothing.
+      // Nor when the clear has no token to answer.
       const again = await member();
-      vi.spyOn(PostgresIdentityRepository.prototype, 'clearPushTokenIf').mockResolvedValueOnce(false);
+      vi.spyOn(PostgresIdentityRepository.prototype, 'takePushToken').mockResolvedValueOnce(undefined);
       expect((await remove(again.phone, hintOf(again.tablet))).status).toBe(204);
       expect(sent).not.toHaveBeenCalled();
     });

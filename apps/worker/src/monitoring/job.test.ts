@@ -5,7 +5,8 @@
 // payload; a cleared case keeps covering its transfers after the lookback slides past the first one; the
 // flag off reads nothing. TST-MKT-001: add-on orders of the last day are read whatever their state,
 // at the price the member pays; a finding names them by order id and the same rules for a repeat, a
-// covered pattern and an open case hold.
+// covered pattern and an open case hold. TST-INS-006: fee payments of the last day are read in every
+// state, and a finding names them as transfers.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { AlertService } from '@zuz/api/admin/alerts';
@@ -199,5 +200,36 @@ describe('TST-CMP-001, TST-MKT-001: the monitoring job and add-on orders', () =>
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+describe('TST-CMP-001, TST-INS-006: the monitoring job and fee payments', () => {
+  const DAY_MINUTES = 24 * 60;
+  // A hundred and twenty days on: nothing of the tests above is in the window.
+  const BASE = 120 * DAY_MINUTES;
+  const payer = uuidv7(at(-1));
+  const END: ('submit' | 'settle' | 'fail' | 'cancel')[][] = [[], ['submit'], ['submit', 'settle'], ['submit', 'fail'], ['cancel']];
+
+  const fee = async (minutes: number, state = 0): Promise<string> => {
+    const { id } = await transfers.create({ idempotencyKey: `fee:${uuidv7(at(minutes))}`, kind: 'fee', fromPartyId: payer, amount: money(1_000n, 'ILS') }, at(minutes));
+    for (const event of END[state]!) await transfers.apply(id, event, at(minutes));
+    return id;
+  };
+  const mine = async () => (await cases('velocity')).filter((c) => c.payload['partyId'] === payer);
+
+  it('fee transfers of the last day, in every state, open one velocity case that names them; one outside the window is left out; a second run opens none', async () => {
+    now = at(BASE + 300);
+    await fee(BASE + 300 - DAY_MINUTES - 1); // older than the window
+    await fee(BASE + 301); // after this run
+    const ids: string[] = [];
+    for (let i = 0; i < 25; i++) ids.push(await fee(BASE + i * 10, i % END.length));
+    const states = await db.query<{ state: string }>('select distinct state from ops.transfer where id = any($1::uuid[]) order by state', [ids]);
+    expect(states.rows.map((r) => r.state)).toEqual(['cancelled', 'created', 'failed', 'settled', 'submitted']);
+    expect(await job.run()).toMatchObject({ movements: 25, findings: 1, opened: 1, duplicate: 0, suppressed: 0 });
+    const [c] = await mine();
+    expect(c).toMatchObject({ kind: 'velocity', severity: 'medium', status: 'open' });
+    expect(c!.payload).toEqual({ rule: 'velocity', partyId: payer, currency: 'ILS', count: 25, counterparties: 0, totalMinor: '25000', windowStart: at(BASE).toISOString(), windowEnd: at(BASE + DAY_MINUTES).toISOString(), transferIds: ids, summary: '25 outgoing movements, ₪250.00 in all, within 24 hours: over the movements limit (25 or ₪20,000.00)' });
+    expect(await job.run()).toMatchObject({ findings: 1, opened: 0, duplicate: 1, suppressed: 0 });
+    expect(await mine()).toHaveLength(1);
   });
 });

@@ -14,7 +14,7 @@ and every step is keyed by it.
 | `catalogue/sync` | T-0702 | Pulls vendor packages into the catalogue with the markup policy |
 | `esim/usage` | T-0710 | Usage polling and low-data / expiry notifications |
 | `fx/refresh-rates` | T-0513 | Every 5 minutes, publishes the FX port's mid as the club rate for 15 minutes unless a manual rate is active (ADR-007) |
-| `monitoring/` | T-0909, T-2136 | Transaction monitoring rules v1 over the last day of `ops.transfer` and `addons.addon_order`; one `ops.case` per finding for the compliance console, behind `monitoring.rules` |
+| `monitoring/` | T-0909, T-2136, T-2235 | Transaction monitoring rules v1 over the last day of `ops.transfer` and `addons.addon_order`; one `ops.case` per finding for the compliance console, behind `monitoring.rules` |
 
 ## Running it (T-0022)
 
@@ -90,16 +90,26 @@ pnpm --filter @zuz/worker start        # needs the environment above
 docker build -f apps/worker/Dockerfile .  # from the repository root
 ```
 
-## Monitoring rules v1 (T-0909, T-2136)
+## Monitoring rules v1 (T-0909, T-2136, T-2235)
 
 `monitoring/rules.ts` is pure: movements in, findings out. `monitoring/job.ts` reads the last 24 hours
-of `p2p`, `payout` and `allowance` transfers and of add-on orders of every kind (every attempt, whatever
-became of it), runs the rules and opens one `ops.case` per finding. An order's amount is what the member
-pays after credit; an order that costs nothing is left out. It counts in velocity, in number and in
-amount, with the member's sends and payouts in the same currency; it has no second party, so structuring,
-fan-in and fan-out pass over it and it is not a recipient. Fan-in and fan-out are listed by the console as
-`velocity` cases with the rule in the payload. A case payload is ids (`transferIds`, and `orderIds` when
-the pattern has orders), counts, amounts and times; a member's note never reaches it.
+of the movements below (every attempt, whatever became of it), runs the rules and opens one `ops.case`
+per finding.
+
+| Read | Counted by |
+| --- | --- |
+| `p2p` transfers | structuring, velocity, fan-in, fan-out |
+| `payout` transfers | velocity |
+| `fee` transfers (a member paying an institution) | velocity |
+| add-on orders of every kind | velocity |
+| `allowance` transfers | no rule: they have no member sender |
+
+Velocity counts a member's outgoing movements together, in number and in amount per currency. An order's
+amount is what the member pays after credit; an order that costs nothing is left out. An order and a fee
+payment have no second party, so neither counts towards a number of recipients. Structuring, fan-in and
+fan-out are for sends between people. Fan-in and fan-out are listed by the console as `velocity` cases
+with the rule in the payload. A case payload is ids (`transferIds`, and `orderIds` when the pattern has
+orders), counts, amounts and times; a member's note never reaches it.
 
 | Rule | Window | Fires when | Case kind, severity |
 | --- | --- | --- | --- |

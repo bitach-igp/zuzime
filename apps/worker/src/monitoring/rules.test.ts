@@ -2,7 +2,7 @@
 // an hour are one structuring finding and nine, or ten over a longer hour, are none; the velocity
 // and fan-in / fan-out thresholds; the same data gives the same keys in any order, so a re-run can
 // open no duplicate; a summary is built from numbers and ids only. TST-MKT-001: add-on orders count
-// in velocity with sends and payouts, and in no other rule.
+// in velocity with sends and payouts, and in no other rule. TST-INS-006: so do fee payments.
 import { describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { evaluate, fanIn, fanOut, lookbackMs, structuring, THRESHOLDS, velocity, type Movement } from './rules.ts';
@@ -17,6 +17,10 @@ const party = (): string => uuidv7(T0);
 let seq = 0;
 const send = (from: string, to: string, minor: bigint, when: Date, kind: Movement['kind'] = 'p2p'): Movement => ({ id: `${when.toISOString()}-${(seq++).toString().padStart(4, '0')}`, kind, fromPartyId: from, toPartyId: to, amount: money(minor, 'ILS'), at: when });
 const order = (from: string, minor: bigint, when: Date): Movement => ({ id: `${when.toISOString()}-o${(seq++).toString().padStart(4, '0')}`, kind: 'addon', fromPartyId: from, amount: money(minor, 'ILS'), at: when });
+/** A fee payment as ops.transfer holds it: from the member, with no second party. */
+const fee = (from: string, minor: bigint, when: Date): Movement => ({ id: `${when.toISOString()}-f${(seq++).toString().padStart(4, '0')}`, kind: 'fee', fromPartyId: from, amount: money(minor, 'ILS'), at: when });
+/** n fee payments of `minor` by `from`, ten minutes apart from `start`. */
+const fees = (from: string, minor: bigint, n: number, start = 0): Movement[] => Array.from({ length: n }, (_, i) => fee(from, minor, at(start + i * 10)));
 const inUsd = (m: Movement): Movement => ({ ...m, amount: money(m.amount.minor, 'USD') });
 /** n add-on orders of `minor` by `from`, ten minutes apart from `start`. */
 const orders = (from: string, minor: bigint, n: number, start = 0): Movement[] => Array.from({ length: n }, (_, i) => order(from, minor, at(start + i * 10)));
@@ -125,6 +129,54 @@ describe('TST-CMP-001, TST-MKT-001: add-on orders', () => {
     expect(structuring([...bought, ...sent])).toEqual([]);
     expect(fanIn(bought)).toEqual([]);
     expect(fanOut([...bought, ...Array.from({ length: 9 }, (_, i) => send(lior, party(), 2_000n, at(60 + i)))])).toEqual([]);
+  });
+});
+
+describe('TST-CMP-001, TST-INS-006: fee payments', () => {
+  it('25 and 26 fee payments in a day are a velocity finding that names them as transfers; 24 are none', () => {
+    const many = fees(lior, 1_000n, 26);
+    expect(velocity(many.slice(0, 24))).toEqual([]);
+    const f = velocity(many.slice(0, 25));
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ rule: 'velocity', severity: 'medium', partyId: lior, currency: 'ILS', count: 25, counterparties: 0, total: money(25_000n, 'ILS'), transferIds: many.slice(0, 25).map((m) => m.id), orderIds: [] });
+    expect(f[0]!.dedupeKey).toBe(`velocity:${lior}:ILS:${many[0]!.id}`);
+    expect(velocity(many)).toMatchObject([{ count: 26, total: money(26_000n, 'ILS') }]);
+  });
+
+  it('fee payments alone reach the amount limit, at it and one past it, and not one short of it', () => {
+    const pair = (second: bigint): Movement[] => [fee(lior, 1_000_000n, at(0)), fee(lior, second, at(10))];
+    expect(velocity(pair(999_999n))).toEqual([]);
+    expect(velocity(pair(1_000_000n))).toMatchObject([{ count: 2, severity: 'medium', total: money(2_000_000n, 'ILS') }]);
+    expect(velocity(pair(1_000_001n))).toMatchObject([{ count: 2, total: money(2_000_001n, 'ILS') }]);
+  });
+
+  it('fee payments count with sends, payouts and orders, by number and by amount', () => {
+    const paid = fees(lior, 1_000n, 20);
+    const sent = burst(lior, dan, 1_000n, 5, 300, 40);
+    expect(velocity([...paid.slice(1), ...sent])).toEqual([]);
+    expect(velocity([...paid, ...sent])).toMatchObject([{ count: 25, counterparties: 1, total: money(25_000n, 'ILS'), transferIds: [...paid, ...sent].map((m) => m.id), orderIds: [] }]);
+    const one = fee(lior, 500_000n, at(0));
+    const others = [send(lior, dan, 500_000n, at(10)), send(lior, dan, 500_000n, at(20), 'payout')];
+    const bought = order(lior, 500_000n, at(30));
+    expect(velocity([...others, bought])).toEqual([]);
+    expect(velocity([one, ...others, bought])).toMatchObject([{ count: 4, total: money(2_000_000n, 'ILS'), transferIds: [one, ...others].map((m) => m.id), orderIds: [bought.id] }]);
+  });
+
+  it('two currencies are not added together', () => {
+    expect(velocity([...fees(lior, 1_000n, 13).map(inUsd), ...burst(lior, dan, 1_000n, 12, 300, 40)])).toEqual([]);
+    expect(velocity([inUsd(fee(lior, 300_000n, at(0))), send(lior, dan, 1_900_000n, at(1))])).toEqual([]);
+  });
+
+  it('structuring, fan-in and fan-out keep to sends between people, also when a fee names its institution', () => {
+    const institution = party();
+    const paying = (from: string, to: string, minor: bigint, when: Date): Movement => ({ ...fee(from, minor, when), toPartyId: to });
+    const manyMembers = Array.from({ length: 12 }, (_, i) => paying(party(), institution, 2_000n, at(i)));
+    expect(fanIn(manyMembers)).toEqual([]);
+    const manyInstitutions = Array.from({ length: 12 }, (_, i) => paying(lior, party(), 2_000n, at(i)));
+    expect(fanOut(manyInstitutions)).toEqual([]);
+    const justUnder = Array.from({ length: 12 }, (_, i) => paying(lior, institution, 49_000n, at(i)));
+    expect(structuring(justUnder)).toEqual([]);
+    expect(evaluate([...manyMembers, ...manyInstitutions, ...justUnder])).toEqual([]);
   });
 });
 
