@@ -477,7 +477,15 @@ export class PayoutService implements PayoutActivities {
   async request(partyId: string, body: unknown, key: string, now: Date, source: PayoutSource = { kind: 'member' }): Promise<PayoutView & { newPayee: boolean }> {
     await this.requireOn();
     // An institution pays out only while its KYB decision opens payouts (T-0621).
-    if (source.kind === 'institution') await this.d.kyb.require(partyId, 'payouts');
+    if (source.kind === 'institution') {
+      try {
+        await this.d.kyb.require(partyId, 'payouts');
+      } catch (e) {
+        // A repeat refused here ends the payout under its key that is not yet approved (T-2231).
+        if (e instanceof DomainError && e.code === 'FEATURE_OFF') await this.endRefusedRepeat(partyId, key, now);
+        throw e;
+      }
+    }
     const existing = await this.d.transfers.byKey(key);
     if (existing) {
       if (existing.kind !== 'payout' || existing.fromPartyId !== partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
@@ -508,6 +516,28 @@ export class PayoutService implements PayoutActivities {
     const input: PayoutInput = { partyId, source, payeeId: payee.id, payee: { iban: payee.iban, name: payee.name }, amount, reference: b.reference.trim() };
     const run = await runPayout(this, input, key, now, true);
     return { ...(await this.view(run.transfer)), newPayee: isNew };
+  }
+
+  /** This institution's payout under the key, when it is open and unapproved, ends under its row's lock (`endRefused`). Any other is left as it stands. */
+  private async endRefusedRepeat(institutionId: string, key: string, now: Date): Promise<void> {
+    const t = await this.d.transfers.byKey(key);
+    if (t?.kind !== 'payout' || t.fromPartyId !== institutionId) return;
+    await this.d.db.transaction(async (tx) => {
+      const { state, posted } = await lockedPayout(tx, t);
+      if (state === 'missing' || TERMINAL_STATES.has(state)) return;
+      const found = await this.d.approvals.find('payout', t.id, tx);
+      if (!found?.approvals) await this.endRefused(tx, t.id, posted, found?.id, 'refused at a repeat of its request', now);
+    });
+  }
+
+  /**
+   * Ends a payout refused before its approval, and closes its request, on the transaction that holds its row. Money set aside or sent is not
+   * returned here: such a payout is left as it is.
+   */
+  private async endRefused(tx: SqlClient, transferId: string, posted: PayoutJournals, requestId: string | undefined, reason: string, now: Date): Promise<void> {
+    if (posted.settle || posted.reserve) return;
+    await this.on(tx).d.transfers.apply(transferId, 'fail', now, { failureCode: 'PAYOUT_FAILED' satisfies FailureCode, reason });
+    if (requestId) await this.d.approvals.expire(requestId, now, tx);
   }
 
   /**
@@ -1019,11 +1049,8 @@ export class PayoutService implements PayoutActivities {
       const found = await this.d.approvals.find('payout', transfer.id, tx);
       const blocked = found?.approvals ? undefined : await check(tx);
       if (!blocked) return { request: await ask(tx) };
-      // Money set aside is not returned here: such a payout waits, and goes to a person (`not_allowed`).
-      if (!posted.settle && !posted.reserve) {
-        await this.on(tx).d.transfers.apply(transfer.id, 'fail', now, { failureCode: 'PAYOUT_FAILED' satisfies FailureCode, reason: 'refused at the requester\'s approval' });
-        if (found) await this.d.approvals.expire(found.id, now, tx);
-      }
+      // One with money set aside is not ended: it waits, and goes to a person (`not_allowed`).
+      await this.endRefused(tx, transfer.id, posted, found?.id, 'refused at the requester\'s approval', now);
       return { blocked };
     });
     if (written.blocked) throw new RequestRefused(written.blocked);
@@ -1320,8 +1347,9 @@ export class PayoutService implements PayoutActivities {
 
   /**
    * Writes a hand-made end on the caller's transaction, over the journals and guards of any end. `paid`: the payout journal stands under its
-   * own key, posted now when it is not there, and the payout is settled. `not_paid`: what was posted is reversed and the payout fails; the
-   * notice of the failure is the caller's to give once it has committed (`tellFailed`).
+   * own key, posted now when it is not there, and the payout is settled; on any other result it throws, and nothing of the end is kept.
+   * `not_paid`: what was posted is reversed and the payout fails; the notice of the failure is the caller's to give once it has committed
+   * (`tellFailed`).
    */
   async endByHand(tx: SqlClient, payout: Transfer, outcome: 'paid' | 'not_paid', now: Date): Promise<void> {
     let t = await this.requireEndByHand(tx, payout, outcome);
@@ -1329,7 +1357,7 @@ export class PayoutService implements PayoutActivities {
     if (outcome === 'paid' && !(await payoutJournals(tx, t)).settle) await on.postPayout(t, await on.inputFor(t), now);
     t = await on.recordSent(t, now, 'finance confirmed it at the bank');
     if (outcome === 'paid') {
-      await on.settle(t, now, 'paid: confirmed by finance at the bank');
+      if ((await on.settle(t, now, 'paid: confirmed by finance at the bank')).state !== 'settled') throw conflict('This payout cannot be recorded as paid');
     } else if (!(await on.end(t, 'fail', now, { failureCode: NOT_PAID_CODE, reason: 'not paid: confirmed by finance at the bank', refused: true }))) {
       throw conflict('This payout has ended or cannot be returned');
     }
