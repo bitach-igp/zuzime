@@ -3,6 +3,7 @@
 // T-2121: a closure against the second approval of a grant, against an accepted invite and against a self-serve application, in both
 // orders: no closed account keeps an active staff row.
 // T-2155: two Zuz staff changes to an institution's last two admins at once leave one admin.
+// T-2250: a directory removal takes turns with another one, and with a closure, at the institution's admin lock.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres 16 (CI's postgres job); elsewhere it is skipped.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -510,6 +511,60 @@ run('a removal and a grant of one person on real Postgres (T-1932)', { timeout: 
       expect(removed).toMatchObject({ status: 'fulfilled', value: true });
       expect(closed).toMatchObject(CLOSED);
       expect(await ended(party)).toEqual(NOTHING_LEFT);
+    });
+
+    describe("TST-AUTH-008, TST-INS-020, TST-WAL-005: a directory removal takes turns with the other changes to an institution's admins (T-2250)", () => {
+      /** A new institution with two admins and no other; each has a real account and a directory link. */
+      const linkedAdmins = async () => {
+        const inst = uuidv7();
+        await admin.query(`insert into org.institution (id, name, market) values ($1, 'T-2250 Yeshiva', 'IL')`, [inst]);
+        const linked = async () => {
+          const party = await account(false);
+          await admin.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'admin', true)`, [party, inst]);
+          const subject = `idp-t2250-${party}`;
+          await new StaffIdpLinks({ db: admin, audit: new AuditService(admin) }).link(inst, subject, party, { actorId: BY, actorRole: 'system' }, NOW);
+          return { party, subject };
+        };
+        return { inst, one: await linked(), two: await linked() };
+      };
+      const remove = (s: Side, inst: string, who: { party: string; subject: string }) => s.directory.remove(inst, who.subject, `evt-t2250-${who.party}`, NOW, { reason: 'Directory event' });
+      const admins = async (inst: string) => (await admin.query(`select 1 from org.staff where institution_id = $1 and active and role = 'admin'`, [inst])).rows.length;
+      const noAdminEntries = async (inst: string) => (await admin.query(`select 1 from audit.entry where action = 'institution.admin.none' and subject = $1`, [inst])).rows.length;
+      const DONE = { status: 'fulfilled', value: true };
+      const rounds = () => roundNames('t2250', 'first', 'second');
+
+      it('removals of the last two admins at once: both are done, with one institution.admin.none entry', async () => {
+        const { inst, one, two } = await linkedAdmins();
+        const n = rounds();
+        const first = side(n.first, 'update org.staff set active = false', real());
+        const second = side(n.second, undefined, real());
+        const [a, b] = await race(n, first, () => remove(first, inst, one), () => remove(second, inst, two));
+        expect([a, b]).toEqual([DONE, DONE]);
+        expect([await admins(inst), await noAdminEntries(inst)]).toEqual([0, 1]);
+      });
+
+      it('the removal of one admin first, then the closure of the other: the closure waits and is blocked', async () => {
+        const { inst, one, two } = await linkedAdmins();
+        const n = rounds();
+        const first = side(n.first, 'update org.staff set active = false', real());
+        const second = side(n.second, undefined, real());
+        const [removed, closed] = await race(n, first, () => remove(first, inst, one), () => closing(second).close(two.party, NOW));
+        expect(removed).toEqual(DONE);
+        expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' } });
+        expect((await real().findUser(two.party))!.status).toBe('active');
+        expect([await admins(inst), await noAdminEntries(inst)]).toEqual([1, 0]);
+      });
+
+      it('the closure of one admin first, then the removal of the other: the removal waits, is done and writes the entry', async () => {
+        const { inst, one, two } = await linkedAdmins();
+        const n = rounds();
+        const first = side(n.first, "set status = 'closed'", real());
+        const second = side(n.second, undefined, real());
+        const [closed, removed] = await race(n, first, () => closing(first).close(two.party, NOW), () => remove(second, inst, one));
+        expect(closed).toMatchObject(CLOSED);
+        expect(removed).toEqual(DONE);
+        expect([await admins(inst), await noAdminEntries(inst)]).toEqual([0, 1]);
+      });
     });
   });
 });
