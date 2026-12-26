@@ -1,7 +1,9 @@
 'use server';
 // I07 server actions (T-0610): preview and run as the signed-in finance member (the step-up relay is in
 // app/step-up.ts), create a schedule (T-0627), and stop one (T-1812). Errors come back as codes: server actions do not throw across the wire.
+// A new schedule's answer that leaves it open comes back as unconfirmed (T-2223).
 import { runRefusal, stopRefusal, type Result, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
+import { orUnconfirmed } from '../../src/keyed.ts';
 import { asStaff } from '../../src/request.ts';
 
 export async function previewAllowance(scheduleId: string, date: string): Promise<Result<RunResult>> {
@@ -21,7 +23,7 @@ export async function runAllowance(scheduleId: string, date: string, idempotency
 }
 
 export async function createSchedule(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>> {
-  return asStaff((api, id) => api.createSchedule(id, body, idempotencyKey));
+  return orUnconfirmed((heard) => asStaff((api, id) => heard(api.createSchedule(id, body, idempotencyKey))));
 }
 
 /** The API's refusal comes back as the outcome: its reason tells a run in progress from any other conflict. */

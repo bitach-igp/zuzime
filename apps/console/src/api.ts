@@ -13,7 +13,7 @@ export type TokenPair = Schemas['TokenPair'];
  * The calls `institutionApi` makes on its `unlimited` client are not on this clock, and those on its `patient` one have their own.
  */
 export const API_TIMEOUT_MS = 20_000;
-/** A withdrawal and a bank pull (T-2222): under the load balancer's 60 seconds, so that the browser gets this server's answer. */
+/** A withdrawal, a bank pull (T-2222) and a new schedule (T-2223): under the load balancer's 60 seconds, so that the browser gets this server's answer. */
 export const WRITE_TIMEOUT_MS = 50_000;
 
 /** What the session needs from the API; tests pass a fake. */
@@ -73,13 +73,12 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     },
   };
   const c = createClient({ ...options, timeoutMs: API_TIMEOUT_MS });
-  // No limit of the client's own: a new schedule and a fee bill wait for the API's answer, and a US collection ends at the longer
-  // signal its caller gives.
+  // No limit of the client's own: a fee bill waits for the API's answer, and a US collection ends at the longer signal its caller gives.
   const unlimited = createClient(options);
   const patient = createClient({ ...options, timeoutMs: WRITE_TIMEOUT_MS });
   return {
     schedules: (id: string) => c.get('/institutions/{id}/allowance-schedules', { path: { id } }),
-    createSchedule: (id: string, body: Schemas['AllowanceScheduleRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/allowance-schedules', { path: { id }, body, idempotencyKey }),
+    createSchedule: (id: string, body: Schemas['AllowanceScheduleRequest'], idempotencyKey: string) => patient.post('/institutions/{id}/allowance-schedules', { path: { id }, body, idempotencyKey }),
     /** T-1812: no body, no key and no step-up; stopping a stopped schedule answers the same. */
     stopSchedule: (id: string, scheduleId: string) => c.post('/institutions/{id}/allowance-schedules/{scheduleId}/stop', { path: { id, scheduleId } }),
     runs: (id: string) => c.get('/institutions/{id}/allowance-runs', { path: { id } }),
