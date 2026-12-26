@@ -14,11 +14,11 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
-import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, runPayout, settleKey, STRANDED_AFTER_MS, type PayoutSource } from '../payouts/service.ts';
+import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, settleKey, STRANDED_AFTER_MS, type PayoutSource } from '../payouts/service.ts';
 import { dispatch } from '../server.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { TransferService } from '../transfers/service.ts';
+import { TransferService, type Transfer } from '../transfers/service.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import type { FinanceActor } from './closure-refunds.ts';
 import { PayoutEnds, type PayoutEnd } from './payout-end.ts';
@@ -309,6 +309,25 @@ describe('TST-PO-002 TST-LED-001: two finance members end a held payout (T-2163)
     expect(await counted.approve(h.id, p.id, await zuz(), now)).toMatchObject({ status: 'awaiting_second_approval', payoutState: 'processing' });
     expect(await written()).toEqual({ ...before, decisions: before['decisions']! + 1, audits: before['audits']! + 1 });
     expect(await counted.approve(h.id, p.id, await zuz(), now)).toMatchObject({ status: 'approved', payoutState: 'settled' });
+  });
+
+  type NotSettled = [how: string, make: () => Promise<Sent>, answer: (t: Transfer) => Transfer, journals: string[]];
+  it.each<NotSettled>([
+    ['a payout that ended another way', () => held(), (t) => ({ ...t, state: 'failed', failureCode: 'PAYOUT_FAILED' }), ['reserve', 'settle']],
+    ['a payout that is not posted as settled', reservedOnly, (t) => t, ['reserve']],
+  ])('paid, when the settle step answers %s: the approval is refused and nothing of it is kept', async (_how, make, answer, journalsBefore) => {
+    const h = await make();
+    const p = await propose(h.id);
+    const spy = vi.spyOn(PayoutService.prototype, 'settle').mockImplementation(async (t) => answer(t));
+    await refused(() => approve(p), 'IDEMPOTENCY_CONFLICT');
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect((await app.services.approvals.get(p.id))!.status).toBe('awaiting_second_approval');
+    expect(await cases(h.id)).toMatchObject(journalsBefore.length > 1 ? [{ status: 'open' }] : []);
+    expect((await audits(h.id)).map((a) => a.action)).toEqual(['payout_end.propose']);
+    expect(await steps(h)).toEqual(journalsBefore);
+    expect((await transfer(h.key)).state).toBe('pending');
+    spy.mockRestore();
+    expect(await approve(p)).toMatchObject({ status: 'approved', payoutState: 'settled' });
   });
 
   it('one that fails to write its audit entry leaves the decision, the journals, the state and the case as they were', async () => {
