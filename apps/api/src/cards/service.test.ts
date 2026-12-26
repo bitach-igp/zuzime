@@ -783,6 +783,56 @@ describe('a change of a card takes what the processor holds (T-2157, TST-CRD-004
     expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
   });
 
+  it.each(['member', 'funder'] as const)('after a freeze whose answer was lost, an unfreeze by the %s reaches the processor, once per key, and the row and the processor read active', async (by) => {
+    const m = await funded();
+    const who = by === 'funder' ? m.funder : m.party;
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status]).toEqual(['active', 'frozen']);
+    expect(await app.services.cards.setStatus(who, m.id, 'active', `b:${m.id}`, later(1), {})).toMatchObject({ status: 'active' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['active', 'active', 'active']);
+    const spy = vi.spyOn(sim(), 'setStatus');
+    await app.services.cards.setStatus(who, m.id, 'active', `b:${m.id}`, later(2), {});
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    // The unfreeze is a later write of the status than the freeze that did not finish.
+    await expect(app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, later(3), {})).rejects.toMatchObject(sendAgain);
+  });
+
+  it('in the recovery hold an unfreeze of a card that reads active answers it as it stands, and the processor is asked only from the end of the hold', async () => {
+    const m = await member();
+    const held = { restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() };
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const spy = vi.spyOn(sim(), 'setStatus');
+    expect(await app.services.cards.setStatus(m.party, m.id, 'active', `b:${m.id}`, later(1), held)).toMatchObject({ status: 'active' });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    expect((await m.held()).status).toBe('frozen');
+    await app.services.cards.setStatus(m.party, m.id, 'active', `b:${m.id}`, new Date(NOW.getTime() + RECOVERY_HOLD_MS), held);
+    expect((await m.held()).status).toBe('active');
+  });
+
+  it.each(['before', 'after'] as const)('an unfreeze of a card that reads active, with a freeze made %s the processor takes it: the freeze stands', async (when) => {
+    const m = await funded();
+    const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'frozen', `f:${m.id}`, later(1), {}), when);
+    await expect(cut.setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('a freeze that an unfreeze of the card, still reading active, overtakes is asked again and stands', async () => {
+    const m = await funded();
+    const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'active', `f:${m.id}`, later(1), {}));
+    expect(await cut.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).toMatchObject({ status: 'frozen' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('an unfreeze of a card that reads active, with the processor unreachable, answers PROVIDER_UNAVAILABLE and the row is as it was', async () => {
+    const m = await member();
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const before = await m.stored();
+    await expect(scripted(['down']).setStatus(m.party, m.id, 'active', `b:${m.id}`, later(1), {})).rejects.toMatchObject(unavailable);
+    expect([await m.stored(), await m.token(), (await m.held()).status]).toEqual([before, 'active', 'frozen']);
+  });
+
   it('an unfreeze whose answer is lost leaves the processor frozen, as the row is', async () => {
     const m = await member();
     await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {});
