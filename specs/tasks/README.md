@@ -1505,6 +1505,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2220](T-2220.md) | BIL | A paid invoice counts once, and only the payment that settles the last failure restores a membership (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-26 (#1646). |
 | [T-2222](T-2222.md) | INS | An institution's withdrawal or bank pull with no answer is said as not confirmed, and pressing again is the same request (reviewer-money) | REQ-PO-001, REQ-INS-009 | BUILT 2026-12-26 (#1644). |
 | [T-2225](T-2225.md) | MKT | An add-on order is not made at a higher price than the one it was asked at (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-26 (#1645). |
+| [T-2234](T-2234.md) | AGT | The spending summary counts a card payment that was claimed after its hold was corrected (reviewer-money) | REQ-AGT-007, REQ-WAL-008 | BUILT 2026-12-26 (#1662). |
 | [T-2226](T-2226.md) | ESIM | The eSIM checkout sends the price it shows, and a higher one is read before it is paid (after T-2225; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-26 (#1656). |
 | [T-2253](T-2253.md) | AUTH | The console's sign-in callback carries the browser's address (reviewer-money) | REQ-AUTH-008 | BUILT 2026-12-26 (#1657). |
 | [T-2221](T-2221.md) | ADM | The console names each answer to the resolution of an unanswered membership request (reviewer-money) | REQ-BIL-002, REQ-ADM-005 | BUILT 2026-12-26 (#1658). |
@@ -1513,5 +1514,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | BUILT 2026-12-26 (#1651). |
 | [T-2254](T-2254.md) | FND | Two tests do not fail because a test runner is busy | — | BUILT 2026-12-26 (#1653). |
 | [T-2230](T-2230.md) | WAL | A closure refund the provider may still pay is not refunded a second way (after T-2216; reviewer-money) | REQ-WAL-005, REQ-LED-001 | READY 2026-12-26 (build-ready). |
+| [T-2232](T-2232.md) | WAL | A held load whose journal was reversed waits for finance quietly, and a return that stopped is finished as a return (after T-2213, T-2221; reviewer-money) | REQ-WAL-002, REQ-LED-001, REQ-ADM-002 | BUILT 2026-12-26 (#1663). |
+| [T-2243](T-2243.md) | CRD | A card change that another change overtook can be sent again from the app, for an assistant's proposal and for a funder (after T-2226; reviewer-money) | REQ-CRD-004, REQ-CRD-005, REQ-AGT-006 | BUILT 2026-12-26 (#1661). |
 | [T-2241](T-2241.md) | CRD | A replacement physical card keeps the limits, the funder's locks and the counted spend of the one it replaces (after T-2240; reviewer-money) | REQ-CRD-005, REQ-CRD-009, REQ-CRD-003 | BUILT 2026-12-26 (#1660). |
 | [T-2224](T-2224.md) | INS | A fee bill with no answer is not sent twice, and a partial list of owed fees says so (after T-2222, T-2223; reviewer-money) | REQ-INS-006, REQ-INS-023 | BUILT 2026-12-26 (#1659). |

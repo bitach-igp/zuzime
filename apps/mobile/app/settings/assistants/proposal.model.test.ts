@@ -962,3 +962,51 @@ describe('TST-CRD-009 a card proposal and its digits (T-2138)', () => {
     expect(words(sentence(cardChange({ cardLast4: '4242' }), 'en'), 'en')).toBe('Set the daily limit on your card ending 4242 to $200.00');
   });
 });
+
+// T-2243: a card change the server answers 422 is over, and the next press is a new request. One that moves money keeps its key.
+describe('a card change that another change overtook (T-2243, TST-AGT-006, TST-CRD-004, TST-CRD-005)', () => {
+  const unavailable = () => new Problem('PROVIDER_UNAVAILABLE', 503);
+  const refused = () => new Problem('VALIDATION_FAILED', 422);
+
+  it.each([
+    ['an unfreeze', unfreeze()],
+    ['a new daily limit', cardChange({})],
+  ] as const)('%s: a 503 keeps the key, a 422 ends the attempt, and the next press is a new request', async (_name, p) => {
+    const { model, approvals } = setup([p], { approveErrors: [unavailable(), refused()] });
+    await model.load();
+    await model.open('i-card');
+    await model.approve();
+    await model.approve();
+    expect(model.store.get()).toMatchObject({ current: { status: 'pending' }, error: { key: 'common.error.generic' }, busy: false, attemptKey: undefined, items: [{ id: 'i-card' }] });
+    await model.approve();
+    expect(approvals.map((a) => a.key)).toEqual(['key-1', 'key-1', 'key-2']);
+    expect(model.store.get().approved).toMatchObject({ status: 'approved' });
+  });
+
+  it.each([
+    ['a send', send()],
+    ['a load', noRecipient(send({ kind: 'load' }))],
+    ['a card purchase', noRecipient(send({ kind: 'card_purchase' }))],
+  ] as const)('%s keeps its key through a 422', async (_name, p) => {
+    const { model, approvals } = setup([p], { approveErrors: [refused(), refused()] });
+    await model.load();
+    await model.open('i-send');
+    await model.approve();
+    await model.approve();
+    await model.approve();
+    expect(approvals.map((a) => a.key)).toEqual(['key-1', 'key-1', 'key-1']);
+  });
+
+  it('a 422 for a proposal no longer on the screen changes nothing', async () => {
+    const two = { ...cardChange({}), id: 'i-card-two' };
+    const t1 = inFlight([cardChange({}), two]);
+    await t1.model.load();
+    await t1.model.open('i-card');
+    const deciding = t1.model.approve();
+    await t1.model.open('i-card-two');
+    const before = t1.model.store.get();
+    t1.out[0]!.reject(refused());
+    await deciding;
+    expect(t1.model.store.get()).toEqual({ ...before, busy: false });
+  });
+});
