@@ -2,7 +2,7 @@
 // the enrolment's purpose, so the server can key the challenge, the device row and later refreshes by it.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
-import { createClient } from '@zuz/sdk';
+import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import { money } from '@zuz/domain';
 import { definiteRefusal, errorIs, problemMoney, problemOf, SEND_CALL_TIMEOUT_MS, SendNotStarted, sdkApi, surfaceOn } from './api.ts';
 import { COPY, t as copy, type CopyKey } from './i18n.ts';
@@ -1361,5 +1361,27 @@ describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
     await o.api.club.getAddonOrder('a/b?c', signal);
     expect(o.seen).toEqual(['GET /v1/addon-orders', 'GET /v1/addon-orders?kind=esim&cursor=1', 'GET /v1/addon-orders/o1', 'GET /v1/addon-orders/a%2Fb%3Fc']);
     expect([o.signals[1], o.signals[3]]).toEqual([signal, signal]);
+  });
+});
+
+describe('add-on order price (T-2226, TST-MKT-001)', () => {
+  it('the order carries the price shown as expectedPrice, in minor units as a string', async () => {
+    const seen: { method: string | undefined; path: string; key: string | null; body: unknown }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method, path: new URL(url).pathname, key: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)) });
+      return new Response('{}', { status: 201, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => 'STEP' }), memorySession('install-7f3a'), noPinned);
+    await api.club.createAddonOrder({ sku: 'esim-il-5gb-30d', expectedPrice: money(1500n, 'USD') }, 'key-12345678');
+    await api.club.createAddonOrder({ sku: 'esim-il-5gb-30d', expectedPrice: money(0n, 'ILS') }, 'key-87654321');
+    expect(seen).toEqual([
+      { method: 'POST', path: '/v1/addon-orders', key: 'key-12345678', body: { sku: 'esim-il-5gb-30d', quantity: 1, expectedPrice: { minor: '1500', currency: 'USD' } } },
+      { method: 'POST', path: '/v1/addon-orders', key: 'key-87654321', body: { sku: 'esim-il-5gb-30d', quantity: 1, expectedPrice: { minor: '0', currency: 'ILS' } } },
+    ]);
+  });
+
+  it('the price of a refusal reads as money', () => {
+    const refusal = new ApiError(409, { type: 'about:blank', title: 'QUOTE_EXPIRED', status: 409, code: 'QUOTE_EXPIRED', price: '2000', currency: 'USD' } as ApiProblem);
+    expect(problemMoney(refusal, 'price')).toEqual(money(2000n, 'USD'));
   });
 });

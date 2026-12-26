@@ -327,9 +327,13 @@ const fieldOf = (problem: object): string | undefined => {
   return typeof f === 'string' && f.length <= 64 && FIELD_SHAPE.test(f) ? f : undefined;
 };
 
-/** A decision on a case whose facts are no longer the ones the person read (T-2001), told apart from the other conflicts. */
-const caseChanged = (e: unknown): never => {
-  if (e instanceof ApiError && e.problem.code === 'IDEMPOTENCY_CONFLICT' && (e.problem as { reason?: unknown }).reason === 'case_changed') throw new AdminDataError('CONFLICT', e.message, 'case_changed');
+/** The conflicts on a case decision that the page words on their own: the case changed (T-2001), or why an unanswered membership request was not resolved (T-2221). */
+export const DECISION_REASONS: readonly string[] = ['case_changed', 'request_settling', 'unaccounted_subscription', 'more_than_one_subscription'];
+const decisionRefused = (e: unknown): never => {
+  if (e instanceof ApiError && e.problem.code === 'IDEMPOTENCY_CONFLICT') {
+    const { reason } = e.problem as { reason?: unknown };
+    if (typeof reason === 'string' && DECISION_REASONS.includes(reason)) throw new AdminDataError('CONFLICT', e.message, reason);
+  }
   throw e;
 };
 
@@ -1018,7 +1022,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return opsCase(await run(() => client.post('/admin/cases/{id}/assign', { path: { id } })));
     },
     async decideOpsCase(id, decision, note, version) {
-      return opsCase(await run(() => client.post('/admin/cases/{id}/decisions', { path: { id }, body: { decision, note, version } }).catch(caseChanged)));
+      return opsCase(await run(() => client.post('/admin/cases/{id}/decisions', { path: { id }, body: { decision, note, version } }).catch(decisionRefused)));
     },
     async listPlanVersions() {
       return (await reading(() => client.get('/admin/plans'))).items.map(planVersion);

@@ -36,6 +36,8 @@ function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
       return <p role="status" className="error" data-testid="run-failed">{t('allowances.run.failed', locale, { failures: view.run.failures ?? 0 })}</p>;
     case 'waiting':
       return <p role="status" data-testid="run-waiting">{t('allowances.run.waiting', locale)}</p>;
+    case 'running':
+      return <p role="status" data-testid="run-running">{view.run.pending ? t('allowances.run.running.pending', locale, { pending: view.run.pending }) : t('allowances.run.running', locale)}</p>;
     case 'cancelled':
       return <p role="alert" className="error" data-testid="run-cancelled">{t('allowances.stepUp.cancelled', locale)}</p>;
     case 'unknown':
@@ -122,7 +124,10 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
   );
 }
 
-/** The second finance member's Approve on a waiting run: the same run, posted again, with a step-up. */
+/**
+ * The second finance member's Approve on a waiting run: the same run, posted again, with a step-up. A run that is still paying leaves the
+ * list as it is: a running run has no Approve button, so a load would take the words with it.
+ */
 export function ApproveButton({ scheduleId, runDate, locale }: { scheduleId: string; runDate: string; locale: Locale }) {
   const deps = useDeps();
   const router = useRouter();
@@ -130,7 +135,7 @@ export function ApproveButton({ scheduleId, runDate, locale }: { scheduleId: str
   const [outcome, setOutcome] = useState<RunView | undefined>();
   return (
     <>
-      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!keepsPage(view)) router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
+      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!keepsPage(view) && view.kind !== 'running') router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
         {t('allowances.approve', locale)}
       </button>
       {outcome ? <Outcome view={outcome} locale={locale} /> : null}
