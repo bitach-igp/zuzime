@@ -93,11 +93,7 @@ export class MemberPasskeys {
         if (s.deviceId === deviceId && s.sessionId !== sessionId && !s.revokedAt) await tx.revokeSession(s.sessionId, 'passkey_removed', at);
       }
       await tx.deleteOtherStepUps(partyId, sessionId, at);
-      let cleared: string | undefined;
-      if (deviceId !== p.deviceId) {
-        const pushToken = (await tx.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
-        if (pushToken && (await tx.clearPushTokenIf(partyId, deviceId, pushToken))) cleared = pushToken;
-      }
+      const cleared = deviceId !== p.deviceId ? await tx.takePushToken(partyId, deviceId) : undefined;
       await (sql ? new AuthEventOutbox(sql) : this.events).emit({ type: 'passkey_removed', partyId, deviceId: p.deviceId, at, changeId });
       // In memory there is no client to join: the row is then written on its own, and a failure still undoes the removal.
       await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'member.passkey.remove', subject: partyId, reason: 'Removed a passkey', payload: { credentialIdHint: hint } }, now, sql && inTx(sql));
