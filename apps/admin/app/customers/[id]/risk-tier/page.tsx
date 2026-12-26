@@ -8,6 +8,7 @@ import { format } from '@zuz/domain';
 import { canDecide, canPropose, canReadRisk, isProposer, offeredTiers, REASON_MAX, riskBlockWords, riskDoneWords, riskErrorWords, TIER_WORDS, TIERS } from '../../../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
+import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
 const when = (at: string): string => `${at.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -16,9 +17,20 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
   const sp = await searchParams;
   const actor = await currentActor();
   const data = await getAdminData();
-  // The customer record carries a level only while the changes are on.
-  const member = await data.getCustomer(id);
-  if (!member?.riskTier) notFound();
+  const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
+  const error = riskErrorWords(one('error'));
+  const done = riskDoneWords(one('done'));
+  const read = await tryRead(async () => {
+    // The customer record carries a level only while the changes are on.
+    const member = await data.getCustomer(id);
+    if (!member?.riskTier) notFound();
+    // A role that may not read a level does not ask for it.
+    const view = canReadRisk(actor) ? await data.getRiskTier(member.partyId, actor) : null;
+    if (view === undefined) notFound();
+    return { member, view };
+  });
+  if (!read) return <ReadFailed title="Risk level" path={`/customers/${encodeURIComponent(id)}/risk-tier`} query={sp} error={error} done={done} />;
+  const { member, view } = read.value;
   const back = `/customers/${encodeURIComponent(member.partyId)}`;
   const header = (
     <>
@@ -32,7 +44,7 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
       </h1>
     </>
   );
-  if (!canReadRisk(actor)) {
+  if (!view) {
     return (
       <>
         {header}
@@ -40,11 +52,6 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
       </>
     );
   }
-  const view = await data.getRiskTier(member.partyId, actor);
-  if (!view) notFound();
-  const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
-  const error = riskErrorWords(one('error'));
-  const done = riskDoneWords(one('done'));
   const action = `${back}/risk-tier/actions`;
   const now = new Date();
   const limits = (tier: keyof typeof view.limits) => `${format(view.limits[tier].ILS, 'en-US')} · ${format(view.limits[tier].USD, 'en-US')}`;
@@ -54,16 +61,7 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
   return (
     <>
       {header}
-      {error ? (
-        <p className="tag red" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {done ? (
-        <p className="tag green" role="status">
-          {done}
-        </p>
-      ) : null}
+      <ActionNotices error={error} done={done} />
 
       <h2>In force</h2>
       <dl className="card">

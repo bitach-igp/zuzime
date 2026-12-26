@@ -8,6 +8,7 @@ import { getAdminData } from '../../../../src/data/index.ts';
 import type { PayoutAccountRow } from '../../../../src/data/types.ts';
 import { canApprove, canRecord, payoutDoneWords, payoutErrorWords, payoutProblem, payoutProblemWords } from '../../../../src/institutions/payout-accounts.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
+import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
 const when = (at: string): string => at.slice(0, 16).replace('T', ' ');
 
@@ -16,13 +17,17 @@ export default async function PayoutAccountsPage({ params, searchParams }: { par
   const sp = await searchParams;
   const actor = await currentActor();
   const data = await getAdminData();
-  const inst = await data.getInstitution(id, actor);
-  if (!inst) notFound();
-  const accounts = await data.listPayoutAccounts(id, actor);
+  const read = await tryRead(async () => {
+    const inst = await data.getInstitution(id, actor);
+    if (!inst) notFound();
+    return { inst, accounts: await data.listPayoutAccounts(id, actor) };
+  });
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = payoutErrorWords(one('error'));
   const done = payoutDoneWords(one('done'));
   const problems = (one('problem') ?? '').split(',').map((p) => payoutProblem(p)).filter((p) => p !== undefined);
+  if (!read) return <ReadFailed title="Payout accounts" path={`/institutions/${encodeURIComponent(id)}/payout-accounts`} query={sp} error={error} done={done} problems={problems.map(payoutProblemWords)} />;
+  const { inst, accounts } = read.value;
   const action = `/institutions/${encodeURIComponent(inst.id)}/payout-accounts/actions`;
   const who = (subject: string) => (subject === actor.subject ? 'you' : subject);
   const waiting = (a: PayoutAccountRow) =>
@@ -35,16 +40,7 @@ export default async function PayoutAccountsPage({ params, searchParams }: { par
       <h1>
         Payout accounts · {inst.name} <span className="tag">{inst.market}</span>
       </h1>
-      {error ? (
-        <p className="tag red" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {done ? (
-        <p className="tag green" role="status">
-          {done}
-        </p>
-      ) : null}
+      <ActionNotices error={error} done={done} />
 
       {accounts
         .filter((a) => a.status === 'pending')

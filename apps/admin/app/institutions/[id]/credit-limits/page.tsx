@@ -9,6 +9,7 @@ import { canApprove, creditDoneWords, creditErrorWords, isAdmin, limitProblem, l
 import { capabilities } from '../../../../src/institutions/kyb.ts';
 import { money$ } from '../../../../src/institutions/view.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
+import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
 const when = (at: string): string => `${at.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -17,16 +18,21 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
   const sp = await searchParams;
   const actor = await currentActor();
   const data = await getAdminData();
-  const inst = await data.getInstitution(id, actor);
-  if (!inst) notFound();
-  const [{ limits, pending }, kyb] = await Promise.all([data.listCreditLimits(id, actor), data.getKyb(id, actor).catch(() => undefined)]);
-  // Unknown when the record cannot be read: the forms stay, and the API decides.
-  const credit = kyb ? capabilities(kyb).find((c) => c.capability === 'credit') : undefined;
-  const closed = credit?.open === false;
+  const read = await tryRead(async () => {
+    const inst = await data.getInstitution(id, actor);
+    if (!inst) notFound();
+    const [recorded, kyb] = await Promise.all([data.listCreditLimits(id, actor), data.getKyb(id, actor).catch(() => undefined)]);
+    return { inst, ...recorded, kyb };
+  });
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = creditErrorWords(one('error'));
   const done = creditDoneWords(one('done'));
   const problems = (one('problem') ?? '').split(',').map((p) => limitProblem(p)).filter((p) => p !== undefined);
+  if (!read) return <ReadFailed title="Credit limits" path={`/institutions/${encodeURIComponent(id)}/credit-limits`} query={sp} error={error} done={done} problems={problems.map(limitProblemWords)} />;
+  const { inst, limits, pending, kyb } = read.value;
+  // Unknown when the record cannot be read: the forms stay, and the API decides.
+  const credit = kyb ? capabilities(kyb).find((c) => c.capability === 'credit') : undefined;
+  const closed = credit?.open === false;
   const action = `/institutions/${encodeURIComponent(inst.id)}/credit-limits/actions`;
   const now = new Date();
   return (
@@ -44,16 +50,7 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
       ) : (
         <p className="tag amber">The KYB record could not be read, so it is unknown whether credit is available. While it is, an allowance run may take the balance down to minus the limit; payouts never use it.</p>
       )}
-      {error ? (
-        <p className="tag red" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {done ? (
-        <p className="tag green" role="status">
-          {done}
-        </p>
-      ) : null}
+      <ActionNotices error={error} done={done} />
 
       <h2>{credit?.open ? 'In force' : 'Recorded limits'}</h2>
       <table>
