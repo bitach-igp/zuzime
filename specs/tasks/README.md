@@ -1498,3 +1498,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | BUILT 2026-12-26 (#1643). |
 | [T-2212](T-2212.md) | ADM | Staff forms keep what was typed when they are refused (after T-2203, T-2204; reviewer-money) | REQ-ADM-004, REQ-INS-008 | BUILT 2026-12-26 (#1642). |
 | [T-2225](T-2225.md) | MKT | An add-on order is not made at a higher price than the one it was asked at (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-26 (#1645). |
+| [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | READY 2026-12-26 (build-ready). |

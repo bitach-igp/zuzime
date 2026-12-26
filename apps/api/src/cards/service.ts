@@ -298,6 +298,8 @@ export class CardService {
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
     if (!r.rows[0]) throw new DomainError('NOT_FOUND', 'Card not found');
     if (r.rows[0].status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
+    // Only an activated card: the digits activation asks for are read off the card in hand (T-2139).
+    if (r.rows[0].status === 'inactive') throw new DomainError('VALIDATION_FAILED', 'Card is not activated');
     return this.provider(() => this.port.showDetailsToken(r.rows[0]!.processor_card_id));
   }
 
@@ -340,9 +342,9 @@ export class CardService {
    * Freeze or unfreeze (REQ-CRD-004). A freeze reaches the processor, our record, and every active
    * wallet token, which is suspended under the marker `card.frozen`; an unfreeze revives only the
    * tokens that marker suspended, never one the processor or the wallet suspended on its own.
-   * An unfreeze is refused in the caller's recovery hold.
-   * A freeze always asks the processor, also on a row that reads frozen. An unfreeze is not asked again over a row that was
-   * written meanwhile: that write may be a freeze (T-2157).
+   * A freeze and an unfreeze ask the processor also on a row that already reads so. An unfreeze is not asked again over a row
+   * that was written meanwhile: that write may be a freeze (T-2157).
+   * In the caller's recovery hold an unfreeze of a frozen row is refused; of an active row it answers the card as it stands.
    */
   async setStatus(partyId: string, cardId: string, status: 'frozen' | 'active', idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     const who = await this.actorFor(partyId, cardId);
@@ -354,8 +356,12 @@ export class CardService {
     };
     refuseEnded(who.card);
     if (status === 'active') {
-      if (who.card.status === status) return this.view(who.card);
-      assertNotRestricted(caller, 'card_unfreeze', now);
+      try {
+        assertNotRestricted(caller, 'card_unfreeze', now);
+      } catch (e) {
+        if (who.card.status !== 'active') throw e;
+        return this.view(who.card);
+      }
     }
     // What overtakes an unfinished repeat: for a freeze, which only restricts, a later write of the status; for an unfreeze, any change.
     const stamp = async (row: ReadRow) => (status === 'frozen' ? String(await this.statusWrites(cardId)) : row.changed_at);
