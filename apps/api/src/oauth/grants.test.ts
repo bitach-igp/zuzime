@@ -17,13 +17,15 @@ import { TransferService } from '../transfers/service.ts';
 import { closeIntents, endGrantsFor, revokeGrant } from './grants.ts';
 
 const CLIENT = 'https://assistant.example/oauth/client.json';
+/** A second assistant: a member has one active grant for each (T-2251). */
+const SECOND = 'https://second.example/oauth/client.json';
 const EARLIER = new Date('2026-12-01T09:00:00Z');
 const NOW = new Date('2026-12-09T09:00:00Z');
 let db: TestDatabase;
 
-const grant = async (partyId: string, status: 'active' | 'revoked' = 'active') => {
+const grant = async (partyId: string, status: 'active' | 'revoked' = 'active', clientId = CLIENT) => {
   const id = uuidv7();
-  await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at, revoked_at) values ($1, $2, $3, $4, $5, $6, $7)`, [id, CLIENT, partyId, ['balances:read'], status, EARLIER, status === 'revoked' ? EARLIER : null]);
+  await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at, revoked_at) values ($1, $2, $3, $4, $5, $6, $7)`, [id, clientId, partyId, ['balances:read'], status, EARLIER, status === 'revoked' ? EARLIER : null]);
   return id;
 };
 const read = async (id: string) => {
@@ -33,7 +35,7 @@ const read = async (id: string) => {
 
 beforeAll(async () => {
   db = await createTestDatabase();
-  await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [CLIENT]);
+  for (const c of [CLIENT, SECOND]) await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [c]);
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -41,7 +43,7 @@ describe('TST-AGT-008: endGrantsFor (T-1865)', () => {
   it('revokes the party\'s active grants once; another party\'s and an already revoked one are unchanged; a second call answers 0', async () => {
     const party = uuidv7();
     const other = uuidv7();
-    const mine = [await grant(party), await grant(party)];
+    const mine = [await grant(party), await grant(party, 'active', SECOND)];
     const old = await grant(party, 'revoked');
     const theirs = await grant(other);
     expect(await endGrantsFor(db, party, NOW)).toBe(2);
@@ -71,7 +73,7 @@ describe('TST-AGT-008, TST-ADM-001: one grant ends with one audit row (T-1874)',
   it('a member\'s revoke writes one row with actor role member; a second is NOT_FOUND and writes none', async () => {
     const m = await member();
     const id = await grant(m.partyId);
-    const kept = await grant(m.partyId);
+    const kept = await grant(m.partyId, 'active', SECOND);
     expect((await m.revoke(id)).status).toBe(204);
     expect(await read(id)).toEqual({ status: 'revoked', revokedAt: NOW.toISOString() });
     expect(await read(kept)).toEqual({ status: 'active', revokedAt: null });
@@ -188,7 +190,7 @@ describe('TST-AGT-001, TST-AGT-006: the end of a grant declines its pending prop
 
   it('a member\'s revoke declines that grant\'s proposals and counts them; another grant\'s and a card purchase\'s stay', async () => {
     const m = await member();
-    const [ended, kept] = [await grant(m.partyId), await grant(m.partyId)];
+    const [ended, kept] = [await grant(m.partyId), await grant(m.partyId, 'active', SECOND)];
     const mine = await mixed(ended, m.partyId);
     const onKept = await propose({ grantId: kept, partyId: m.partyId });
     const purchase = await propose({ grantId: uuidv7(), partyId: m.partyId });
@@ -201,7 +203,7 @@ describe('TST-AGT-001, TST-AGT-006: the end of a grant declines its pending prop
   it.each(['inside the caller\'s transaction, as a recovery', 'on the database, as a closure'])('the end of all of a member\'s grants declines the proposals of each: %s', async (how) => {
     const partyId = uuidv7();
     const other = uuidv7();
-    const [first, second] = [await mixed(await grant(partyId), partyId), await mixed(await grant(partyId), partyId)];
+    const [first, second] = [await mixed(await grant(partyId), partyId), await mixed(await grant(partyId, 'active', SECOND), partyId)];
     const theirs = await propose({ grantId: await grant(other), partyId: other });
     const purchase = await propose({ grantId: uuidv7(), partyId });
     expect(await (how.startsWith('inside') ? db.transaction((tx) => endGrantsFor(tx, partyId, NOW)) : endGrantsFor(db, partyId, NOW))).toBe(2);

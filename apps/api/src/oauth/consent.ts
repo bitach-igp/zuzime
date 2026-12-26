@@ -92,10 +92,14 @@ export class ConsentService {
       // after the grant, which it then ends.
       const client = await tx.query<{ status: string }>('select status from agent.client where client_id = $1 for share', [r.client_id]);
       if (client.rows[0]?.status !== 'active') throw clientBlocked();
-      const existing = await tx.query<{ id: string }>(`select id from agent.grant where party_id = $1 and client_id = $2 and status = 'active' order by created_at desc limit 1 for update`, [partyId, r.client_id]);
-      const gid = existing.rows[0]?.id ?? uuidv7(now);
-      if (existing.rows[0]) await tx.query('update agent.grant set scopes = $2 where id = $1', [gid, scopes]);
-      else await tx.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [gid, r.client_id, partyId, scopes, now]);
+      // One statement (T-2251): the database holds one active grant for a member and a client, so this inserts it or replaces the
+      // scopes of the active one, after any other write of that pair has committed or rolled back.
+      const granted = await tx.query<{ id: string }>(
+        `insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)
+          on conflict (party_id, client_id) where status = 'active' do update set scopes = excluded.scopes returning id`,
+        [uuidv7(now), r.client_id, partyId, scopes, now],
+      );
+      const gid = granted.rows[0]!.id;
       const done = await tx.query(
         `update agent.authorization_request set status = 'approved', party_id = $2, grant_id = $3, scopes = $4, code_hash = $5, code_expires_at = $6, decided_at = $7
           where id = $1 and status = 'pending' and expires_at > $7`,
