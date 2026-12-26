@@ -2267,7 +2267,8 @@ describe('the held payout calls (T-2165, TST-PO-002, TST-ADM-002, TST-ADM-005)',
     answer = async (host) => Response.json(host === 'api-il' ? { items: [] } : { items: [{ ...wire, proposal, holderName: 'Someone' }], nextCursor: 'c2' });
     const { payoutId: _p, status: _s, approvals: _a, required: _r, payoutState: _ps, ...shown } = proposal;
     expect(await data.listHeldPayouts({}, WHO)).toEqual({ markets: [{ market: 'IL', items: [] }, { market: 'US', items: [{ ...wire, market: 'US', amount: { minor: 9007199254740993n, currency: 'ILS' }, proposal: shown }], nextCursor: 'c2' }] });
-    expect(calls.map((c) => [c.method, c.host, c.path])).toEqual([['GET', 'api-il', '/admin/payouts/held'], ['GET', 'api-us', '/admin/payouts/held']]);
+    // The two markets are asked at the same time, so the order the calls arrive in is not fixed.
+    expect(calls.map((c) => [c.method, c.host, c.path]).sort((a, b) => a[1]!.localeCompare(b[1]!))).toEqual([['GET', 'api-il', '/admin/payouts/held'], ['GET', 'api-us', '/admin/payouts/held']]);
     calls.length = 0;
     await data.listHeldPayouts({ market: 'US', cursor: 'c2' }, WHO);
     expect(calls.map((c) => [c.host, c.path])).toEqual([['api-us', '/admin/payouts/held?cursor=c2']]);
