@@ -2651,7 +2651,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Order a physical card to a US or Israeli address
-         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. Idempotent by key.
+         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. Idempotent by key.
          */
         readonly post: operations["orderPhysicalCard"];
         readonly delete?: never;
