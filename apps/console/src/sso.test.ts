@@ -213,7 +213,9 @@ describe('callback relay', () => {
   let server: http.Server;
   let apiUrl: string;
   const seen: { url: string; cookie: string | undefined }[] = [];
-  let answer: { status: number; headers: Record<string, string | string[]> } = { status: 302, headers: {} };
+  /** The `x-forwarded-for` of each of those calls, as the console sent it. */
+  const addresses: (string | string[] | undefined)[] = [];
+  let answer: { status: number; headers: Record<string, string | string[]>; body?: string } = { status: 302, headers: {} };
   const HOST = 'console.example.com';
   const RETURN = `https://${HOST}/sso/return`;
   const REFUSED = '/sso/return#error=refused';
@@ -221,8 +223,9 @@ describe('callback relay', () => {
   beforeAll(async () => {
     server = http.createServer((req, res) => {
       seen.push({ url: req.url ?? '', cookie: req.headers.cookie });
+      addresses.push(req.headers['x-forwarded-for']);
       res.writeHead(answer.status, answer.headers);
-      res.end();
+      res.end(answer.body);
     });
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
     apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
@@ -233,12 +236,14 @@ describe('callback relay', () => {
   });
   beforeEach(() => {
     seen.length = 0;
+    addresses.length = 0;
     vi.stubGlobal('fetch', realFetch);
     answer = { status: 302, headers: { location: `${RETURN}#code=${CODE}`, 'set-cookie': clearOf(STATE) } };
   });
 
   const COOKIES = [`${ACCESS_COOKIE}=secret-access`, `${REFRESH_COOKIE}=secret-refresh`, `${DEVICE_COOKIE}=console-device-1`, `${nameOf('T'.repeat(43))}=other-flow`, `${nameOf(STATE)}=bound`].join('; ');
-  const browser = (query: string, cookie = COOKIES, host = HOST) => new Request(`http://internal:3200/v1/sso/callback${query}`, { headers: { host, ...(cookie ? { cookie } : {}) } });
+  const browser = (query: string, cookie = COOKIES, host = HOST, forwardedFor?: string) =>
+    new Request(`http://internal:3200/v1/sso/callback${query}`, { headers: { host, ...(cookie ? { cookie } : {}), ...(forwardedFor === undefined ? {} : { 'x-forwarded-for': forwardedFor }) } });
   const relay = (request: Request, environment = 'staging', url = apiUrl) => relayCallback(request, { apiUrl: url, environment });
   const shape = (res: Response) => ({
     status: res.status,
@@ -257,6 +262,38 @@ describe('callback relay', () => {
     await relay(browser(`?code=c&state=${'U'.repeat(43)}`));
     await relay(browser('?code=c'));
     expect(seen.map((s) => s.cookie)).toEqual([undefined, undefined]);
+  });
+
+  /** The callback as the console's load balancer hands it over, answered by the route on this API. */
+  const arrive = async (forwardedFor: string | undefined) => {
+    vi.resetModules();
+    vi.stubEnv('CONSOLE_API_URL', apiUrl);
+    const route = await import('../app/v1/sso/callback/route.ts');
+    return route.GET(browser(`?code=c&state=${STATE}`, COOKIES, HOST, forwardedFor));
+  };
+
+  it.each([
+    ['198.51.100.7', '198.51.100.7'],
+    ['6.6.6.6, 198.51.100.7', '198.51.100.7'],
+    ['2001:db8::1', '2001:db8::1'],
+  ])("of x-forwarded-for %s the API gets %s alone, beside the binding cookie (T-2253, TST-AUTH-008)", async (header, sent) => {
+    await arrive(header);
+    expect(addresses).toEqual([sent]);
+    expect(seen.map((s) => s.cookie)).toEqual([`${nameOf(STATE)}=bound`]);
+  });
+
+  it.each([undefined, '', 'not an address', '198.51.100.7, unknown', '198.51.100.7,'])('with x-forwarded-for %j the API gets no address (T-2253)', async (header) => {
+    await arrive(header);
+    expect(addresses).toEqual([undefined]);
+    expect(seen.map((s) => s.cookie)).toEqual([`${nameOf(STATE)}=bound`]);
+  });
+
+  it("status 429 is too many tries: its own result, the cookie cleared and no part of the API's body (T-2253, TST-AUTH-008)", async () => {
+    answer = { status: 429, headers: { 'content-type': 'application/problem+json', 'retry-after': '120' }, body: JSON.stringify({ title: 'limited', status: 429, code: 'RATE_LIMITED' }) };
+    const res = await relay(browser(`?code=c&state=${STATE}`));
+    expect(shape(res)).toEqual({ ...refused, location: '/sso/return#error=tooMany' });
+    expect([...res.headers.keys()].sort()).toEqual(['cache-control', 'location', 'referrer-policy', 'set-cookie', 'x-frame-options']);
+    expect(await res.text()).toBe('');
   });
 
   it("returns the API's 302 to the console's own return page, with its cookie clear and the three headers", async () => {
@@ -289,7 +326,7 @@ describe('callback relay', () => {
     expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(refused);
   });
 
-  it.each([200, 303, 401, 404, 429])('status %s gives the refused result', async (status) => {
+  it.each([200, 303, 401, 404])('status %s gives the refused result', async (status) => {
     answer.status = status;
     expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(refused);
   });
@@ -388,6 +425,7 @@ describe('return', () => {
     ['#error=refused', 'refused'],
     ['#error=unavailable', 'unavailable'],
     ['#error=unanswered', 'unavailable'],
+    ['#error=tooMany', 'tooMany'],
     ['#error=anything-else', 'refused'],
   ])('%s reads as %s, makes no call and ends the verifier', async (hash, outcome) => {
     hold();
@@ -427,6 +465,24 @@ describe('return', () => {
     expect(screen.getByRole('status').textContent).toBe(t(key as 'sso.refused', 'en'));
     expect(screen.getByTestId('sso-sign-in').getAttribute('href')).toBe('/sign-in');
     expect(calls).toHaveLength(made);
+  });
+
+  it.each([
+    ['en', false, 'Too many attempts. Try again in a few minutes.'],
+    ['he', false, 'יותר מדי ניסיונות. נסו שוב בעוד כמה דקות.'],
+    ['en', true, 'Too many attempts. Try again in a few minutes.'],
+    ['he', true, 'יותר מדי ניסיונות. נסו שוב בעוד כמה דקות.'],
+  ] as const)('a callback past the limit reads as too many tries (%s, a link: %s) and leaves no verifier (T-2253, TST-AUTH-008)', async (locale, link, words) => {
+    if (link) await beginLink({ stepUp: async () => true, start: async () => ({ ok: true, url: IDP }), storage: window.sessionStorage, go: () => {} });
+    else hold();
+    window.history.replaceState(null, '', '/sso/return#error=tooMany');
+    render(createElement(StrictMode, null, createElement(Return, { locale })));
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', locale)), { timeout: 10_000 });
+    expect(screen.getByRole('status').textContent).toBe(words);
+    expect(screen.getByTestId(link ? 'sso-team' : 'sso-sign-in').getAttribute('href')).toBe(link ? '/team' : '/sign-in');
+    expect(screen.queryByTestId(link ? 'sso-sign-in' : 'sso-team')).toBeNull();
+    expect(window.sessionStorage.length).toBe(0);
+    expect(calls).toEqual([]);
   });
 
   it('a tab with no verifier exchanges nothing and offers sign-in', async () => {
@@ -618,6 +674,7 @@ describe('link', () => {
     ['#error=refused', 'down' as const, 'link_refused'],
     ['#error=unavailable', 'down' as const, 'link_unavailable'],
     ['#error=unanswered', 'down' as const, 'link_unconfirmed'],
+    ['#error=tooMany', 'down' as const, 'link_tooMany'],
     [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'link_unconfirmed'],
     [`#code=${CODE}`, problem(429, 'RATE_LIMITED'), 'link_unconfirmed'],
     [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'link_unconfirmed'],
