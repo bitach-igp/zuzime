@@ -1,5 +1,5 @@
 // Text field from the component library (T-1941): label above, at least 56 high, error below (announced).
-// The entry follows the locale's writing direction instead of a physical left or right alignment.
+// The entry follows the locale's writing direction instead of a physical left or right alignment; an address is `ltr` (T-1759).
 import { useState } from 'react';
 import { TextInput, View, type TextInputProps } from 'react-native';
 import { useTheme } from '../theme.ts';
@@ -12,12 +12,14 @@ export interface TextFieldProps extends Omit<TextInputProps, 'style'> {
   helper?: string;
   error?: string;
   testID?: string;
+  /** What is typed reads left to right in either language, as an email address does. */
+  ltr?: boolean;
 }
 
 /** The resting border. The border tokens are whole points (1, or 2 for focus and error). */
 const REST_BORDER = 1.5;
 
-export function TextField({ label, helper, error, testID, onFocus, onBlur, ...input }: TextFieldProps) {
+export function TextField({ label, helper, error, testID, ltr = false, onFocus, onBlur, ...input }: TextFieldProps) {
   const th = useTheme();
   const locale = useLocale();
   const [focused, setFocused] = useState(false);
@@ -59,7 +61,7 @@ export function TextField({ label, helper, error, testID, onFocus, onBlur, ...in
           color: th.color.text.primary,
           fontSize: th.typography.body.fontSize,
           fontFamily: fontStack(locale === 'he' ? th.font.family.hebrew : th.typography.body.fontFamily),
-          writingDirection: isRtl(locale) ? 'rtl' : 'ltr',
+          writingDirection: !ltr && isRtl(locale) ? 'rtl' : 'ltr',
         }}
         {...input}
       />
