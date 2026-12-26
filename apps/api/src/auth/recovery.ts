@@ -124,7 +124,7 @@ export class RecoveryService {
 
       const devices = await tx.listDevices(partyId);
       await tx.removePasskeys(partyId);
-      await this.tokens.revokeAll(partyId, 'otp_recovery', tx);
+      await this.tokens.revokeSessionsOnly(partyId, 'otp_recovery', tx);
 
       // T-1917: ending a link deletes its token, so the token is read first and kept for its revoke with the end (T-2169).
       const sealed = await tx.findFederatedToken(partyId, 'apple');
@@ -141,9 +141,13 @@ export class RecoveryService {
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       // T-2008: the recovering device's own row too. A token is set only under a share of the account row, so none is written after this read.
-      // One that another member of the same install took over since is theirs: it is not cleared, and gets no notice.
+      // One that another member of the same install took over since has left this row: theirs stays, and no notice goes to it.
+      // A value that cannot be read is cleared all the same, and that device gets no notice (T-2242).
       const cleared: { deviceId: string; pushToken: string }[] = [];
-      for (const { deviceId: id, pushToken } of devices) if (pushToken && (await tx.clearPushTokenIf(partyId, id, pushToken))) cleared.push({ deviceId: id, pushToken });
+      for (const { deviceId: id } of devices) {
+        const pushToken = await tx.takePushToken(partyId, id);
+        if (pushToken) cleared.push({ deviceId: id, pushToken });
+      }
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
       return { cleared, appleToken, flowTokens };
     });
