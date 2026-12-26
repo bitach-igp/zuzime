@@ -38,7 +38,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const transferId = returned && typeof c.payload['transferId'] === 'string' ? c.payload['transferId'] : undefined;
   const ends = transferId ? await data.listFxConversionEnds(transferId, actor) : [];
   const action = `/ops/${encodeURIComponent(c.id)}/actions`;
-  const error = errorWords(one('error'));
+  const error = errorWords(one('error'), c);
   const done = doneWords(one('done'));
   return (
     <>

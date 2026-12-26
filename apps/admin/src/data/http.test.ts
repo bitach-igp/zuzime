@@ -2528,3 +2528,35 @@ describe('an answer that is unclear (T-2203, TST-ADM-004, TST-INS-011)', () => {
     await expect(assign()).rejects.toMatchObject({ code: 'CONFLICT' });
   });
 });
+
+describe('the answers to a case decision (T-2221, TST-BIL-002, TST-ADM-005)', () => {
+  const RESOLUTION = ['request_settling', 'unaccounted_subscription', 'more_than_one_subscription'];
+  const decided = async (status: number, code: string, extra: Record<string, unknown> = {}) => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answer = async () => Response.json({ type: 'about:blank', title: 'Refused', status, code, detail: 'x', ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'fin-1', roles: ['finance'] }), fetch: answer });
+    return data.decideOpsCase(case1.id, 'resolved', 'checked', case1.version, { subject: 'fin-1', roles: ['finance'] }, new Date()).catch((e: unknown) => e);
+  };
+  const conflict = (extra: Record<string, unknown> = {}) => decided(409, 'IDEMPOTENCY_CONFLICT', extra);
+
+  it('each reason of a refused resolution, and case_changed, comes through as itself', async () => {
+    for (const reason of [...RESOLUTION, 'case_changed']) expect(await conflict({ reason }), reason).toMatchObject({ code: 'CONFLICT', field: reason });
+  });
+
+  it('an unknown reason, a conflict with none and a reason on another answer do not', async () => {
+    for (const extra of [{ reason: 'account_exists' }, { reason: 'made_up' }, { reason: 7 }, {}]) expect(await conflict(extra)).toMatchObject({ code: 'CONFLICT', field: undefined });
+    for (const reason of RESOLUTION) expect(await decided(422, 'VALIDATION_FAILED', { reason })).toMatchObject({ code: 'INVALID', field: undefined });
+  });
+
+  it('a 503 reads as UNAVAILABLE and a 403 as FORBIDDEN', async () => {
+    expect(await decided(503, 'PROVIDER_UNAVAILABLE')).toMatchObject({ code: 'UNAVAILABLE' });
+    expect(await decided(403, 'FORBIDDEN')).toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('the reasons are the ones the API writes on a resolution', () => {
+    const api = fs.readFileSync(new URL('../../../api/src/billing/memberships.ts', import.meta.url), 'utf8');
+    const settler = api.slice(api.indexOf('async settlerFor('), api.indexOf('async finishUnfinished('));
+    expect([...settler.matchAll(/reason: '([a-z_]+)'/g)].map((m) => m[1])).toEqual(RESOLUTION);
+  });
+});
