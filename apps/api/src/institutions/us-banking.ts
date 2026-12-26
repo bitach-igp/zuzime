@@ -95,7 +95,7 @@ export class InstitutionUsBanking {
    * Links (or resumes) the institution's US account. The same key and body answer the same result; nothing is created twice. One request
    * links at a time: it takes the institution's claim in a short transaction, asks the bank with no transaction open, and writes the result
    * in a second one that reads the claim and the institution again. Another request meanwhile is told to try again. A claim whose process
-   * stopped is free after `LINK_CLAIM_MS`; the bank then hears the same key again. `check` says the caller may still link: it is read after
+   * stopped is free after `LINK_CLAIM_MS`; the next try goes on with an entity already held, else the bank hears its key again. `check` says the caller may still link: it is read after
    * the bank answered, before anything is written or the form's address is given.
    */
   async link(institutionId: string, actorId: string, rawBody: unknown, key: string, ip: string | undefined, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsBankingLink> {
@@ -196,7 +196,8 @@ export class InstitutionUsBanking {
     if (cur?.status === 'approved') return async () => approved;
     if (!ip) throw new DomainError('VALIDATION_FAILED', 'The requester\'s IP address is needed to open the application form');
     const existing = await this.refOf(institutionId);
-    let entityRef = existing?.externalId;
+    // An institution has one entity at its bank: one held by an earlier try is gone on with, whatever this request names.
+    let entityRef = existing?.externalId ?? (await this.heldRef(institutionId, provider));
     if (!entityRef) {
       const entity = usEntity ?? (market === 'US' ? await this.applicationEntity(institutionId, this.d.db) : undefined);
       if (!entity) throw new DomainError('VALIDATION_FAILED', 'A US entity (legal name and EIN) is needed');
@@ -301,6 +302,18 @@ export class InstitutionUsBanking {
     await putMarker(this.d.db, { kind: ENTITY_CLAIM, subjectId: institutionId, seq, value: 'held', claim });
     const linked = await this.linkedTo(this.d.db, provider, externalId);
     if ((await findByClaim(this.d.db, ENTITY_CLAIM, claim)) !== institutionId || (linked && !isOurs(linked, institutionId))) throw otherInstitutions();
+  }
+
+  /** The entity held for this institution at this provider by an earlier try, unless it is linked to another: that one is not ours. */
+  private async heldRef(institutionId: string, provider: string): Promise<string | undefined> {
+    const prefix = `${provider}:`;
+    const held = await this.d.db.query<{ claim: string }>('select claim from ops.workflow_marker where kind = $1 and subject_id = $2 and starts_with(claim, $3) order by seq', [ENTITY_CLAIM, institutionId, prefix]);
+    for (const { claim } of held.rows) {
+      const externalId = claim.slice(prefix.length);
+      const linked = await this.linkedTo(this.d.db, provider, externalId);
+      if (!linked || isOurs(linked, institutionId)) return externalId;
+    }
+    return undefined;
   }
 
   /** Maps the provider's id to this institution. If the id is already linked elsewhere, nothing is written and the request is refused. */
