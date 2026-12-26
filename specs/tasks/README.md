@@ -1497,6 +1497,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | BUILT 2026-12-25 (#1640). |
 | [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | BUILT 2026-12-26 (#1643). |
 | [T-2212](T-2212.md) | ADM | Staff forms keep what was typed when they are refused (after T-2203, T-2204; reviewer-money) | REQ-ADM-004, REQ-INS-008 | BUILT 2026-12-26 (#1642). |
+| [T-2250](T-2250.md) | INS | A directory's removal takes turns with the other changes to an institution's admins (reviewer-money) | REQ-AUTH-008, REQ-INS-020, REQ-WAL-005 | BUILT 2026-12-26 (#1649). |
 | [T-2231](T-2231.md) | PO | A payout ended by hand is recorded as it ended, and a repeat refused at the KYB check ends an unapproved one (reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-ADM-002, REQ-INS-011 | BUILT 2026-12-26 (#1654). |
 | [T-2236](T-2236.md) | INS | An institution has one entity at its US bank, whatever a retry of the form says (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-26 (#1650). |
 | [T-2235](T-2235.md) | CMP | Transaction monitoring covers fee payments (reviewer-money) | REQ-CMP-001, REQ-INS-006 | BUILT 2026-12-26 (#1648). |
@@ -1512,3 +1513,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2240](T-2240.md) | CRD | An unfreeze always asks the card processor, and card details open only for an activated card (reviewer-money) | REQ-CRD-002, REQ-CRD-004, REQ-CRD-009 | BUILT 2026-12-26 (#1651). |
 | [T-2254](T-2254.md) | FND | Two tests do not fail because a test runner is busy | — | BUILT 2026-12-26 (#1653). |
 | [T-2241](T-2241.md) | CRD | A replacement physical card keeps the limits, the funder's locks and the counted spend of the one it replaces (after T-2240; reviewer-money) | REQ-CRD-005, REQ-CRD-009, REQ-CRD-003 | BUILT 2026-12-26 (#1660). |
+| [T-2224](T-2224.md) | INS | A fee bill with no answer is not sent twice, and a partial list of owed fees says so (after T-2222, T-2223; reviewer-money) | REQ-INS-006, REQ-INS-023 | BUILT 2026-12-26 (#1659). |
