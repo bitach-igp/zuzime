@@ -15,6 +15,7 @@ import { createApp, type App } from '../app.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { createRegistry } from '../registry.ts';
 import { dispatch } from '../server.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { directoryResolver, StaffDeprovisioner, type StaffDeprovisionDeps } from './staff-deprovision.ts';
@@ -690,5 +691,57 @@ describe('a directory removal ends the sessions behind the account row lock (TST
     await open(party, 'later');
     expect(await make().remove(OHR, 'idp-lockr', 'evt-lockr', NOW, { reason: 'test' })).toBe(true);
     expect(await live(party)).toBe(1);
+  });
+});
+
+describe('a directory removal asks who is an active admin as the other paths do (TST-AUTH-008, TST-INS-020, TST-WAL-005, T-2250)', () => {
+  const institution = async (): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'T-2250 School', 'IL')`, [id]);
+    return id;
+  };
+  const alerts = (inst: string) => host.simulators.notify.sent.filter((n) => n.template === 'institution.admin_none' && n.data['institutionId'] === inst);
+  const removeAt = (inst: string, subject: string) => make().remove(inst, subject, `evt-t2250-${subject}`, NOW, { reason: 'test' });
+
+  it('an admin whose account is closed does not count: the entry and the alert are made once, and only then', async () => {
+    const inst = await institution();
+    const first = await staffer('t2250first', inst, 'admin');
+    const last = await staffer('t2250last', inst, 'admin');
+    const shut = await staffer('t2250shut', inst, 'admin');
+    await links.link(inst, 'idp-t2250-first', first, SYSTEM, NOW);
+    await links.link(inst, 'idp-t2250-last', last, SYSTEM, NOW);
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $2, 'closed', $3)`, [shut, Buffer.from(shut.replaceAll('-', ''), 'hex'), NOW]);
+    // Another open admin is left: neither.
+    expect(await removeAt(inst, 'idp-t2250-first')).toBe(true);
+    expect(await audits('institution.admin.none', inst)).toHaveLength(0);
+    expect(alerts(inst)).toHaveLength(0);
+    // Only the closed account's admin is left, its staff row still active.
+    expect(await removeAt(inst, 'idp-t2250-last')).toBe(true);
+    expect(await staffRow(shut)).toMatchObject({ active: true });
+    expect(await audits('institution.admin.none', inst)).toHaveLength(1);
+    expect(alerts(inst)).toHaveLength(1);
+    expect(await removeAt(inst, 'idp-t2250-last')).toBe(true);
+    expect(await audits('institution.admin.none', inst)).toHaveLength(1);
+    expect(alerts(inst)).toHaveLength(1);
+  });
+
+  it("the institution's admin lock is the first thing the removal's transaction takes, before the link's row", async () => {
+    const inst = await institution();
+    const party = await staffer('t2250order', inst, 'staff');
+    await links.link(inst, 'idp-t2250-order', party, SYSTEM, NOW);
+    const transactions: string[][] = [];
+    const noting: Database = {
+      query: (t, p) => db.query(t, p),
+      transaction: <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
+        db.transaction((tx) => {
+          const statements: string[] = [];
+          transactions.push(statements);
+          return fn({ query: (t, p) => (statements.push(`${t} ${JSON.stringify(p)}`), tx.query(t, p)) });
+        }),
+    };
+    expect(await make({ db: noting }).remove(inst, 'idp-t2250-order', 'evt-t2250-order', NOW, { reason: 'test' })).toBe(true);
+    const removal = transactions.find((t) => t.some((q) => q.includes('from org.staff_idp_link')))!;
+    expect(removal[0]).toContain("hashtextextended('institution-staff:'");
+    expect(removal[0]).toContain(`admins:${inst}`);
   });
 });
