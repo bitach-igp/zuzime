@@ -425,7 +425,7 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
     [true, true, 'active', false],
     [true, true, 'frozen', false],
     [true, false, undefined, false],
-    [true, false, 'closed', false],
+    [true, false, 'closed', true],
     [false, true, undefined, false],
     [false, true, 'closed', false],
   ] as const)('flag %s, card held %s, physical card %s: row shown %s', async (flag, held, status, shown) => {
@@ -433,6 +433,23 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
     const { model } = make(cards, {}, 'iphone-1', flag ? flagOn : off);
     await model.load();
     expect(orderRowShown(model.store.get())).toBe(shown);
+  });
+
+  const closedVirtual = virtual({ status: 'closed' });
+  const closedPhysical = physical({ status: 'closed' });
+  it.each<[string, Card[], boolean, boolean]>([
+    ['no card', [], true, false],
+    ['no card', [], false, false],
+    ['a closed virtual card', [closedVirtual], true, false],
+    ['closed virtual and physical cards', [closedVirtual, closedPhysical], true, true],
+    ['closed virtual and physical cards', [closedVirtual, closedPhysical], false, false],
+    ['a closed physical card', [closedPhysical], false, false],
+    ['a closed virtual and an open physical card', [closedVirtual, physical({ status: 'active' })], true, false],
+    ['an open virtual and a closed physical card', [virtual(), closedPhysical], true, true],
+  ])('TST-CRD-009 %s %j, ordering on %s: order offered %s (T-2244)', async (_name, cards, on, offered) => {
+    const { model } = make(cards, {}, 'iphone-1', on ? flagOn : off);
+    await model.load();
+    expect(orderRowShown(model.store.get())).toBe(offered);
   });
 
   it('a capabilities read that fails counts as off, and the cards still show', async () => {
@@ -1595,6 +1612,84 @@ describe('TST-CRD-001 a read made again beside the member\'s actions (T-2209)', 
     return { ...f, reads, answer };
   }
 
+  /** A full read of card home that is still out while `act` is answered. `reads` counts the lists asked for after it began. */
+  async function overtaken(initial: Card[]) {
+    const f = await reading(initial);
+    const list = f.api.listCards;
+    const count = { reads: 0 };
+    f.api.listCards = () => {
+      count.reads += 1;
+      return list();
+    };
+    f.reads.hold = true;
+    const full = f.model.load();
+    await settled();
+    f.reads.hold = false;
+    return { ...f, full, count };
+  }
+  const actions: [string, Card, (m: CardModel) => Promise<void>, Partial<Card>][] = [
+    ['freeze', virtual(), (m) => m.freeze(), { status: 'frozen' }],
+    ['unfreeze', virtual({ status: 'frozen' }), (m) => m.unfreeze(), { status: 'active' }],
+    ['control', virtual(), (m) => m.setToggle('atm', true), { controls: controls({ atm: true }) }],
+    ['report', virtual(), (m) => m.reportLost('lost'), { status: 'closed' }],
+  ];
+
+  it.each(actions)('a %s answered while a full read is out stands, and the cards are read once more (T-2244)', async (_name, card, run, after) => {
+    const { model, answer, full, count } = await overtaken([card]);
+    await run(model);
+    await answer();
+    await full;
+    expect(model.selected()).toMatchObject(after);
+    expect(model.store.get().mode).toBe(after.status === 'closed' ? 'none' : 'ready');
+    expect(count.reads).toBe(2);
+  });
+
+  it('when the second read fails, the frozen card stays and nothing is loading (T-2244)', async () => {
+    const { model, reads, answer, full } = await overtaken([virtual()]);
+    await model.freeze();
+    reads.fail = true;
+    await answer();
+    await full;
+    expect(model.store.get()).toMatchObject({ mode: 'ready', error: undefined });
+    expect(model.selected()?.status).toBe('frozen');
+  });
+
+  it('the card acted on stays the one shown after the second read (T-2244)', async () => {
+    const { model, answer, full } = await overtaken(two());
+    model.select('v1');
+    await model.freeze();
+    await answer();
+    await full;
+    expect(model.selected()).toMatchObject({ id: 'v1', status: 'frozen' });
+  });
+
+  it('a full read that fails after a freeze was answered is made once more (T-2244)', async () => {
+    const f = await reading([virtual()]);
+    const real = f.api.listCards;
+    let fail!: () => void;
+    f.api.listCards = () => new Promise((_resolve, reject) => (fail = () => reject(new Error('down'))));
+    const full = f.model.load();
+    await f.model.freeze();
+    f.api.listCards = real;
+    fail();
+    await full;
+    expect(f.model.store.get()).toMatchObject({ mode: 'ready', error: undefined });
+    expect(f.model.selected()?.status).toBe('frozen');
+  });
+
+  it.each([
+    ['answers', false, { mode: 'ready', error: 'common.error.generic' }],
+    ['fails', true, { mode: 'error', error: 'common.error.generic' }],
+  ] as const)('after a refused freeze the second read %s, and the loading ends (T-2244)', async (_name, fail, state) => {
+    const { model, api, reads, answer, full } = await overtaken([virtual()]);
+    api.setStatus = async () => Promise.reject(problem('INTERNAL', 500));
+    await model.freeze();
+    reads.fail = fail;
+    await answer();
+    await full;
+    expect(model.store.get()).toMatchObject(state);
+  });
+
   it('what is shown stays while the read is out, and the card picked stays picked', async () => {
     const { model, cards, reads, answer } = await reading(two());
     model.select('v1');
@@ -1635,6 +1730,8 @@ describe('TST-CRD-001 a read made again beside the member\'s actions (T-2209)', 
     await settled();
     await model.freeze();
     await answer();
+    // The read asked for before the freeze is dropped, and the cards are read once more.
+    await answer();
     await again;
     expect(model.selected()?.status).toBe('frozen');
   });
@@ -1657,17 +1754,23 @@ describe('TST-CRD-001 a read made again beside the member\'s actions (T-2209)', 
     const f = fakeCards([virtual()]);
     let give!: () => void;
     let hold = false;
+    let off = false;
     const api: CardsApi = {
       ...f.api,
       listCards: async () => (hold ? new Promise((resolve) => (give = () => resolve({ items: [virtual()] }))) : f.api.listCards()),
-      startProvisioning: async () => Promise.reject(problem('FEATURE_OFF', 404)),
+      startProvisioning: async () => {
+        off = true;
+        throw problem('FEATURE_OFF', 404);
+      },
     };
-    const model = createCardModel({ cards: api, router: memoryRouter('/card'), me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', platform: 'ios', capabilities: async () => ({ features: { 'card.pushProvisioning': true } }) });
+    const model = createCardModel({ cards: api, router: memoryRouter('/card'), me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', platform: 'ios', capabilities: async () => ({ features: { 'card.pushProvisioning': !off } }) });
     await model.load();
     hold = true;
     const again = model.refresh();
     await settled();
     await model.addToWallet('apple');
+    give();
+    await settled();
     give();
     await again;
     expect(model.store.get().wallet).toBeUndefined();
