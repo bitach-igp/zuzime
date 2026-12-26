@@ -409,6 +409,8 @@ module "kms_backup_dr" {
 module "logs_bucket" {
   source = "../../modules/log-bucket"
   name   = "${local.name}-logs-${var.account_id}"
+
+  access_log_prefixes = [local.name, "${local.name}-internal"] # T-2185: module.alb and module.internal_alb
 }
 
 module "network" {
