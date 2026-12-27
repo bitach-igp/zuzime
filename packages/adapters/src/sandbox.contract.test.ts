@@ -135,9 +135,10 @@ describe.skipIf(!(enabled && stripe.key && stripe.secret && /^(sk|rk)_test_/.tes
 
 // Crowded member accounts (T-0699): one contact with a unique mobile and one wallet account in the sandbox platform chapter, and a
 // second call that is a no-op. Needs the sandbox token and the platform chapter's id (CROWDED_SANDBOX_CHAPTER_ID); CROWDED_BASE_URL
-// overrides the sandbox URL. It cannot test KYC outcomes or a payment (the sandbox has no collect payment simulator). The mobile and
+// overrides the sandbox URL. Its live blocks allow LIVE_MS a test: each makes several calls, over the default 5 seconds. It cannot test KYC outcomes or a payment (the sandbox has no collect payment simulator). The mobile and
 // email are made up and unique per run; the contact stays in the sandbox (archiving is out of scope).
 const crowded = { token: env('CROWDED_SANDBOX_TOKEN'), chapterId: env('CROWDED_SANDBOX_CHAPTER_ID'), baseUrl: env('CROWDED_BASE_URL') ?? SANDBOX_BASE_URL };
+const LIVE_MS = 60_000;
 describe.skipIf(!(enabled && crowded.token && crowded.chapterId))('Crowded member accounts sandbox', () => {
   it('creates one contact and one wallet account, and the second call creates nothing', async () => {
     const posts: string[] = [];
@@ -163,7 +164,7 @@ describe.skipIf(!(enabled && crowded.token && crowded.chapterId))('Crowded membe
     const r = first as { accountRef: string };
     const view = await adapter.account(r.accountRef);
     expect(typeof view.balance.minor).toBe('bigint');
-  });
+  }, LIVE_MS);
 });
 
 // Crowded member sub-accounts (T-0754): one sub-account under the nonprofit chapter and a second call that creates nothing. ALWAYS SKIPPED until a
@@ -273,7 +274,7 @@ describe.skipIf(!(enabled && mirrorToken && crowded.chapterId))('Crowded mirror 
     expect((await mirror.accountBalance(accountRef)).balance).toBe(0n);
     expect(await mirror.readBack({ chapterRef: crowded.chapterId!, memo: out.memo })).toMatchObject({ status: 'found', result: { status: 'booked', paymentRef: a?.paymentRef } });
     console.info(`crowded mirror sandbox statuses: ${seen.filter((x) => x.startsWith('POST') && x.includes('/payments')).join('; ')}`);
-  });
+  }, LIVE_MS);
 });
 
 // Crowded book move (T-1448 K2): one 1-cent book move between the platform chapter's checking account and the wallet this block opens, then the
