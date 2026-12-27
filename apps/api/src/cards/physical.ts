@@ -7,12 +7,13 @@
 import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort, type CardShipTo } from '@zuz/ports';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issuerRefusal, issueWorkflowId, type CardService, type CardView, type WireControls } from './service.ts';
+import { controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issuerRefusal, issueWorkflowId, type Caller, type CardService, type CardView, type WireControls } from './service.ts';
 
 export const PHYSICAL_FLAG = 'card.physical';
 /** last_event_id marker on tokens deleted because the card was closed (lost, stolen, damaged). */
@@ -104,8 +105,9 @@ export class PhysicalCardService {
    * first call ordered. The card arrives inactive; activation makes it active.
    * The issuer is called with a key made from the place, so requests for one place make one card, and an order whose answer
    * was lost is settled by the next one. No transaction or lock is held during an issuer call.
+   * A new order is refused in the caller's recovery hold; the repeat of one that made its card is not.
    */
-  async order(partyId: string, shipTo: ShipTo, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
+  async order(partyId: string, shipTo: ShipTo, idempotencyKey: string, now: Date, caller: Caller): Promise<PhysicalCardView> {
     if (!(await this.flags.isOn(PHYSICAL_FLAG, { partyId }))) throw new DomainError('FEATURE_OFF', 'Physical cards are not available');
     // REQ-CRD-010: the issuer decides where it mails; refuse before it is called and before anything is written.
     const countries = this.port.shipToCountries ?? DEFAULT_SHIP_TO_COUNTRIES;
@@ -117,6 +119,7 @@ export class PhysicalCardService {
     if (same) return this.view(same.id, partyId, undefined, true);
     await this.kyc.requireApproved(partyId, 'T2');
     if (had.some((c) => c.status !== 'closed')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A physical card is already on its way or in use; freeze and replace it instead');
+    assertNotRestricted(caller, 'card_physical_order', now);
     const place = had.length + 1;
     const wf = physicalWorkflowId(partyId, place);
     const cardholder = await this.db.query<{ cardholder_id: string }>(`select cardholder_id from cards.card where party_id = $1 order by issued_at desc limit 1`, [partyId]);
@@ -146,8 +149,9 @@ export class PhysicalCardService {
    * Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. The issuer's
    * answer moves only an inactive card. A card that has moved on by then is refused if closed, and otherwise answered as it stands.
    * A card the issuer already holds as active is finished here, for the digits of that card only.
+   * An inactive card is not activated in the caller's recovery hold; one that reads active is answered in it.
    */
-  async activate(partyId: string, cardId: string, last4: string, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
+  async activate(partyId: string, cardId: string, last4: string, idempotencyKey: string, now: Date, caller: Caller): Promise<PhysicalCardView> {
     if (!LAST4.test(last4)) throw new DomainError('VALIDATION_FAILED', 'last4 must be four digits');
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
     const row = r.rows[0];
@@ -155,6 +159,7 @@ export class PhysicalCardService {
     if (row.type !== 'physical') throw new DomainError('VALIDATION_FAILED', 'Only a physical card is activated');
     if (row.status === 'active') return this.view(cardId, partyId, undefined, true);
     if (row.status !== 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${row.status} card cannot be activated`);
+    assertNotRestricted(caller, 'card_activate', now);
     const card = await this.askOrHeld(row.processor_card_id, (c) => c.status === 'active' && c.last4 === last4, () => this.port.activate(row.processor_card_id, { last4 }, idempotencyKey));
     const moved = await this.db.query(`update cards.card set status = $2, updated_at = $3 where id = $1 and status = 'inactive' returning id`, [cardId, card.status, now]);
     if (!moved.rows[0] && (await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId])).rows[0]!.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');

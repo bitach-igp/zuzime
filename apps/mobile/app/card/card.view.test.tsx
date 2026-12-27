@@ -1434,6 +1434,34 @@ describe.each(['en', 'he'] as const)('TST-CRD-009 which card the activation scre
   });
 });
 
+describe.each(['en', 'he'] as const)('TST-CRD-009 the recovery hold on the screens, %s (T-2256)', (locale) => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const held = async (): Promise<never> => {
+    throw new ApiError(403, { type: 'about:blank', title: 'RECOVERY_HOLD', status: 403, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+  };
+  const sentence = () => t('common.recoveryHold', locale, { until: new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) });
+  const value = (testID: string) => (screen.getByTestId(testID) as HTMLInputElement).value;
+
+  it('the activation screen says until when, and the digits and the button stay', async () => {
+    mount(ActivateCardScreen, { card: physical.id }, undefined, { locale, activate: held });
+    await settle();
+    await act(async () => void fireEvent.change(screen.getByTestId('activate-last4'), { target: { value: '2222' } }));
+    await act(async () => void fireEvent.click(screen.getByTestId('activate-submit')));
+    expect(screen.getByTestId('activate-error').textContent).toContain(sentence());
+    expect(value('activate-last4')).toBe('2222');
+    expect(screen.getByTestId('activate-submit')).toBeTruthy();
+  });
+
+  it('the order form says until when and keeps the address', async () => {
+    mount(PhysicalCardScreen, {}, async () => ({ items: [virtual] }), { locale, orderPhysical: held });
+    await settle();
+    for (const [f, v] of [['name', 'Noa'], ['line1', 'Herzl 12'], ['city', 'Jerusalem'], ['postalCode', '9100000']] as const) await act(async () => void fireEvent.change(screen.getByTestId(`physical-${f}`), { target: { value: v } }));
+    await act(async () => void fireEvent.click(screen.getByTestId('physical-order')));
+    expect(screen.getByTestId('physical-error').textContent).toContain(sentence());
+    expect(['name', 'line1', 'city', 'postalCode'].map((f) => value(`physical-${f}`))).toEqual(['Noa', 'Herzl 12', 'Jerusalem', '9100000']);
+  });
+});
+
 describe.each(['en', 'he'] as const)('TST-CRD-002 the words of the card screens, %s (T-2209)', (locale) => {
   const open: Card = { ...physical, status: 'active' };
 

@@ -1093,8 +1093,8 @@ describe('a physical card keeps the spend of the closed physical cards (T-2241, 
     let live = '';
     /** Orders a physical card and activates it. */
     const order = async (now: Date) => {
-      const card = await physical.order(party, SHIP, `phys-order-${++n}`, now);
-      await physical.activate(party, card.id, (await row(card.id)).last4, `phys-activate-${party}-${n}`, now);
+      const card = await physical.order(party, SHIP, `phys-order-${++n}`, now, {});
+      await physical.activate(party, card.id, (await row(card.id)).last4, `phys-activate-${party}-${n}`, now, {});
       live = card.id;
     };
     await order(new Date('2026-08-01T12:00:00Z'));
