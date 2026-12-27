@@ -1589,6 +1589,62 @@ describe('T-2141 the recovery hold on a new card (TST-CRD-001, TST-AUTH-003)', (
   });
 });
 
+describe.each(['en', 'he'] as const)('T-2256 the recovery hold on a physical card, %s (TST-CRD-009, TST-AUTH-003)', (locale) => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const held = () => new ApiError(ERROR_CODES.RECOVERY_HOLD, { type: 'about:blank', title: 'RECOVERY_HOLD', status: ERROR_CODES.RECOVERY_HOLD, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const SHIP = { name: 'Dana Levi', line1: 'Herzl 1', city: 'Haifa', postalCode: '33100' };
+
+  async function screen(cards: Card[], refused: { order?: unknown[]; activate?: unknown[] }) {
+    const f = fakeCards(cards);
+    const api: CardsApi = {
+      ...f.api,
+      async orderPhysical(shipTo, key) {
+        const e = refused.order?.shift();
+        if (e) throw e;
+        return f.api.orderPhysical(shipTo, key);
+      },
+      async activate(id, last4, key) {
+        const e = refused.activate?.shift();
+        if (e) throw e;
+        return f.api.activate(id, last4, key);
+      },
+    };
+    const router = memoryRouter('/card');
+    const refusals = createRefusals({ gate: createConsentGate(), router, locale });
+    const model = createCardModel({ cards: api, router, me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', capabilities: flagOn, refusals });
+    await model.load();
+    const html = (View: FunctionComponent<{ model: CardModel }>) => renderToStaticMarkup(createElement(RouterProvider, { value: router }, createElement(LocaleProvider, { value: locale, children: createElement(View, { model }) })));
+    return { model, router, html };
+  }
+
+  it('a refused order says until when and keeps the address, and the next press after the hold orders', async () => {
+    const w = await screen([virtual()], { order: [held()] });
+    w.model.setAddress(SHIP);
+    const address = w.model.store.get().address;
+    await w.model.orderPhysical();
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until }, address, busy: false, orderKey: undefined });
+    expect(w.html(PhysicalCardView)).toContain(t('common.recoveryHold', locale, { until }));
+    await w.model.orderPhysical();
+    expect(w.model.store.get()).toMatchObject({ error: undefined, notice: 'card.physical.ordered' });
+  });
+
+  it('a refused activation says until when, after a passkey prompt too, and leaves the card and the digits', async () => {
+    const w = await screen([virtual(), physical()], { activate: [problem('STEP_UP_REQUIRED', 401), held()] });
+    w.model.setLast4('0002');
+    const before = w.model.store.get().cards;
+    await w.model.activate();
+    expect(w.model.store.get().needsStepUp).toBe(true);
+    await w.model.activate();
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until }, busy: false, needsStepUp: false, last4: '0002' });
+    expect(w.model.store.get().cards).toEqual(before);
+    expect(w.router.history).toEqual(['/card']);
+    expect(w.html(ActivateCardView)).toContain(t('common.recoveryHold', locale, { until }));
+    await w.model.activate();
+    expect(w.model.store.get()).toMatchObject({ error: undefined, notice: 'card.activate.done' });
+  });
+});
+
 describe('TST-CRD-001 a read made again beside the member\'s actions (T-2209)', () => {
   const two = () => [physical({ status: 'active' }), virtual()];
   /** `hold` keeps the next list reads back; each `answer()` gives one of them what was there when it was asked. */

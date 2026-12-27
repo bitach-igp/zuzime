@@ -849,7 +849,7 @@ function withSends(sends: PerDiemSend[] = [sendOf('s1', 'held')], opts: { p2p?: 
     const s = model.store.get().sends;
     return s?.status === 'ready' ? s.items.map((x) => x.id) : s?.status;
   };
-  return { model, router, calls, keys, f, shown, api: base.api };
+  return { model, router, calls, keys, f, shown, api };
 }
 
 describe('TST-WAL-013 the sends on their way (T-1739)', () => {
@@ -1042,6 +1042,7 @@ describe('T-2065 the sends when the list of accounts cannot be read (TST-WAL-008
     const funder = withSends(undefined, { viewer: 'funder' });
     funder.api.funded = unreadable;
     await funder.model.load();
+    expect(funder.model.store.get().mode).toBe('error');
     const off = withSends();
     off.api.list = async () => {
       throw refusal('FEATURE_OFF', 404);

@@ -2547,7 +2547,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Activate a delivered physical card with its last four digits
-         * @description REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. Idempotent.
+         * @description REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), activating an inactive card answers 403 RECOVERY_HOLD with `restrictedUntil` without asking the card processor; a card that reads active is answered as it stands. Idempotent.
          */
         readonly post: operations["activateCard"];
         readonly delete?: never;
@@ -2651,7 +2651,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Order a physical card to a US or Israeli address
-         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. Idempotent by key.
+         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), an order, the first one included, answers 403 RECOVERY_HOLD with `restrictedUntil` before the issuer is called and before anything is written; the repeat of an order that went through answers its card. Idempotent by key.
          */
         readonly post: operations["orderPhysicalCard"];
         readonly delete?: never;
