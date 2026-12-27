@@ -271,7 +271,7 @@ describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () =>
   const sim = () => host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
   beforeAll(async () => {
     clock = fixedClock(NOW.toISOString()) as AdvanceableClock;
-    held = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, { 'card.virtual': true }) });
+    held = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, { 'card.virtual': true, 'card.physical': true }) });
     const s = held.services;
     await s.plans.ensurePlan('club', 'Zuz');
     await s.plans.createVersion({ planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
@@ -310,6 +310,12 @@ describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () =>
       patch: (id: string, body: unknown, k = key()) => send('PATCH', `/cards/${id}/controls`, { 'idempotency-key': k }, body),
       status: (id: string, status: string, withStepUp = true) => send('POST', `/cards/${id}/status`, { 'idempotency-key': key(), ...(withStepUp ? { 'x-step-up': stepUp } : {}) }, { status }),
       replace: (k: string) => send('POST', '/cards/virtual', { 'idempotency-key': k, 'x-step-up': stepUp }),
+      order: (k: string) => send('POST', '/cards/physical', { 'idempotency-key': k }, { shipTo: { name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' } }),
+      /** With the digits our row holds: the ones printed on the delivered card. */
+      activate: async (id: string, k = key(), withStepUp = true) => {
+        const { last4 } = (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [id])).rows[0]!;
+        return send('POST', `/cards/${id}/activate`, { 'idempotency-key': k, ...(withStepUp ? { 'x-step-up': stepUp } : {}) }, { last4 });
+      },
       /** OTP recovery onto a new passkey: every token from here carries the hold. */
       async recover() {
         device = new SimPasskeyDevice();
@@ -410,6 +416,69 @@ describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () =>
     expect(await owner.replace('replace-in-hold')).toMatchObject({ status: 201, body: { id: (after.body as { id: string }).id } });
     expect(issue).toHaveBeenCalledTimes(1);
     expect((await written()).cards).toHaveLength(before.cards.length + 1);
+  });
+
+  /** Every card row and workflow marker of a member: an order or an activation that is refused leaves them as they were. */
+  const cardRecords = async (party: string) => ({
+    cards: (await db.query(`select * from cards.card where party_id = $1 order by id`, [party])).rows,
+    markers: (await db.query(`select * from ops.workflow_marker where subject_id = $1 order by kind`, [party])).rows,
+  });
+  const issuing = () => [vi.spyOn(sim(), 'createCardholder'), vi.spyOn(sim(), 'issueCard'), vi.spyOn(sim(), 'activate')];
+  const idOf = (r: { body?: unknown }) => (r.body as { id: string }).id;
+
+  it('a physical card is ordered after the hold and not during it; the repeat of an earlier order answers its card (T-2256, TST-CRD-009, TST-AUTH-003)', async () => {
+    const owner = await person();
+    const made = await owner.order('order-before-hold');
+    expect(made.status).toBe(201);
+    await owner.recover();
+
+    expect(await owner.order('order-before-hold')).toMatchObject({ status: 201, body: { id: idOf(made), status: 'inactive' } });
+    expect((await owner.status(idOf(made), 'closed')).status).toBe(200);
+    expect(await owner.order('order-before-hold')).toMatchObject({ status: 201, body: { id: idOf(made), status: 'closed' } });
+
+    const before = await cardRecords(owner.party);
+    const spies = issuing();
+    expect(await owner.order('order-in-hold')).toMatchObject(refusal);
+    clock.advance(RECOVERY_HOLD_MS - 1);
+    await owner.resume();
+    expect(await owner.order('order-in-hold')).toMatchObject(refusal);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect(await cardRecords(owner.party)).toEqual(before);
+
+    clock.advance(1);
+    const after = await owner.order('order-in-hold');
+    expect(after).toMatchObject({ status: 201, body: { type: 'physical', status: 'inactive' } });
+    expect(await owner.order('order-in-hold')).toMatchObject({ status: 201, body: { id: idOf(after) } });
+    expect(spies[1]).toHaveBeenCalledTimes(1);
+    expect((await cardRecords(owner.party)).cards).toHaveLength(before.cards.length + 1);
+    expect(await owner.activate(idOf(after))).toMatchObject({ status: 200, body: { id: idOf(after), status: 'active' } });
+  });
+
+  it('a delivered card is activated after the hold and not during it; one that reads active is answered as it stands (T-2256, TST-CRD-009, TST-AUTH-003)', async () => {
+    const waiting = await person();
+    const active = await person();
+    const inactive = idOf(await waiting.order('order-waiting'));
+    const done = idOf(await active.order('order-active'));
+    expect((await active.activate(done)).status).toBe(200);
+    await waiting.recover();
+    await active.recover();
+
+    expect(await active.activate(done)).toMatchObject({ status: 200, body: { id: done, status: 'active' } });
+
+    const before = await cardRecords(waiting.party);
+    const spies = issuing();
+    expect(await waiting.activate(inactive, 'activate-in-hold', false)).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect(await waiting.activate(inactive, 'activate-in-hold')).toMatchObject(refusal);
+    expect((await waiting.send('GET', `/cards/${inactive}`)).status).toBe(200);
+    clock.advance(RECOVERY_HOLD_MS - 1);
+    await waiting.resume();
+    expect(await waiting.activate(inactive, 'activate-in-hold')).toMatchObject(refusal);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect(await cardRecords(waiting.party)).toEqual(before);
+
+    clock.advance(1);
+    expect(await waiting.activate(inactive, 'activate-in-hold')).toMatchObject({ status: 200, body: { id: inactive, status: 'active' } });
+    expect(spies[2]).toHaveBeenCalledTimes(1);
   });
 
   it('a funder whose own account is in the hold: the same, on the card they pay for', async () => {

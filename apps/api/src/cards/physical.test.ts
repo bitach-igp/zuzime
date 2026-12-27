@@ -99,7 +99,7 @@ describe('ordering (TST-CRD-009)', () => {
 
   it('the flag gates ordering', async () => {
     const off = new PhysicalCardService(db, host.registry.resolve('card-issuing', 'IL'), app.services.kyc, app.services.cards, new StaticFlags());
-    await expect(off.order(uuidv7(NOW), parseShipTo(IL), 'physical-order-off', NOW)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    await expect(off.order(uuidv7(NOW), parseShipTo(IL), 'physical-order-off', NOW, {})).rejects.toMatchObject({ code: 'FEATURE_OFF' });
   });
 });
 
@@ -559,7 +559,7 @@ describe('one order at a time (T-1927)', () => {
     freshSimulatorIds([issuer]);
     const over = (database: Database) => new PhysicalCardService(database, issuer, app4.services.kyc, app4.services.cards, flags);
     const service = over(db4);
-    const place = (key: string, to: unknown = HOME) => service.order(member, parseShipTo(to), key, NOW);
+    const place = (key: string, to: unknown = HOME) => service.order(member, parseShipTo(to), key, NOW, {});
     const rows = async () => (await db4.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 and type = 'physical' order by workflow_id`, [member])).rows;
     const issued = () => [...issuer.cards4.values()].reduce((n, ids) => n + ids.size, 0);
     const holders = () => issuer.holders.get(member)?.size ?? 0;
@@ -605,7 +605,7 @@ describe('one order at a time (T-1927)', () => {
         },
         transaction: (fn) => db4.transaction(fn),
       };
-      const [outer] = await Promise.allSettled([m.over(cut).order(m.member, parseShipTo(HOME), 'cut-key-a', NOW)]);
+      const [outer] = await Promise.allSettled([m.over(cut).order(m.member, parseShipTo(HOME), 'cut-key-a', NOW, {})]);
       if (!inner) break;
       cuts++;
       const rows = await m.rows();
@@ -620,6 +620,24 @@ describe('one order at a time (T-1927)', () => {
     }
     expect(cuts).toBeGreaterThan(5);
   }, 60_000);
+
+  it('a first order in the recovery hold asks the issuer nothing and writes nothing; from its end the same key places it (T-2256, TST-CRD-009, TST-AUTH-003)', async () => {
+    const m = await setup();
+    const end = new Date(NOW.getTime() + 1);
+    const caller = { restrictedUntil: end.toISOString() };
+    const written = async () => ({
+      cards: await m.rows(),
+      markers: (await db4.query(`select * from ops.workflow_marker where subject_id = $1`, [m.member])).rows,
+      accounts: (await db4.query(`select id from ledger.account where owner_party_id = $1`, [m.member])).rows,
+    });
+    await expect(m.service.order(m.member, parseShipTo(HOME), 'held-first-key', NOW, caller)).rejects.toMatchObject({ code: 'RECOVERY_HOLD', extra: caller });
+    expect([m.issued(), m.holders()]).toEqual([0, 0]);
+    expect(await written()).toEqual({ cards: [], markers: [], accounts: [] });
+
+    const card = await m.service.order(m.member, parseShipTo(HOME), 'held-first-key', end, caller);
+    expect(card).toMatchObject({ type: 'physical', status: 'inactive' });
+    expect([m.issued(), m.holders()]).toEqual([1, 1]);
+  });
 
   it('an answer lost after the issuer made the card is settled by the next order', async () => {
     const m = await setup();
@@ -768,10 +786,10 @@ describe('one order at a time (T-1927)', () => {
 
     it('of two closed cards, the one ordered later gives its controls and locks', async () => {
       const m = await afterClose();
-      const second = await m.service.order(m.member, parseShipTo(HOME), 'keep-second-key', later(1));
+      const second = await m.service.order(m.member, parseShipTo(HOME), 'keep-second-key', later(1), {});
       await set(second.id, NARROW, ['dailyLimit']);
       await m.service.close(m.member, second.id, 'stolen', 'keep-close-key-2', later(2));
-      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(3));
+      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(3), {});
       expect(await held(third.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
     });
 
@@ -818,7 +836,7 @@ describe('one order at a time (T-1927)', () => {
       expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
       await db4.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [virtual.id, later(5)]);
       await m.service.close(m.member, next.id, 'lost', 'keep-close-key-2', NOW);
-      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(1));
+      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(1), {});
       expect(await held(third.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
     });
   });

@@ -318,7 +318,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
     return true;
   };
-  /** T-2123, T-2141: an unfreeze, a raise and a new virtual card wait out a recovery hold, and the refusal says until when. */
+  /** T-2123, T-2141, T-2256: an unfreeze, a raise, a new virtual card and an activation wait out a recovery hold, and the refusal says until when. */
   const held = (e: unknown, returnTo: Href): boolean => errorIs(e, { code: 'RECOVERY_HOLD' }) && gated(e, returnTo);
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
     store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
@@ -558,7 +558,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         store.patch({ busy: false, notice: 'card.activate.done', last4: '' });
       } catch (e) {
         if (errorIs(e, { code: 'VALIDATION_FAILED' })) return store.patch({ busy: false, error: 'card.activate.wrong' });
-        fail(e);
+        if (!held(e, '/card/activate')) fail(e);
       }
     },
     async addToWallet(wallet) {

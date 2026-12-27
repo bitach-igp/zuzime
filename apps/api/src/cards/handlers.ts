@@ -1,7 +1,7 @@
 // /cards/* (T-0402, T-0404, T-0405, T-0407, T-1777) and the processor's JIT call (T-0403). A member reads their own card:
 // status, controls and wallet tokens only, never PAN, CVV or expiry. A funder has a narrower read
 // of their own (T-1973). Controls are patched by the member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
-// bearer middleware and authenticated by the processor's signature inside the port. In a recovery hold no unfreeze or raise is made (T-2122), nor a new virtual card (T-2141).
+// bearer middleware and authenticated by the processor's signature inside the port. In a recovery hold no unfreeze or raise is made (T-2122), nor a new virtual card (T-2141), and no physical card is ordered or activated (T-2256).
 import { DomainError } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -48,7 +48,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const p = requirePrincipal(req);
       const key = requireIdempotencyKey(req);
       const b = (req.body ?? {}) as { shipTo?: unknown };
-      return { status: 201, body: await physical.order(p.partyId, parseShipTo(b.shipTo), key, req.now) };
+      return { status: 201, body: await physical.order(p.partyId, parseShipTo(b.shipTo), key, req.now, p) };
     }),
     replaceVirtualCard: route(async (req) => {
       const p = requirePrincipal(req);
@@ -62,7 +62,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       await requireStepUp(stepUp, req);
       const b = (req.body ?? {}) as { last4?: unknown };
       if (typeof b.last4 !== 'string') throw new DomainError('VALIDATION_FAILED', 'last4 is required');
-      return ok(await physical.activate(p.partyId, req.params['id'] ?? '', b.last4, key, req.now));
+      return ok(await physical.activate(p.partyId, req.params['id'] ?? '', b.last4, key, req.now, p));
     }),
     setCardStatus: route(async (req) => {
       const p = requirePrincipal(req);

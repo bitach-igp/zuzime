@@ -7,6 +7,7 @@
 // T-2008: it clears the push token of every device of the account; a device registers its own again after its sign-in.
 // T-2122 (REQ-CRD-004/005): in the hold no card is unfrozen and no card limit is raised.
 // T-2141 (REQ-CRD-001): nor is a closed virtual card replaced.
+// T-2256 (REQ-CRD-009): nor is a physical card ordered or activated.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
@@ -23,10 +24,10 @@ import type { TokenPair, TokenService } from './tokens.ts';
 export const RECOVERY_HOLD_MS = 24 * 3_600_000;
 
 /** Actions blocked during the hold. Everything else (loads in, freezing or closing a card, lowering its limit, viewing, removing a sign-in method) stays open. */
-export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace';
+export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace' | 'card_physical_order' | 'card_activate';
 export type OpenAction = 'load' | 'card_freeze' | 'view' | 'addon_purchase';
 
-const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace']);
+const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace', 'card_physical_order', 'card_activate']);
 
 export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'>, action: RestrictedAction | OpenAction, now: Date): void {
   if (!RESTRICTED.has(action)) return;

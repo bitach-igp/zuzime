@@ -54,7 +54,7 @@ export function ActivateCardView({ model }: { model: CardModel }) {
     <Screen writing={s.busy} title={t('card.activate.title', locale)} {...(done ? {} : { subtitle: t('card.activate.body', locale) })} testID="screen-card-activate" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="activate-stepup" /> : null}
       {closed ? <Banner tone="warning" body={t('card.banner.closed', locale)} testID="activate-closed" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="activate-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} testID="activate-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="activate-done" /> : null}
       {shipping?.activated && !closed && !s.notice ? nothing : null}
       {shipping?.trackingUrl && !shipping.activated ? <Txt tone="secondary">{t('card.physical.tracking', locale)}: {`\u2066${shipping.trackingUrl}\u2069`}</Txt> : null}
