@@ -20,7 +20,7 @@ test('RUN-18 has the runbook header, sections and index row', () => {
   assert.match(t, /^Owner: .+Severity: SEV[123].*Last tested: /m);
   assert.match(t, /^Alert: /m);
   assert.match(t, /^Related: .*`wallet\.perDiem`/m);
-  for (const h of ['How to recognise it', 'First five minutes', 'Resolution path', 'Read-only SQL check', 'Member message', 'Verify it is over']) {
+  for (const h of ['How to recognise it', 'First five minutes', 'Stop before any release', 'Resolution path', 'Read-only SQL check', 'Member message', 'Verify it is over']) {
     assert.match(t, new RegExp(`^## ${h}$`, 'm'), `no "## ${h}" section`);
   }
   const row = read('docs/runbooks/README.md').split('\n').find((l) => l.startsWith('| [RUN-18 '));
@@ -55,6 +55,27 @@ test('the wait RUN-18 states is OPEN_SETTLE_MS', () => {
   assert.ok(read(RUN_FILE).includes(`${total / 1000} seconds`));
 });
 
+test('every stop condition of RUN-18 comes before the first release', () => {
+  const t = read(RUN_FILE);
+  const start = t.indexOf('## Stop before any release');
+  const end = t.indexOf('## Resolution path');
+  const firstRelease = t.indexOf('`POST /admin/mobile-releases`');
+  assert.ok(start >= 0 && start < end && end < firstRelease, 'a release is named before the stop checks end');
+  const stop = t.slice(start, end);
+  for (const needed of [
+    /If one says stop: stop, send no release, change nothing/,
+    /previous holder no longer uses it and that the new holder does/,
+    /Stop if both claim it, or if the institution cannot confirm both/,
+    /Stop on any row, from either statement/,
+    /begin transaction read only;/,
+    /No row does not prove that there is no account/,
+    /kind=per_diem_open_unconfirmed/,
+    /Stop if there is an account, or if Crowded cannot say/,
+  ]) assert.match(stop, needed);
+  assert.ok(service().includes("'per_diem_open_unconfirmed'"));
+  assert.match(t, /ever had a claim \(a released claim counts\)/);
+});
+
 test('RUN-18 forbids a PATCH of the contact and names no other write at the provider', () => {
   const t = read(RUN_FILE);
   assert.match(t, /Never PATCH the contact/);
@@ -72,11 +93,14 @@ test('the SQL check is read only and uses the tables, columns and keys the code 
   }
   const all = blocks.join('\n');
   const vendor = read('db/migrations/ledger/0026_vendor_idempotency.sql');
+  const markers = read('db/migrations/ledger/0033_workflow_marker.sql');
+  for (const c of ['kind', 'subject_id', 'value']) assert.match(markers, new RegExp(`^  ${c} `, 'm'));
+  assert.ok(all.includes("'perdiem_open_bank_answered'") && service().includes("'perdiem_open_bank_answered'"));
   for (const c of ['provider', 'key', 'result']) assert.match(vendor, new RegExp(`^  ${c} `, 'm'));
   const refs = read('db/migrations/ledger/0001_init.sql');
   for (const c of ['entity_type', 'entity_id', 'provider']) assert.match(refs, new RegExp(`\\b${c} `));
   for (const table of new Set([...all.matchAll(/\bops\.[a-z_]+/g)].map((m) => m[0]))) {
-    assert.ok([vendor, refs].some((sql) => sql.includes(`create table ${table} `)), `${table} is not a table these migrations create`);
+    assert.ok([vendor, refs, markers].some((sql) => sql.includes(`create table ${table} `)), `${table} is not a table these migrations create`);
   }
   const adapter = read('packages/adapters/src/crowded/per-diem-accounts.ts');
   for (const k of ['perdiem:subject:', 'perdiem:mobile:']) assert.ok(all.includes(`'${k}%'`) && adapter.includes(`\`${k}`), k);
