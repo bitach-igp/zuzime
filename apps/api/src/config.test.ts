@@ -1576,6 +1576,60 @@ describe('PERDIEM_TEST_ENROLMENTS (T-1902)', () => {
   });
 });
 
+// T-2257: outside production, one institution's US account can be an existing account at the bank.
+describe('US_BANKING_SANDBOX_LINK (T-2257, REQ-INS-022)', () => {
+  const KEY = 'US_BANKING_SANDBOX_LINK';
+  const INST = '00000000-0000-7000-8000-000000000001';
+  const staging = { ...env, APP_ENV: 'staging' };
+
+  it('unset or empty is none', () => {
+    expect(loadApiConfig(staging).US_BANKING_SANDBOX_LINK).toBeUndefined();
+    expect(loadApiConfig({ ...staging, [KEY]: '' }).US_BANKING_SANDBOX_LINK).toBeUndefined();
+  });
+
+  it.each(['a', 'holder_Id-09', 'h'.repeat(64)])('reads an institution id and the account holder id %s', (holder) => {
+    expect(loadApiConfig({ ...staging, [KEY]: `${INST}:${holder}` }).US_BANKING_SANDBOX_LINK).toEqual({ institutionId: INST, accountHolderId: holder });
+  });
+
+  it.each([
+    ['no colon', `${INST}sentinel`],
+    ['no institution', ':sentinel-holder'],
+    ['no account holder', `${INST}:`],
+    ['an institution id that is not a uuid', 'sentinel-school:sentinel-holder'],
+    ['an upper-case uuid', 'ABCDEF00-0000-7000-8000-000000000001:sentinel-holder'],
+    ['two colons', `${INST}:sentinel:holder`],
+    ['two pairs', `${INST}:sentinel-holder,${INST}:sentinel-other`],
+    ['65 characters', `${INST}:${'s'.repeat(65)}`],
+    ['a slash', `${INST}:sentinel/holder`],
+    ['a dot', `${INST}:sentinel.holder`],
+    ['a space', `${INST}: sentinel-holder`],
+    ['a trailing line break', `${INST}:sentinel-holder\n`],
+  ])('refuses %s, naming the key and never the value', (_n, value) => {
+    const err = thrown(() => loadApiConfig({ ...staging, [KEY]: value }));
+    expect(err.invalid.join(' ')).toContain(KEY);
+    expect(err.message).not.toContain('sentinel');
+    expect(err.message).not.toContain(INST);
+    expect(err.message).not.toContain('s'.repeat(65));
+  });
+
+  it.each([
+    ['APP_ENV=prod', { ...env, APP_ENV: 'prod' }],
+    ['CROWDED_BINDING=live', { ...staging, CROWDED_BINDING: 'live' }],
+  ])('%s refuses the key at all, even empty or beside another problem', (setting, base) => {
+    for (const value of [`${INST}:sentinel-holder`, '', 'sentinel-value']) {
+      const err = thrown(() => loadApiConfig({ ...base, [KEY]: value }));
+      expect(err.invalid.join(' '), value).toContain(`${KEY}: must not be set when ${setting}`);
+      expect(err.message).not.toContain('sentinel');
+      expect(err.message).not.toContain(INST);
+    }
+    expect(thrown(() => loadApiConfig({ ...base, MARKET: 'XX', [KEY]: `${INST}:sentinel-holder` })).invalid.join(' ')).toContain(`${KEY}: must not be set`);
+  });
+
+  it('a sandbox binding takes it', () => {
+    expect(loadApiConfig({ ...staging, CROWDED_BINDING: 'sandbox', [KEY]: `${INST}:holder` }).US_BANKING_SANDBOX_LINK).toEqual({ institutionId: INST, accountHolderId: 'holder' });
+  });
+});
+
 // T-1825: the events port's keys.
 describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
   const inHouse = { ...env, PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' };
