@@ -1501,7 +1501,7 @@ const flush = async () => {
  * A screen may close before the answer, and then hears nothing. Lost and garbled KEYS are left out, and a restart forgets what only
  * memory could show: the record on the device is all a new run has.
  */
-async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?: (recorded: ReadonlyMap<string, string>) => void) {
+async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?: (recorded: ReadonlyMap<string, string>, owed: string[]) => void) {
   const AMOUNTS = ['2500', '900'];
   const d = device();
   const locks = browserLocks();
@@ -1545,7 +1545,9 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
     const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: lock });
     /** Owed from before a restart, by members whose record this run has not read yet; `seen`: their payments at the restart. */
     const unread = new Map<string, { base: number; key: string; seen: number }>();
-    return { sends, session, close: handle.close, dead, owed, unread, pay, screen: 1, open: true, confirmed: new Set<string>() };
+    /** The member of each press that has not ended: the service is busy for them in this tab, and reads nothing. */
+    const out: string[] = [];
+    return { sends, session, close: handle.close, dead, owed, unread, pay, out, screen: 1, open: true, confirmed: new Set<string>() };
   };
   type Tab = ReturnType<typeof load>;
   // A phone has one screen stack: every step of either tab is its own.
@@ -1561,10 +1563,14 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
       if (d.items.get(`zuz.openSend.${who(t)}`) === was.key) t.owed.set(paid, { key: was.key, base: was.base + server.count(paid) - was.seen });
     }
   };
+  /** Where the service reads the signed-in member's record: at a press, when one ends, and at each `refresh`, unless busy. */
+  const reads = (t: Tab) => {
+    if (!t.out.includes(who(t))) known(t);
+  };
   /** As the layout does at the start of a run and at a sign-in. */
   const read = (t: Tab) => {
     t.sends.refresh();
-    known(t);
+    reads(t);
   };
   const all = (t: Tab, member: string) => [...t.owed.keys()].filter((p) => p.startsWith(member)).forEach((p) => t.owed.delete(p));
   /** The member reads an outcome or a list on this tab's screen. */
@@ -1585,7 +1591,9 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
   /** An open screen shows what the service keeps, and the member dismisses it. */
   const look = async (t: Tab) => {
     for (let i = 0; i < 6; i++) {
+      // A `refresh`, and so is what an acknowledgement ends with: the next turn's call here stands for that one.
       const k = kept(t.sends);
+      reads(t);
       if (!k) return;
       learn(t, who(t), k.outcome);
       await t.sends.acknowledge(k.id);
@@ -1596,7 +1604,12 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
     t.open = true;
     const member = who(t);
     const screen = t.screen;
-    void out(member).then((o) => {
+    const ends = out(member);
+    t.out.push(member);
+    void ends.then((o) => {
+      t.out.splice(t.out.indexOf(member), 1);
+      // The press ended with a `refresh`, for whoever is signed in now.
+      reads(t);
       // Told when it happens, whether or not anyone reads it. "No money left" is never said plainly on the web; on a phone it
       // must be true of what was pressed for.
       const unpaid = o.kind === 'sent' && UNPAID.has(o.send.state);
@@ -1624,7 +1637,7 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
     const t = 'tab' in s ? tabs[at]! : undefined;
     const before = server.waiting.length;
     // A press reads the signed-in member's record before it does anything.
-    if (s.do === 'send' || s.do === 'retry' || s.do === 'stop' || s.do === 'clear' || s.do === 'purse') known(t!);
+    if (s.do === 'send' || s.do === 'retry' || s.do === 'stop' || s.do === 'clear' || s.do === 'purse') reads(t!);
     if (s.do === 'send') press(t!, () => t!.sends.send(intent(AMOUNTS[s.intent]!), [...t!.confirmed]));
     if (s.do === 'retry') press(t!, () => t!.sends.retry());
     if (s.do === 'stop') press(t!, () => t!.sends.checkAndStop());
@@ -1692,7 +1705,10 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
     await look(last);
   }
   expect(['free', 'unreadable']).toContain(last.sends.refresh().state);
-  ended?.(server.recorded);
+  ended?.(
+    server.recorded,
+    tabs.flatMap((t) => [...t.owed.keys()]),
+  );
 }
 
 /** Orders of events that once broke the rule, each run as it is and as the start of a search around it. */
@@ -1781,6 +1797,32 @@ describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign
     let paid = false;
     await play([...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }], 'phone', (recorded) => (paid = recorded.has('purse-1')));
     expect(paid).toBe(true);
+  });
+
+  it('a record first read when a press ends is one this run knows of, and holds the purse though the store then fails (T-2067)', async () => {
+    let paid = true;
+    let owed: string[] = [];
+    await play(
+      [
+        ...ANOTHERS,
+        // This server lists every member's sends: the first press asks to confirm them, the second goes out.
+        { do: 'send', tab: 0, intent: 0, how: undefined, dismiss: false },
+        { do: 'send', tab: 0, intent: 0, how: undefined, dismiss: false },
+        { do: 'fault', fault: 'read', on: true },
+        SIGN_OTHER,
+        { do: 'fault', fault: 'read', on: false },
+        { do: 'deliver', how: 'answer' },
+        { do: 'fault', fault: 'read', on: true },
+        { do: 'purse', tab: 0, intent: 0, late: false },
+      ],
+      'web',
+      (recorded, o) => {
+        paid = recorded.has('purse-1');
+        owed = o;
+      },
+    );
+    expect(paid).toBe(false);
+    expect(owed).toContain(`${OTHER}:2500`);
   });
 
   it('on a phone, one tab and no look-first to lean on (T-2031)', { timeout: 240_000 }, async () => {
