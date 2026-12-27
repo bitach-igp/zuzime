@@ -1530,3 +1530,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2256](T-2256.md) | CRD | Ordering and activating a physical card wait out the 24-hour recovery hold (after T-2141; reviewer-money) | REQ-AUTH-003, REQ-CRD-009 | BUILT 2026-12-27 (#1672). |
 | [T-2257](T-2257.md) | WAL | Outside production, an existing bank account can be one institution's US account (after T-1902; reviewer-money) | REQ-INS-022 | BUILT 2026-12-27 (#1677). |
 | [T-2072](T-2072.md) | WAL | The live Crowded sandbox tests get time to finish (test only) | REQ-WAL-002 | phase 1 · CODED 2026-12-27; the review is owed. |
+| [T-2258](T-2258.md) | SETUP | Staging can name the one institution whose US account is an existing account (after T-2257; reviewer-money; draft until plan read) | REQ-INS-022 | BUILT 2026-12-27 (#1678). |

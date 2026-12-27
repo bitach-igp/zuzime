@@ -1830,3 +1830,146 @@ run "staging_refuses_more_than_twenty_per_diem_test_enrolments" {
 
   expect_failures = [var.perdiem_test_enrolments]
 }
+
+# T-2258: the one institution whose US account is an existing account at the bank is a staging setting. The default is null and passes no
+# key at all; envs/prod has no such variable (apps/api/src/infra-contract.test.ts).
+run "staging_passes_no_us_banking_sandbox_link_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets = ["il", "us"]
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for k, m in svc : !contains(keys(m.environment), "US_BANKING_SANDBOX_LINK")])])
+    error_message = "T-2258: with no link named no service is given the key"
+  }
+}
+
+run "staging_passes_the_us_banking_sandbox_link_to_the_api_only" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets                 = ["il", "us"]
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001:made-up_Holder-1"
+  }
+
+  assert {
+    condition     = toset(keys(module.api)) == toset(["il", "us"]) && alltrue([for k, m in module.api : m.environment["US_BANKING_SANDBOX_LINK"] == "00000000-0000-7000-8000-000000000001:made-up_Holder-1"])
+    error_message = "T-2258: every staging api container gets the link as it is written"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.worker, module.jit] : alltrue([for k, m in svc : !contains(keys(m.environment), "US_BANKING_SANDBOX_LINK")])])
+    error_message = "T-2258: the worker and the authorisation service are not given the key"
+  }
+}
+
+run "staging_accepts_a_us_banking_sandbox_link_with_a_64_character_holder" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+
+  assert {
+    condition     = module.api["il"].environment["US_BANKING_SANDBOX_LINK"] == "00000000-0000-7000-8000-000000000001:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    error_message = "T-2258: a holder id of 64 characters is within the form the config accepts"
+  }
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_without_a_holder" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_with_an_empty_holder" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001:"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_with_an_upper_case_institution" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "0000000A-0000-7000-8000-000000000001:made-up"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_with_a_second_colon" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001:made:up"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_with_a_65_character_holder" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "00000000-0000-7000-8000-000000000001:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
+
+run "staging_refuses_a_us_banking_sandbox_link_with_text_before_the_institution" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    us_banking_sandbox_link = "x00000000-0000-7000-8000-000000000001:made-up"
+  }
+
+  expect_failures = [var.us_banking_sandbox_link]
+}
