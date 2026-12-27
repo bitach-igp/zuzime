@@ -16,7 +16,9 @@
 //   6. the owner details (T-0738's reader): none is 422 `detailsRequired`; `ownerEligible`, when given (T-1902), then answers as step 5 does.
 // Then ONE port call under `perdiem-account:{enrolmentId}`. A frozen or closed answer is FEATURE_OFF naming the status and writes no refs. An
 // `owner_rejected` answer writes the owner ref only and opens ONE `perdiem_owner_rejected` case (the enrolment id, nothing personal); the
-// close-and-reissue (R5) waits on Q63/Q74 and is not built here. Vendor ids live only in ops.external_ref. The refs are the service's answer,
+// close-and-reissue (R5) waits on Q63/Q74 and is not built here.
+// T-2070: an answer is reported only with its refs stored for THIS enrolment. A ref that cannot be (it is another enrolment's) rolls (B) back, both
+// refs together, answers 409 and opens the `per_diem_open_unconfirmed` case; an answered account also writes `perdiem_open_bank_answered`. Vendor ids live only in ops.external_ref. The refs are the service's answer,
 // never an HTTP response body. Nothing here logs, and no error or case payload carries a name, mobile or email.
 // The owner reader and `homeOf` run inside the lock: the reader reads through its own connection, so it must not need the locked row.
 //
@@ -44,7 +46,7 @@ import { isMemberAccountPort, MemberAccountError, type MemberAccountStatus, type
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
-import { linkRef, refOf } from '../ops/external-ref.ts';
+import { linkRef, refOf, type RefLink } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { reopenableCase } from './load-cases.ts';
 import { noneClosed } from './member-closed.ts';
@@ -60,7 +62,7 @@ export const PERDIEM_OPEN_OUTCOME = 'perdiem_open_outcome';
 /** `refused` is written by `open` after a definite refusal on a first call; `absent` only by T-1338's staff resolution. */
 /** Written by (A), under the `org.member` lock, when a run is a replay of its seq: from then on no refusal under that seq is definite, whichever run gets it. */
 export const PERDIEM_OPEN_REPLAY = 'perdiem_open_replay';
-/** Written when the bank answered a frozen or closed account that no ref records (value `frozen` or `closed`). Not an outcome: the attempt stays unresolved; T-1338 must refuse `absent` against it. */
+/** Written when the bank answered an account that no ref records (value `frozen`, `closed`, or `unstored`: its refs could not be stored, T-2070). Not an outcome: the attempt stays unresolved; T-1338 must refuse `absent` against it. */
 export const PERDIEM_OPEN_BANK_ANSWERED = 'perdiem_open_bank_answered';
 export const OPEN_OUTCOMES = ['refused', 'absent'] as const;
 /**
@@ -119,6 +121,22 @@ export async function perDiemAccountOf(db: SqlClient, enrolmentId: string, provi
 }
 
 const NO_HOME = 'Per-diem accounts are not available for this institution';
+const OPEN_CONFLICT = 'A per-diem account could not be opened for these details';
+
+/** T-2070: thrown inside (B), so the transaction rolls back every ref of the answer. */
+class RefNotStored extends DomainError {
+  readonly accountAnswered: boolean;
+  constructor(accountAnswered: boolean) {
+    super('IDEMPOTENCY_CONFLICT', OPEN_CONFLICT);
+    this.accountAnswered = accountAnswered;
+  }
+}
+
+/** Returns only when the ref is stored for this enrolment: written now, or already there with the same id. */
+async function storeRef(tx: SqlClient, link: RefLink, accountAnswered: boolean): Promise<void> {
+  if (!(await linkRef(tx, link)) && (await refOf(tx, link.entityType, link.entityId, link.provider)) !== link.externalId) throw new RefNotStored(accountAnswered);
+}
+
 const notEligible = (): DomainError => new DomainError('VALIDATION_FAILED', 'This member cannot have a per-diem account', { eligibilityRequired: true });
 
 export class MemberAccountService {
@@ -146,7 +164,7 @@ export class MemberAccountService {
       }
       return out.value;
     }
-    throw new DomainError('IDEMPOTENCY_CONFLICT', 'A per-diem account could not be opened for these details');
+    throw new DomainError('IDEMPOTENCY_CONFLICT', OPEN_CONFLICT);
   }
 
   /** The time the window is judged by: the live clock when there is one (never earlier than the request's `now`). */
@@ -239,7 +257,7 @@ export class MemberAccountService {
         }
 
         if (opened.status === 'owner_rejected') {
-          await linkRef(tx, { entityType: PERDIEM_OWNER_REF, entityId: enrolmentId, provider, externalId: opened.ownerRef });
+          await storeRef(tx, { entityType: PERDIEM_OWNER_REF, entityId: enrolmentId, provider, externalId: opened.ownerRef }, false);
           // Rule (T-1338): never write, under `org.member`, a case kind whose decision takes `org.member`. `decide` takes it only for `per_diem_open_unconfirmed`; this kind's decision locks its own case row alone.
           await reopenableCase(tx, { kind: OWNER_REJECTED_CASE, dedupeKey: ownerRejectedCaseKey(enrolmentId), severity: 'medium', payload: { enrolmentId }, now });
           return { kind: 'done', value: { ownerRef: opened.ownerRef, status: 'owner_rejected', created: true } };
@@ -249,14 +267,24 @@ export class MemberAccountService {
           await putMarker(tx, { kind: PERDIEM_OPEN_BANK_ANSWERED, subjectId: enrolmentId, seq, value: opened.status });
           return { kind: 'answered', status: opened.status };
         }
-        await linkRef(tx, { entityType: PERDIEM_OWNER_REF, entityId: enrolmentId, provider, externalId: opened.ownerRef });
-        await linkRef(tx, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolmentId, provider, externalId: opened.accountRef });
+        await storeRef(tx, { entityType: PERDIEM_OWNER_REF, entityId: enrolmentId, provider, externalId: opened.ownerRef }, true);
+        await storeRef(tx, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolmentId, provider, externalId: opened.accountRef }, true);
         return { kind: 'done', value: { ownerRef: opened.ownerRef, accountRef: opened.accountRef, status: opened.status, created: true } };
       });
     } catch (e) {
       // The transaction has rolled back and no lock is held. A crash inside it that no port error or answer explains writes nothing (the closure opens the case).
-      if (unconfirmed.error !== undefined) await this.openUnconfirmedCase(enrolmentId, seq, now);
+      if (e instanceof RefNotStored && e.accountAnswered) await this.recordUnstoredAnswer(enrolmentId, seq);
+      if (unconfirmed.error !== undefined || e instanceof RefNotStored) await this.openUnconfirmedCase(enrolmentId, seq, now);
       throw e;
+    }
+  }
+
+  /** T-2070: written after the rollback, best effort. No decision can end the attempt before it has aged by `OPEN_SETTLE_MS`. */
+  private async recordUnstoredAnswer(enrolmentId: string, seq: number): Promise<void> {
+    try {
+      await putMarker(this.d.db, { kind: PERDIEM_OPEN_BANK_ANSWERED, subjectId: enrolmentId, seq, value: 'unstored' });
+    } catch {
+      // Best effort by design: the attempt stays unresolved either way.
     }
   }
 
@@ -379,7 +407,7 @@ function mapPortError(e: unknown): unknown {
   switch (e.code) {
     case 'DUPLICATE_MOBILE':
     case 'IDEMPOTENCY_CONFLICT':
-      return new DomainError('IDEMPOTENCY_CONFLICT', 'A per-diem account could not be opened for these details');
+      return new DomainError('IDEMPOTENCY_CONFLICT', OPEN_CONFLICT);
     case 'PROVIDER_UNAVAILABLE':
       return new DomainError('PROVIDER_UNAVAILABLE', 'Per-diem accounts are unavailable right now. Please try again later.');
     case 'VALIDATION_FAILED':
