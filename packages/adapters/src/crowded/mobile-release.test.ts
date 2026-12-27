@@ -40,6 +40,23 @@ const refuse422: Hook = async (m, u, send) => (m === 'POST' && u.endsWith('/cont
 const down: Hook = async () => new Response('{"message":"down"}', { status: 503 });
 const listsNobody: Hook = async (m, u, send) => (m === 'GET' && u.includes('/contacts?') ? new Response('{"data":[],"meta":{}}', { status: 200 }) : send());
 
+/** The vendor's contact, read by its id, carries this first name instead of the one sent. */
+const readsBack = (firstName: string): Hook => async (m, u, send) => {
+  const res = await send();
+  if (m !== 'GET' || !/\/contacts\/\d+$/.test(u)) return res;
+  const body = (await res.json()) as { data: Record<string, unknown> };
+  return new Response(JSON.stringify({ ...body, data: { ...body.data, firstName } }), { status: res.status });
+};
+/** The first contact search lists nobody; later ones ask the vendor. */
+function missesFirstSearch(): Hook {
+  let missed = false;
+  return async (m, u, send) => {
+    if (missed || m !== 'GET' || !u.includes('/contacts?')) return send();
+    missed = true;
+    return listsNobody(m, u, send);
+  };
+}
+
 /** Holds the contact create, before the vendor gets it or before its answer comes back, until `go`. */
 function hold(when: 'request' | 'answer') {
   let go!: () => void;
@@ -191,6 +208,47 @@ describe.each(['wallet', 'perdiem'] as const)('releasing a claimed mobile, %s ac
     const settled = await Promise.allSettled([w.make().open('b', M1), w.make().open('c', M1)]);
     expect(settled.map((s) => s.status).sort()).toEqual(['fulfilled', 'rejected']);
     expect(settled.find((s) => s.status === 'rejected')).toMatchObject({ reason: TAKEN });
+    expect(w.fake.count('contacts')).toBe(1);
+  });
+
+  it('R9 a contact this call created is the caller\'s: its details are not compared (T-2068)', async () => {
+    const w = world(kind);
+    await w.refused();
+    await w.make().release('a', M1);
+    await expect(w.make(readsBack('Sarah ')).open('b', M1)).resolves.toMatchObject({ status: 'open' });
+    expect(w.fake.count('contacts')).toBe(1);
+  });
+
+  it('R10 a contact adopted after a failed entry is still compared (T-2068)', async () => {
+    const w = world(kind);
+    const slow = hold('answer');
+    const former = w.make(slow.hook).open('a', M1);
+    await slow.held;
+    await w.make(listsNobody).release('a', M1);
+    // The first search misses the contact, so this call sends a create, gets a failed entry with no id and finds the contact again.
+    await expect(w.make(missesFirstSearch()).open('b', M1)).rejects.toMatchObject(TAKEN);
+    slow.go();
+    await expect(former).resolves.toMatchObject({ status: 'open' });
+    expect(w.fake.count('contacts')).toBe(1);
+  });
+
+  it('R11 a failed entry that carries an id is compared, and another caller is refused (T-2068)', async () => {
+    const w = world(kind);
+    const slow = hold('answer');
+    const former = w.make(slow.hook).open('a', M1);
+    await slow.held;
+    await w.make(listsNobody).release('a', M1);
+    const miss = missesFirstSearch();
+    const failedWithId: Hook = async (m, u, send) => {
+      if (m !== 'POST' || !u.endsWith('/contacts')) return miss(m, u, send);
+      const res = await send();
+      const body = (await res.json()) as { data: Record<string, unknown>[] };
+      expect(body.data[0]).toMatchObject({ status: 'Failed' });
+      return new Response(JSON.stringify({ ...body, data: [{ ...body.data[0], id: w.fake.contactId(M1) }] }), { status: res.status });
+    };
+    await expect(w.make(failedWithId).open('b', M1)).rejects.toMatchObject(TAKEN);
+    slow.go();
+    await expect(former).resolves.toMatchObject({ status: 'open' });
     expect(w.fake.count('contacts')).toBe(1);
   });
 });

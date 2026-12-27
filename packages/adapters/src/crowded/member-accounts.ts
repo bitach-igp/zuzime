@@ -126,9 +126,9 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
     if (!binding) {
       // The mobile is claimed BEFORE any request, and read back: the first party to write it keeps it (T-2050), until staff release it.
       if ((await claimMobile(this.ledger, mobileK, v.partyId)) !== v.partyId) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
-      const contactId = await this.call(() => findOrCreateContact(this.scope, v), { refusal: true });
-      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's.
-      if ((await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(this.scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      const { id: contactId, created } = await this.call(() => findOrCreateContact(this.scope, v), { refusal: true });
+      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's. One this call created is the caller's (T-2068).
+      if (!created && (await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(this.scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       if (!(await ownContact(this.ledger, this.contactKey(contactId), v.partyId))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       binding = { contactId };
       await this.ledger.put(partyK, { body: dataMac, result: binding });
