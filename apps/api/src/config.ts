@@ -76,6 +76,16 @@ const perDiemTestEnrolments = z.string().transform((raw, ctx): readonly string[]
   return z.NEVER;
 });
 
+const SANDBOX_LINK = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([A-Za-z0-9_-]{1,64})$/;
+
+/** T-2257: `<institution id>:<account holder id at the bank>`. The message never quotes the value. */
+const usBankingSandboxLink = z.string().transform((raw, ctx): { institutionId: string; accountHolderId: string } => {
+  const m = SANDBOX_LINK.exec(raw);
+  if (m) return { institutionId: m[1]!, accountHolderId: m[2]! };
+  ctx.addIssue({ code: 'custom', message: 'must be <lower-case institution uuid>:<account holder id of 1 to 64 letters, digits, _ or ->' });
+  return z.NEVER;
+});
+
 /** A bare lower-case host name (T-1453): no scheme, path, port, wildcard or credentials. */
 const REDIRECT_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
 
@@ -950,6 +960,8 @@ export const apiConfigSchema = defineConfig({
     .string()
     .regex(/^sha-[0-9a-f]{12}$/, 'must be a release tag: sha- and 12 lowercase hex characters')
     .optional(),
+  /** T-2257: outside production, the one institution whose US account is an existing account at the bank. Unset or empty: none. Refused in production or with a live binding (`load`). */
+  US_BANKING_SANDBOX_LINK: usBankingSandboxLink.optional(),
 }).superRefine(processRules);
 export const workerConfigSchema = defineConfig(shared).superRefine(processRules);
 
@@ -977,21 +989,22 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
   return missing;
 };
 
-/**
- * T-1902: production and a live bank binding take no test enrolments. Read from the raw env, because `loadConfig` drops an empty string and
- * the key is refused even when present and empty.
- */
-const testEnrolmentProblems = (env: Record<string, string | undefined>): string[] => {
-  if (env['PERDIEM_TEST_ENROLMENTS'] === undefined) return [];
-  return [
-    ...(env['APP_ENV'] === 'prod' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when APP_ENV=prod'] : []),
-    ...(env['CROWDED_BINDING'] === 'live' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when CROWDED_BINDING=live'] : []),
-  ];
-};
+/** The test settings of a sandbox: per-diem test enrolments (T-1902) and the existing US account of one institution (T-2257). */
+const SANDBOX_ONLY_KEYS = ['PERDIEM_TEST_ENROLMENTS', 'US_BANKING_SANDBOX_LINK'] as const;
 
-/** `loadConfig`, plus the raw-env checks (provider credential sets, test enrolments) reported alongside any other problem rather than behind it. */
+/**
+ * Production and a live bank binding take none of `SANDBOX_ONLY_KEYS`. Read from the raw env, because `loadConfig` drops an empty string and
+ * a key is refused even when present and empty.
+ */
+const sandboxOnlyProblems = (env: Record<string, string | undefined>): string[] =>
+  SANDBOX_ONLY_KEYS.filter((k) => env[k] !== undefined).flatMap((k) => [
+    ...(env['APP_ENV'] === 'prod' ? [`${k}: must not be set when APP_ENV=prod`] : []),
+    ...(env['CROWDED_BINDING'] === 'live' ? [`${k}: must not be set when CROWDED_BINDING=live`] : []),
+  ]);
+
+/** `loadConfig`, plus the raw-env checks (provider credential sets, sandbox-only keys) reported alongside any other problem rather than behind it. */
 const load = <S extends Parameters<typeof loadConfig>[0]>(schema: S, env: Record<string, string | undefined>): Config<S> => {
-  const refused = testEnrolmentProblems(env);
+  const refused = sandboxOnlyProblems(env);
   let config: Config<S>;
   try {
     config = loadConfig(schema, env);
