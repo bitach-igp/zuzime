@@ -16,8 +16,11 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
+import { linkRef } from '../ops/external-ref.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { decideKyb } from '../test-institution.ts';
 import { staffFor, type TestStaff } from '../test-staff.ts';
+import { OPEN_SETTLE_MS, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_ATTEMPT, PERDIEM_OPEN_OUTCOME, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
 import { mobileReleaseHandlers } from './mobile-release.ts';
 
 const NOW = new Date('2026-12-15T09:00:00Z');
@@ -292,6 +295,81 @@ describe('POST /admin/mobile-releases (T-2052)', () => {
     } finally {
       for (const s of [...spies, ...out]) s.mockRestore();
     }
+  });
+});
+
+describe('a release waits until an earlier open has settled (T-2069)', () => {
+  /** An open attempt of the enrolment, written `ago` milliseconds before the request. */
+  const attempt = (enrolmentId: string, seq: number, ago: number) =>
+    db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, created_at) values ($1, $2, $3, 'attempt', $4)`, [PERDIEM_OPEN_ATTEMPT, enrolmentId, seq, new Date(NOW.getTime() - ago)]);
+  const refused = (enrolmentId: string, seq: number) => putMarker(db, { kind: PERDIEM_OPEN_OUTCOME, subjectId: enrolmentId, seq, value: 'refused' });
+  const release = (enrolmentId: string) => post({ enrolmentId, mobile: MOBILE, reason: 'refused open' });
+  const actions = async (subject: string) => (await audit(subject)).map((e) => e.action);
+  const reasonOf = (r: { body?: unknown }) => (r.body as { reason?: string }).reason;
+
+  it('B1 an attempt with no outcome, a minute old: 409, the port is not asked, and the refusal is audited', async () => {
+    const id = await enrolment(INST);
+    await attempt(id, 1, 60_000);
+    const r = await release(id);
+    expect([...answerOf(r), reasonOf(r)]).toEqual([409, 'IDEMPOTENCY_CONFLICT', 'open_settling']);
+    expect(asked).toEqual([]);
+    expect(await actions(id)).toEqual(['mobile.release_requested', 'mobile.release_refused']);
+    expect(await wholeAudit()).not.toContain(DIGITS);
+  });
+
+  it('B2 the wait ends when the attempt is as old as the settle time, not before', async () => {
+    const id = await enrolment(INST);
+    await attempt(id, 1, OPEN_SETTLE_MS - 1);
+    expect((await release(id)).status).toBe(409);
+    const settled = await enrolment(INST);
+    await attempt(settled, 1, OPEN_SETTLE_MS);
+    expect((await release(settled)).body).toEqual({ released: true });
+    expect(asked).toHaveLength(1);
+  });
+
+  it('B3 a refused attempt is over: released at once', async () => {
+    const id = await enrolment(INST);
+    await attempt(id, 1, 1_000);
+    await refused(id, 1);
+    expect((await release(id)).body).toEqual({ released: true });
+    expect(await actions(id)).toEqual(['mobile.release_requested', 'mobile.released']);
+  });
+
+  it('B4 stored refs do not end the wait for a recent attempt with no outcome', async () => {
+    const id = await enrolment(INST);
+    await attempt(id, 1, 60_000);
+    for (const entityType of [PERDIEM_OWNER_REF, PERDIEM_ACCOUNT_REF]) await linkRef(db, { entityType, entityId: id, provider: PROVIDER, externalId: `${entityType}-${id}` });
+    expect((await release(id)).status).toBe(409);
+    expect(asked).toEqual([]);
+  });
+
+  it('B5 every attempt with no outcome counts, not only the latest one', async () => {
+    const id = await enrolment(INST);
+    await attempt(id, 1, 60_000);
+    await attempt(id, 2, 30_000);
+    await refused(id, 2);
+    expect((await release(id)).status).toBe(409);
+    expect(asked).toEqual([]);
+  });
+
+  it('B6 a refusal keeps the note that an earlier release has no recorded outcome', async () => {
+    const id = await enrolment(INST);
+    answer = async () => Promise.reject(new MemberAccountError('PROVIDER_UNAVAILABLE', 'down'));
+    expect((await release(id)).status).toBe(503);
+    await attempt(id, 1, 60_000);
+    for (let i = 0; i < 2; i += 1) expect((await release(id)).status).toBe(409);
+    await refused(id, 1);
+    answer = async () => ({ released: false });
+    expect((await release(id)).body).toEqual({ released: false });
+    expect((await audit(id)).map((e) => [e.action, e.payload['earlierOutcomeUnrecorded']])).toEqual([
+      ['mobile.release_requested', undefined],
+      ['mobile.release_requested', undefined],
+      ['mobile.release_refused', true],
+      ['mobile.release_requested', undefined],
+      ['mobile.release_refused', true],
+      ['mobile.release_requested', undefined],
+      ['mobile.release_nothing_held', true],
+    ]);
   });
 });
 

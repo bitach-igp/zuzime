@@ -2,6 +2,10 @@
 // for a party (the `funding` binding) or an enrolment (the `member-account` binding, in the institution's home). The adapter alone decides
 // what may be released; nothing here refuses a holder it would allow. `STAFF_STEP_UP_OPS` asks for the step-up.
 //
+// A release for an enrolment waits until an earlier open has settled (T-2069). In one transaction it takes the `org.member` row, which `open`
+// holds across its provider call, `for update nowait`, and keeps it across the port's release. A held row, or an attempt with no outcome
+// younger than `OPEN_SETTLE_MS` (stored refs or not), is 409: the port is not asked and `mobile.release_refused` follows the request's entry.
+//
 // The mobile is passed to the port and nowhere else: not to the audit, a log line or an answer. A reason that looks like it carries a
 // number is refused. The port's own error text is never passed on.
 //
@@ -12,8 +16,9 @@
 import { DomainError, isUuidShape } from '@zuz/domain';
 import { FundingAccountError, MemberAccountError, type FundingAccountPort, type MemberAccountPort, type ReleaseMobileResult } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import { allowBankCall, type Database, type SqlClient } from '../db.ts';
 import { ok, route, type Handler, type HttpRequest } from '../http.ts';
+import { newestOpenAttemptWithoutOutcomeAt, OPEN_SETTLE_MS } from '../wallet/member-accounts.ts';
 import { requireStaff } from './staff-token.ts';
 
 const ROLES = ['ops', 'admin'] as const;
@@ -28,6 +33,8 @@ const PHONE_LIKE = /\d(?:[\s().\-/\p{Pd}\p{Cf}\u2212]*\d){8,}/u;
 const DATE_TIME =
   /(?<!\d[\s().\-/]*)(?:20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|(?:0?[1-9]|[12]\d|3[01])([./])(?:0?[1-9]|1[0-2])\1(?:20)?\d\d)(?:T|,? )(?:2[0-3]|[01]?\d):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?Z?(?![\s().\-/]*\d)/g;
 const MAX_REASON = 500;
+/** Postgres SQLSTATE lock_not_available, raised by `for update nowait`. */
+const LOCK_NOT_AVAILABLE = '55P03';
 
 export interface MobileReleaseDeps {
   db: Database;
@@ -57,6 +64,25 @@ function digitValue(digit: string): string {
 }
 
 const off = (): DomainError => new DomainError('FEATURE_OFF', 'Releasing a mobile is not available');
+
+/** A release that an earlier open holds back; the port was not asked. */
+class OpenNotSettled extends DomainError {
+  constructor(message: string, reason: 'open_in_progress' | 'open_settling') {
+    super('IDEMPOTENCY_CONFLICT', message, { reason });
+  }
+}
+
+/** Refuses while an open of the enrolment is in flight or may still be settling. The row lock it takes is held until the transaction ends. */
+async function requireOpensSettled(tx: SqlClient, enrolmentId: string, now: Date): Promise<void> {
+  try {
+    await tx.query('select 1 from org.member where id = $1 for update nowait', [enrolmentId]);
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === LOCK_NOT_AVAILABLE) throw new OpenNotSettled('A call for this per-diem is in flight; try again shortly', 'open_in_progress');
+    throw e;
+  }
+  const at = await newestOpenAttemptWithoutOutcomeAt(tx, enrolmentId);
+  if (at && now.getTime() - at.getTime() < OPEN_SETTLE_MS) throw new OpenNotSettled('An open of this per-diem may still be settling; try again after a few minutes', 'open_settling');
+}
 
 /** Messages here are fixed: none repeats a value or a field name from the request. */
 function parse(body: unknown): Input {
@@ -98,7 +124,7 @@ function mapPortError(e: unknown): unknown {
 
 export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Handler> {
   /** The port call for this target, checked for availability before anything is written. */
-  const prepare = async ({ target, id, mobile }: Input): Promise<() => Promise<ReleaseMobileResult>> => {
+  const prepare = async ({ target, id, mobile }: Input, now: Date): Promise<() => Promise<ReleaseMobileResult>> => {
     if (target === 'party') {
       const port = d.partyPort;
       if (!releases<FundingAccountPort>(port)) throw off();
@@ -111,26 +137,34 @@ export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Hand
     if (!member) throw new DomainError('NOT_FOUND', 'Enrolment not found');
     const homeRef = await d.homeOf(member.institution_id);
     if (!homeRef) throw off();
-    return () => port.releaseMobile({ subjectId: id, homeRef, mobile });
+    return () =>
+      d.db.transaction(async (tx) => {
+        await allowBankCall(tx);
+        await requireOpensSettled(tx, id, now);
+        return port.releaseMobile({ subjectId: id, homeRef, mobile });
+      });
   };
 
   return {
     releaseAdminMobile: route(async (req: HttpRequest) => {
       const p = requireStaff(req, ...ROLES);
       const input = parse(req.body);
-      const release = await prepare(input);
+      const release = await prepare(input, req.now);
       const actorRole = ROLES.find((r) => p.roles.includes(r))!;
       const entry = { actorId: p.partyId, actorRole, subject: input.id, reason: input.reason, payload: { target: input.target } };
-      const before = (await d.db.query<{ action: string }>(`select action from audit.entry where subject = $1 and action like 'mobile.%' order by seq desc limit 1`, [input.id])).rows[0];
+      const before = (await d.db.query<{ action: string; payload: Record<string, unknown> }>(`select action, payload from audit.entry where subject = $1 and action like 'mobile.%' order by seq desc limit 1`, [input.id])).rows[0];
+      // An earlier release has no recorded outcome. A refusal carries that forward: it says nothing about the earlier call.
+      const pending = before?.action === 'mobile.release_requested' || before?.payload['earlierOutcomeUnrecorded'] === true && before.action === 'mobile.release_refused';
+      const note = (unrecorded: boolean) => ({ ...entry.payload, ...(unrecorded ? { earlierOutcomeUnrecorded: true } : {}) });
       await d.audit.record({ ...entry, action: 'mobile.release_requested' }, req.now);
       let result: ReleaseMobileResult;
       try {
         result = await release();
       } catch (e) {
+        if (e instanceof OpenNotSettled) await d.audit.record({ ...entry, action: 'mobile.release_refused', payload: note(pending) }, req.now);
         throw mapPortError(e);
       }
-      const unrecorded = !result.released && before?.action === 'mobile.release_requested';
-      await d.audit.record({ ...entry, action: result.released ? 'mobile.released' : 'mobile.release_nothing_held', payload: { ...entry.payload, ...(unrecorded ? { earlierOutcomeUnrecorded: true } : {}) } }, req.now);
+      await d.audit.record({ ...entry, action: result.released ? 'mobile.released' : 'mobile.release_nothing_held', payload: note(!result.released && pending) }, req.now);
       return ok({ released: result.released });
     }),
   };

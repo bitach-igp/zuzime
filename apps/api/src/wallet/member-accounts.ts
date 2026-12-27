@@ -356,6 +356,18 @@ export async function unresolvedOpenAttempts(db: Pick<SqlClient, 'query'>, enrol
   return r.rows.map((x) => x.seq);
 }
 
+/** When the newest attempt with no outcome marker was written, stored refs or not (T-2069: a release waits for it to settle), or `undefined`. */
+export async function newestOpenAttemptWithoutOutcomeAt(db: Pick<SqlClient, 'query'>, enrolmentId: string): Promise<Date | undefined> {
+  const r = await db.query<{ at: string | Date | null }>(
+    `select max(a.created_at) as at from ops.workflow_marker a
+      where a.kind = $2 and a.subject_id = $1
+        and not exists (select 1 from ops.workflow_marker o where o.kind = $3 and o.subject_id = a.subject_id and o.seq = a.seq)`,
+    [enrolmentId, PERDIEM_OPEN_ATTEMPT, PERDIEM_OPEN_OUTCOME],
+  );
+  const at = r.rows[0]?.at;
+  return at ? new Date(at) : undefined;
+}
+
 /** The newest unresolved attempt seq (the one a replay targets), or `undefined` when none is unresolved. */
 export async function unresolvedOpenAttempt(db: Pick<SqlClient, 'query'>, enrolmentId: string): Promise<number | undefined> {
   return (await unresolvedOpenAttempts(db, enrolmentId)).pop();
