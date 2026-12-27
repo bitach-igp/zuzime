@@ -7689,9 +7689,11 @@ paths:
         be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so,
         and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
         (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
-        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is
-        asked, and its 200 answer after, both without the mobile. The audit holds an entry for each request that reaches the
-        binding and one for each 200 answer. A `reason` that contains a phone number
+        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). For an enrolment, a release waits until an earlier
+        open has settled (T-2069): while a per-diem open holds the enrolment (reason `open_in_progress`), or one with no recorded
+        outcome started less than 375 seconds ago (reason `open_settling`), it answers IDEMPOTENCY_CONFLICT (409) and the binding is
+        not asked. A request is audited before the provider binding is asked, and its 200 answer or its wait refusal after, all
+        without the mobile. A `reason` that contains a phone number
         is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/StepUp" }]
