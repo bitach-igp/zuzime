@@ -78,14 +78,14 @@ export async function callCrowded<T>(errors: ContactErrors, fn: () => Promise<T>
 
 /**
  * The contact for this mobile: one the vendor already holds (exact mobile match), else a new one. `created` is true only when this
- * call's create answered the id (T-2068).
+ * call's create answered the id in an entry not marked Failed (T-2068).
  */
 export async function findOrCreateContact(s: ContactScope, v: ContactDetails): Promise<{ id: string; created: boolean }> {
   const found = await findContact(s, v.mobile);
   if (found) return { id: found, created: false };
   const r = await s.client.post(chapterPath(s.chapterId, 'contacts'), [{ firstName: v.firstName, lastName: v.lastName, mobile: v.mobile, email: v.email, ...(v.dateOfBirth ? { dateOfBirth: v.dateOfBirth } : {}) }]);
   const entry = Array.isArray(r.data) ? r.data[0] : undefined;
-  if (isRecord(entry) && entry['id'] !== undefined && entry['id'] !== null) return { id: str(entry['id']), created: true };
+  if (isRecord(entry) && entry['id'] !== undefined && entry['id'] !== null) return { id: str(entry['id']), created: low(entry['status']) !== 'failed' };
   // A Failed entry with no id is the vendor's duplicate-mobile answer (a create that raced ours): adopt the one it holds.
   const adopted = (await findContact(s, v.mobile)) ?? failWith(s, 'PROVIDER_UNAVAILABLE', 'The funding provider did not create the contact');
   return { id: adopted, created: false };

@@ -231,4 +231,24 @@ describe.each(['wallet', 'perdiem'] as const)('releasing a claimed mobile, %s ac
     await expect(former).resolves.toMatchObject({ status: 'open' });
     expect(w.fake.count('contacts')).toBe(1);
   });
+
+  it('R11 a failed entry that carries an id is compared, and another caller is refused (T-2068)', async () => {
+    const w = world(kind);
+    const slow = hold('answer');
+    const former = w.make(slow.hook).open('a', M1);
+    await slow.held;
+    await w.make(listsNobody).release('a', M1);
+    const miss = missesFirstSearch();
+    const failedWithId: Hook = async (m, u, send) => {
+      if (m !== 'POST' || !u.endsWith('/contacts')) return miss(m, u, send);
+      const res = await send();
+      const body = (await res.json()) as { data: Record<string, unknown>[] };
+      expect(body.data[0]).toMatchObject({ status: 'Failed' });
+      return new Response(JSON.stringify({ ...body, data: [{ ...body.data[0], id: w.fake.contactId(M1) }] }), { status: res.status });
+    };
+    await expect(w.make(failedWithId).open('b', M1)).rejects.toMatchObject(TAKEN);
+    slow.go();
+    await expect(former).resolves.toMatchObject({ status: 'open' });
+    expect(w.fake.count('contacts')).toBe(1);
+  });
 });
