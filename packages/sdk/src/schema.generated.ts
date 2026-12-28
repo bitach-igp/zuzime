@@ -4219,7 +4219,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key answers the page of the same load while it is pending, and its address can differ from one answer to the next, so open the latest. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -5146,6 +5146,26 @@ export interface paths {
          * @description REQ-PAY-004 (T-1109). Bearer, a caller with T1 approved, `p2p.enabled` and `phase1.requestLink`. The token travels in the body so it is never in a URL or a log. The link and the new payment request change in one transaction: of two claims at once exactly one wins. The request appears in the caller's inbox (GET /requests) and is paid with POST /requests/{id}/pay, the ordinary send (limits, new-pair hold, idempotency unchanged); it has its own 14 days from the claim. Moves no money. A link that is unknown, malformed, expired, used by someone else, cancelled or the caller's own answers one identical plain 404 NOT_FOUND with no detail. The same claimer claiming again gets the same request.
          */
         readonly post: operations["claimRequestLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/pay/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payment page of a hosted load, on our own address (public)
+         * @description REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+         */
+        readonly get: operations["viewPaymentPage"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -17671,6 +17691,37 @@ export interface operations {
                 };
             };
             readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly viewPaymentPage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The page */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
+            /** @description A page that says the payment page cannot be shown */
+            readonly default: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
         };
     };
     readonly listPayouts: {

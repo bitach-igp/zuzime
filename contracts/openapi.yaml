@@ -1917,8 +1917,8 @@ paths:
       description: >-
         REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key.
         `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address
-        (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page
-        while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with
+        (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key answers the page of the
+        same load while it is pending, and its address can differ from one answer to the next, so open the latest. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with
         `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same
         key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote;
         409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used
@@ -1962,6 +1962,31 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Load" }
         default: { $ref: "#/components/responses/Problem" }
+  /pay/{token}:
+    get:
+      operationId: viewPaymentPage
+      summary: The payment page of a hosted load, on our own address (public)
+      description: >-
+        REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API
+        for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own
+        page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load
+        is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own
+        Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while
+        `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The page
+          content:
+            text/html:
+              schema: { type: string }
+        default:
+          description: A page that says the payment page cannot be shown
+          content:
+            text/html:
+              schema: { type: string }
   /transfers:
     get:
       operationId: listSentTransfers

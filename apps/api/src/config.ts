@@ -88,6 +88,13 @@ const usBankingSandboxLink = z.string().transform((raw, ctx): { institutionId: s
 
 /** A bare lower-case host name (T-1453): no scheme, path, port, wildcard or credentials. */
 const REDIRECT_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const hostList = () =>
+  z.string().transform((raw, ctx): string[] => {
+    const hosts = raw.split(',');
+    if (hosts.every((h) => REDIRECT_HOST.test(h))) return hosts;
+    ctx.addIssue({ code: 'custom', message: 'must be a comma list of bare lower-case hosts: no scheme, path or wildcard, and no empty entry' });
+    return z.NEVER;
+  });
 
 /** A 32-byte key, standard base64. Decoding is strict: Node's base64 decoder skips junk, so re-encode and compare. */
 const key32 = () =>
@@ -585,15 +592,9 @@ const shared = {
   CROWDED_ACH_HOLD_DAYS: z.string().regex(/^[0-9]+$/, 'must be a whole number').transform(Number).pipe(z.number().int('must be a whole number').min(1, 'must be from 1 to 10').max(10, 'must be from 1 to 10')).optional(),
   /** T-1460: how long a hosted payment page lives, in minutes (15 to 10080). Optional and not in FUNDING_CROWDED_KEYS: unset means no `expiresAt`, so nothing expires. */
   CROWDED_PAGE_TTL_MINUTES: z.string().regex(/^[0-9]+$/, 'must be a whole number').transform(Number).pipe(z.number().int('must be a whole number').min(15, 'must be from 15 to 10080').max(10080, 'must be from 15 to 10080')).optional(),
-  CROWDED_REDIRECT_HOSTS: z
-    .string()
-    .transform((raw, ctx): string[] => {
-      const hosts = raw.split(',');
-      if (hosts.every((h) => REDIRECT_HOST.test(h))) return hosts;
-      ctx.addIssue({ code: 'custom', message: 'must be a comma list of bare lower-case hosts: no scheme, path or wildcard, and no empty entry' });
-      return z.NEVER;
-    })
-    .optional(),
+  CROWDED_REDIRECT_HOSTS: hostList().optional(),
+  /** T-2083: the vendor hosts whose payment page our own page (`/pay/{token}`) may frame. Optional and not in FUNDING_CROWDED_KEYS: unset, the vendor's page is opened in full. */
+  CROWDED_EMBED_HOSTS: hostList().optional(),
   STRIPE_API_KEY: secret().refine((k) => /^(sk|rk)_test_\S+$/.test(k.reveal()), 'must be a Stripe test-mode key (sk_test_ or rk_test_); live keys wait for the production guard (T-0043)').optional(),
   /** The endpoint signing secret and, during a rotation, the previous one, comma-separated. Both Stripe ports verify with it. */
   STRIPE_WEBHOOK_SECRET: secretPair().optional(),
@@ -854,8 +855,10 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
     if (hmac !== undefined && [c['CROWDED_MEMBER_HMAC_KEY'], c.PII_DATA_KEY, c.PII_INDEX_KEY].some((o) => (o as Secret | undefined)?.reveal() === hmac)) {
       ctx.addIssue({ code: 'custom', path: ['CROWDED_FUNDING_HMAC_KEY'], message: 'must differ from CROWDED_MEMBER_HMAC_KEY, PII_DATA_KEY and PII_INDEX_KEY' });
     }
+    const own = (c['CROWDED_REDIRECT_HOSTS'] ?? []) as readonly string[];
+    if (((c['CROWDED_EMBED_HOSTS'] ?? []) as readonly string[]).some((h) => own.includes(h))) ctx.addIssue({ code: 'custom', path: ['CROWDED_EMBED_HOSTS'], message: 'must name none of CROWDED_REDIRECT_HOSTS (a framed page of ours would not be sandboxed)' });
   } else {
-    for (const k of FUNDING_ONLY_KEYS) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
+    for (const k of [...FUNDING_ONLY_KEYS, 'CROWDED_EMBED_HOSTS']) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
   }
   // auth.social.enabled is both or neither (REQ-AUTH-004). The issue sits on a key that IS present, because loadConfig reports an absent
   // key by name only and drops its message.

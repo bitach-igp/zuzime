@@ -808,6 +808,80 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
   });
 });
 
+describe('the embeddable form of the payment page (T-2083, TST-WAL-002)', () => {
+  const HOST = 'pay.fake.invalid';
+  const embedOf = async (over: Partial<CrowdedFundingOptions>, page: (h: Harness) => void = (h) => void (h.fake.collectionPage = (id) => `collectintentuuid=${id}&a=b%20c`)) => {
+    const h = harness({ opts: over });
+    page(h);
+    const l = await start(h);
+    return { h, l, embed: l.action?.embedUrl };
+  };
+
+  it('is the collection page with /embedded after its path, its query as sent and our options, on a configured host', async () => {
+    const { h, l, embed } = await embedOf({ embedHosts: [HOST] });
+    const collection = /\/collections\/([^/]+)\/intents$/.exec(h.fake.calls.find((c) => c.method === 'POST' && c.path.endsWith('/intents'))!.path)![1]!;
+    const [address, options] = embed!.split('&options=');
+    expect(address).toBe(`https://${HOST}/collection/${collection}/embedded?collectintentuuid=${intentId(l.loadId)}&a=b%20c`);
+    expect(options).toMatch(/^[A-Za-z0-9%]+$/);
+    expect(JSON.parse(Buffer.from(decodeURIComponent(options!), 'base64').toString('utf8'))).toEqual({ showTitle: false, showPayButton: true, showACHButton: true, showCompletionPage: true });
+    // The full page is answered as before.
+    expect(l.action!.url).toBe(`https://${HOST}/collection/${collection}?collectintentuuid=${intentId(l.loadId)}&a=b%20c`);
+    expect((await h.adapter.getLoad(l.loadId)).action?.embedUrl).toBe(embed);
+  });
+
+  it('a page that already is the embeddable form is not embedded twice, and an options value it carries is replaced', async () => {
+    const { embed } = await embedOf({ embedHosts: [HOST] }, (h) => {
+      h.fake.collectionPage = (id) => `collectintentuuid=${id}&options=evil&%6Fptions=evil2#part`;
+    });
+    expect(embed).not.toContain('evil');
+    expect(embed).not.toContain('#');
+    expect(embed!.match(/options=/g)).toHaveLength(1);
+    const wrapped = harness({ opts: { embedHosts: [HOST] }, wrap: (f) => async (u, i) => {
+      const r = await f(u, i);
+      return new Response((await r.text()).replace(/(\/collection\/[^?"/]+)\?/g, '$1/embedded?'), { status: r.status, headers: r.headers });
+    } });
+    wrapped.fake.collectionPage = (id) => `collectintentuuid=${id}`;
+    expect((await start(wrapped)).action!.embedUrl!.match(/embedded/g)).toHaveLength(1);
+  });
+
+  it('is absent with no hosts configured, on another host, on a page of another shape and for another collection; the full page stays', async () => {
+    const shaped = (h: Harness) => void (h.fake.collectionPage = (id) => `collectintentuuid=${id}`);
+    const cases: [Partial<CrowdedFundingOptions>, (h: Harness) => void][] = [
+      [{}, shaped],
+      [{ embedHosts: ['collect.example'] }, shaped],
+      [{ embedHosts: ['fake.invalid'] }, shaped],
+      [{ embedHosts: [HOST] }, (h) => (shaped(h), void (h.fake.paymentUrlBase = `https://${HOST}:8443`))],
+      [{ embedHosts: [HOST] }, (h) => (shaped(h), void (h.fake.paymentUrlBase = `https://${HOST}.evil.example`))],
+      [{ embedHosts: [HOST] }, (h) => (shaped(h), void (h.fake.paymentUrlBase = `https://${HOST}/x`))],
+      [{ embedHosts: [HOST] }, () => undefined],
+    ];
+    for (const [opts, page] of cases) {
+      const { l, embed } = await embedOf(opts, page);
+      expect(embed, JSON.stringify(opts)).toBeUndefined();
+      expect(l.action?.url).toMatch(/^https:/);
+    }
+    const other = harness({ opts: { embedHosts: [HOST] }, wrap: (f) => async (u, i) => {
+      const r = await f(u, i);
+      return new Response((await r.text()).replace(/\/collection\/[^?"]+\?/g, '/collection/another?'), { status: r.status, headers: r.headers });
+    } });
+    shaped(other);
+    const l = await start(other);
+    expect(l.action).toMatchObject({ url: expect.stringContaining('/collection/another?') });
+    expect(l.action!.embedUrl).toBeUndefined();
+  });
+
+  it('a paid load has none, and the hosts are bare names, none of them one of ours', async () => {
+    const { h, l } = await embedOf({ embedHosts: [HOST] });
+    h.fake.payIntent(ref(h, l), 'card');
+    expect((await h.adapter.getLoad(l.loadId)).action).toBeUndefined();
+    for (const embedHosts of [[], ['https://pay.example'], ['*.example'], ['pay.example/x'], ['app.example']]) expect(() => harness({ opts: { embedHosts } }), String(embedHosts)).toThrow(/embedHosts/);
+    const routed = new CrowdedHostedFunding({ client: h.client, hmacKey: MAC_KEY, ledger: new InMemoryKeyLedger(), achHoldDays: 3, redirectHosts: ['app.example'], embedHosts: [HOST], now: () => h.clock.t });
+    const contact = (await h.contactOf('c1')).split(':').at(-1)!;
+    const viaRouter = await routed.createLoad({ customerId: `o:${h.chapterId}:${contact}`, method: 'hosted', amount, hosted }, 'router-key-0001');
+    expect(viaRouter.action?.embedUrl).toContain('/embedded?');
+  });
+});
+
 describe('hardening follow-ups (T-0735, TST-INS-006)', () => {
   it('two concurrent keys with one colliding title adopt an unclaimed collection once: one create, one found', async () => {
     const h = harness();

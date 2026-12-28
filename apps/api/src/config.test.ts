@@ -703,6 +703,18 @@ describe('Stripe and notification provider choices (T-0041)', () => {
       expect(o.funding).toMatchObject({ provider: 'crowded', pageTtlMinutes: 1440 });
     });
 
+    it('C4: CROWDED_EMBED_HOSTS is optional, bare hosts apart from our own, only with Crowded funding, and the override carries it (T-2083)', () => {
+      expect(loadApiConfig({ ...env, ...set }).CROWDED_EMBED_HOSTS).toBeUndefined();
+      expect(overridesFromConfig(loadApiConfig({ ...env, ...set }) as never, {} as never).funding).not.toHaveProperty('embedHosts');
+      const on = loadApiConfig({ ...env, ...set, CROWDED_EMBED_HOSTS: 'collect.vendor.example' });
+      expect(on.CROWDED_EMBED_HOSTS).toEqual(['collect.vendor.example']);
+      expect(overridesFromConfig(on as never, {} as never).funding).toMatchObject({ embedHosts: ['collect.vendor.example'] });
+      for (const bad of ['https://a.example', 'a.example/x', '*.example', 'a.example,', 'A.example', 'app.example', 'collect.vendor.example,pay.example']) {
+        expect(thrown(() => loadApiConfig({ ...env, ...set, CROWDED_EMBED_HOSTS: bad })).invalid.join(), bad).toMatch(/CROWDED_EMBED_HOSTS/);
+      }
+      expect(thrown(() => loadApiConfig({ ...env, CROWDED_EMBED_HOSTS: 'collect.vendor.example' })).invalid.join()).toMatch(/CROWDED_EMBED_HOSTS/);
+    });
+
     it('refuses a 31-character funding key, a key shared with the member or PII keys, naming the key only', () => {
       const short = 'f'.repeat(31);
       const e = thrown(() => loadApiConfig({ ...env, ...set, CROWDED_FUNDING_HMAC_KEY: short }));

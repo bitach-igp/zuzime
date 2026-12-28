@@ -11,7 +11,7 @@ import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
-import { createPiiCipher } from '../crypto/pii.ts';
+import { createPiiCipher, type PiiCipher } from '../crypto/pii.ts';
 import { createRegistry, overridesFromConfig } from '../registry.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -31,6 +31,7 @@ let fake: FakeCrowded;
 let app: App;
 let hook: App; // T-1457: the same database and registry, wallet and ACH on, US banking OFF, with a webhook secret
 let registry: ProviderRegistry;
+let pii: PiiCipher;
 // Opens the per-diems. `MemberAccountService.open` calls the vendor inside a transaction, and PGlite has one connection, so an adapter whose key ledger is the same
 // database would wait on its own transaction (a pool does not). The app's binding is the one under test; this opener is a second adapter on the same fake with an in-memory ledger.
 let perDiem: CrowdedPerDiemAccounts;
@@ -63,6 +64,7 @@ beforeAll(async () => {
     CROWDED_ACH_HOLD_DAYS: 3,
     CROWDED_REDIRECT_HOSTS: ['app.example'],
     CROWDED_PAGE_TTL_MINUTES: 60,
+    CROWDED_EMBED_HOSTS: ['pay.fake.invalid'],
   };
   const clock = fixedClock(T.toISOString()) as AdvanceableClock;
   const built = createRegistry('sim', clock, overridesFromConfig(config, db, undefined, fake.fetch));
@@ -73,7 +75,7 @@ beforeAll(async () => {
   // (the Crowded banking adapter is another card's); it is registered as `crowded` so `admit` finds a home. The home each per-diem is OPENED in is chosen below.
   registry.register('institution-banking', 'crowded', () => bank);
   registry.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
-  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'institutions.usBanking': true, 'institutions.deposits': true });
   app = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
   hook = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), crowdedWebhookSecrets: [HOOK_SECRET], pii, identity: new PostgresIdentityRepository(db, pii) });
@@ -208,6 +210,92 @@ describe('B5 Crowded through the app, a chapter per load (T-1453)', () => {
     expect(await count(`select count(*) as n from ops.transfer where from_party_id = $1`, [m.partyId])).toBe(0);
     expect(fake.calls.length).toBe(before);
   }, 60_000);
+});
+
+// T-2083: the payment page on our own address, through the whole app. The load is found by our server from a signed token; the address framed is the vendor's answer at that moment.
+describe('the payment page on our own address (T-2083, TST-WAL-002)', () => {
+  const view = (url: string, a: App = app, now = T) => dispatch(a, { method: 'GET', url: new URL(url).pathname + new URL(url).search, headers: {}, rawBody: '', now });
+  const start = async (key: string): Promise<{ m: Member; load: LoadView; intent: string }> => {
+    const m = await member(chapters.A);
+    const res = await post(m, {}, key);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const load = res.body as LoadView;
+    return { m, load, intent: (await linkOf(load.id))!.split(':')[2]! };
+  };
+  beforeAll(() => {
+    fake.collectionPage = (id) => `collectintentuuid=${id}&x=1`;
+  });
+  afterAll(() => {
+    fake.collectionPage = undefined;
+  });
+
+  it('the load answers our address, and the page there frames the vendor page of that load', async () => {
+    const { load, intent } = await start('t2083-page-0001');
+    expect(load.action!.url).toMatch(new RegExp(`^https://api\\.zuz\\.example/v1/pay/${load.id}\\.[0-9a-z]+\\.[A-Za-z0-9_-]{43}$`));
+    expect(JSON.stringify(load)).not.toContain('fake.invalid');
+    const page = await view(load.action!.url);
+    expect(page.status).toBe(200);
+    expect(page.headers!['content-type']).toBe('text/html; charset=utf-8');
+    const html = page.body as string;
+    const src = /<iframe[^>]* src="([^"]+)"/.exec(html)![1]!.replaceAll('&#38;', '&');
+    expect(src).toMatch(new RegExp(`^https://pay\\.fake\\.invalid/collection/[^/]+/embedded\\?collectintentuuid=${intent}&x=1&options=`));
+    expect(html).toContain('$100.00');
+    expect(page.headers!['content-security-policy']).toContain('frame-src https://pay.fake.invalid;');
+  });
+
+  it('nothing in the address but the token is read, and a changed, foreign or old token frames nothing', async () => {
+    const { load } = await start('t2083-token-0001');
+    const url = load.action!.url;
+    const other = (await start('t2083-token-0002')).load;
+    const plain = (await view(url)).body as string;
+    const src = (h: string) => /<iframe[^>]* src="([^"]+)"/.exec(h)?.[1];
+    expect(src((await view(`${url}?url=https://evil.example&src=https://evil.example&options=x`)).body as string)).toBe(src(plain));
+    const [id, exp, mac] = url.split('/').at(-1)!.split('.') as [string, string, string];
+    const calls = fake.calls.length;
+    const later = (parseInt(exp, 36) + 9_999).toString(36);
+    for (const bad of [id, `${id}.${exp}`, `${id}.${later}.${mac}`, `${other.id}.${exp}.${mac}`, `${id}.${exp}.${mac.slice(0, -1)}${mac.endsWith('A') ? 'B' : 'A'}`, 'https%3A%2F%2Fevil.example']) {
+      const r = await view(`https://api.zuz.example/v1/pay/${bad}`);
+      expect(r.status, bad).toBe(404);
+      expect(r.body as string).not.toContain('<iframe');
+    }
+    expect((await view(url, app, new Date(T.getTime() + 60 * 60_000))).status).toBe(404);
+    expect(fake.calls.length).toBe(calls);
+  });
+
+  it('a paid load frames nothing, the page itself moves no load, and the vendor being out is said', async () => {
+    const { m, load, intent } = await start('t2083-paid-0001');
+    fake.payIntent(`${chapters.A}:-:${intent}`, 'card');
+    const r = await view(load.action!.url);
+    expect(r.status).toBe(404);
+    expect(r.body as string).not.toContain('<iframe');
+    expect((await app.services.transfers.get(load.id))!.state).toBe('submitted');
+    expect(await count(`select count(*) as n from ledger.journal where idempotency_key = $1`, [settleKey('t2083-paid-0001')])).toBe(0);
+    expect((await post(m, {}, 't2083-paid-0001')).body).toMatchObject({ state: 'settled' });
+    expect((await view(load.action!.url)).status).toBe(404);
+    const down = await start('t2083-down-0001');
+    fake.paymentUrlBase = 'http://pay.fake.invalid'; // the vendor's answer cannot be used
+    try {
+      const out = await view(down.load.action!.url);
+      expect(out.status).toBe(503);
+      expect(out.body as string).not.toContain('<iframe');
+    } finally {
+      fake.paymentUrlBase = 'https://pay.fake.invalid';
+    }
+  });
+
+  it('with funding.ach off the page is closed; a vendor page that cannot be framed is answered as before', async () => {
+    const { m, load } = await start('t2083-off-0001');
+    const off = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true }), pii, identity: new PostgresIdentityRepository(db, pii) });
+    expect((await view(load.action!.url)).status).toBe(200);
+    expect((await view(load.action!.url, off)).status).toBe(404);
+    const page = fake.collectionPage;
+    fake.collectionPage = undefined;
+    try {
+      expect(((await post(m, {}, 't2083-off-0001')).body as LoadView).action!.url).toMatch(/^https:\/\/pay\.fake\.invalid\/[^/]+$/);
+    } finally {
+      fake.collectionPage = page;
+    }
+  });
 });
 
 // T-1457 (W3): an institution chapter's payment event moves the hosted load it is linked to. Set-up on the B5 app (US banking on, the payer's home goes through it);

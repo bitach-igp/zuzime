@@ -39,6 +39,24 @@ afterAll(async () => {
   await db.close();
 });
 
+describe('a page (T-2083)', () => {
+  it('an HTML answer is sent as it is; a text answer of any other type is JSON, as before', async () => {
+    const was = app.handlers['startOtp']!;
+    const get = () => fetch(`${base}/v1/auth/otp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    try {
+      app.handlers['startOtp'] = async () => ({ status: 200, body: '<p>"x"</p>', headers: { 'content-type': 'text/html; charset=utf-8' } });
+      const page = await get();
+      expect(await page.text()).toBe('<p>"x"</p>');
+      expect(page.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      expect(page.headers.get('cache-control')).toBe('no-store');
+      app.handlers['startOtp'] = async () => ({ status: 200, body: '<p>"x"</p>' });
+      expect(await (await get()).text()).toBe(JSON.stringify('<p>"x"</p>'));
+    } finally {
+      app.handlers['startOtp'] = was;
+    }
+  });
+});
+
 describe('request time follows the app clock (T-0035)', () => {
   it('a REST request and an MCP request through the server carry the app clock', async () => {
     expect((await fetch(`${base}/v1/auth/otp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(200);

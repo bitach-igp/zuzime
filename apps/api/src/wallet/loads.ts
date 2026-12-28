@@ -35,7 +35,7 @@
 // client secret leaves in the response and is never stored or logged. A hosted load (T-1430) carries the payer's consent from the body and
 // their IP from the connection, and answers with the vendor's payment page.
 import { DomainError, fromWire, isUuidShape, toWire, type Currency, type Posting } from '@zuz/domain';
-import { FundingError, isHttpsUrl, isPublicIp, type FundingAccountPort, type FundingCreditPort, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
+import { FundingError, isHttpsUrl, isPublicIp, type FundingAccountPort, type FundingCreditPort, type FundingPort, type Load as VendorLoad, type LoadAction } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -52,6 +52,7 @@ import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedCaseKey, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
+import type { Payable, PayPageLinks } from './pay-page.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
 import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
@@ -231,6 +232,8 @@ interface Deps {
   hostedPayer?: HostedPayer;
   /** The funding binding takes hosted loads only (Crowded): any other method is refused in `begin`, before a transfer exists (T-1450). */
   hostedOnly?: boolean;
+  /** Our own payment page (T-2083). With it, a page that can be framed is answered as an address of ours; without it, or for any other page, the vendor's is. */
+  payPage?: Pick<PayPageLinks, 'urlFor'>;
 }
 
 export class LoadService implements LoadActivities {
@@ -284,7 +287,27 @@ export class LoadService implements LoadActivities {
       }
     }
     const run = await runLoad(this, input, key, now);
-    return this.view(run);
+    return this.onOurPage(this.view(run), run.action, now);
+  }
+
+  /** The view with our own page's address in place of the vendor's, where the vendor's page can be framed (T-2083). */
+  private async onOurPage(view: LoadView, action: LoadAction | undefined, now: Date): Promise<LoadView> {
+    if (!view.action || !action?.embedUrl || !this.d.payPage || !(await this.d.flags.isOn(ACH_FLAG))) return view;
+    const url = this.d.payPage.urlFor(view.id, view.action.expiresAt, now);
+    return url ? { ...view, action: { ...view.action, url } } : view;
+  }
+
+  /**
+   * What our payment page frames for a load (T-2083): the vendor's page as it answers now, or undefined when there is nothing left to pay. The id comes
+   * from a token this API signed. It only reads: a payment seen here is settled by the webhook, the sweep or the member's own read.
+   */
+  async payable(id: string, now: Date): Promise<Payable | undefined> {
+    const t = await this.d.transfers.get(id);
+    const loadId = t?.kind === 'load' && t.state === 'submitted' ? await this.vendorLoadOf(t.id) : undefined;
+    if (!t || !loadId) return undefined;
+    const { status, action, amount } = await this.readLoad(t, loadId);
+    if (status !== 'requires_action' || !action?.embedUrl || (action.expiresAt && now.getTime() >= Date.parse(action.expiresAt))) return undefined;
+    return { embedUrl: action.embedUrl, amount };
   }
 
   // ---- the member's read (T-2158) ----
@@ -298,7 +321,7 @@ export class LoadService implements LoadActivities {
     if (t?.kind !== 'load' || t.fromPartyId !== partyId) throw new DomainError('NOT_FOUND', 'No such load');
     const { transfer, awaiting, action } = await this.lookAgain(t, now);
     const open = action && isHttpsUrl(action.url) && !(action.expiresAt && now.getTime() >= Date.parse(action.expiresAt)) ? action : undefined;
-    return this.view({ workflowId: t.idempotencyKey, transfer, ...(awaiting ? { awaiting } : {}), ...(open ? { action: open } : {}) });
+    return this.onOurPage(this.view({ workflowId: t.idempotencyKey, transfer, ...(awaiting ? { awaiting } : {}), ...(open ? { action: open } : {}) }), open, now);
   }
 
   /**
