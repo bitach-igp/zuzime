@@ -18,6 +18,8 @@ import { ACH_FLAG } from './load-workflow.ts';
 export const TOKEN_TTL_MS = 60 * 60_000;
 /** Pages one API process asks the vendor for in one clock minute; a token that does not verify uses none. */
 export const PAGES_PER_MINUTE = 120;
+/** Of those, the most for one load, so reloading one page does not use up the others' share. */
+export const PAGES_PER_LOAD = 10;
 const CONTEXT = 'wallet.pay_page';
 const TOKEN = /^([0-9a-f-]{36})\.([0-9a-z]{1,11})\.([A-Za-z0-9_-]{43})$/;
 
@@ -77,9 +79,9 @@ const lines = ([en, he]: Line): string => `<p lang="en">${en}</p><p lang="he" di
 /** The styles need no value from outside; the nonce is new for each answer. */
 const STYLE = 'body{margin:0 auto;max-width:640px;padding:16px;font:16px/1.5 system-ui,sans-serif;color:#1b1b1b;background:#fff}h1{font-size:20px;margin:0}p{margin:8px 0}.amount{font-size:28px;font-weight:600}iframe{width:100%;height:760px;border:0}';
 
-function html(status: number, body: string, frame?: { origin: string; script: string }): HttpResponse<string> {
+function html(status: number, body: string, frame?: { origin: string }): HttpResponse<string> {
   const nonce = randomBytes(16).toString('base64');
-  const script = frame ? `<script nonce="${nonce}">${frame.script}</script>` : '';
+  const script = frame ? `<script nonce="${nonce}">${LISTENER}</script>` : '';
   return {
     status,
     headers: {
@@ -96,19 +98,21 @@ function html(status: number, body: string, frame?: { origin: string; script: st
 /**
  * The listener: a message counts only from the frame's own window and the vendor's exact origin, and only shows the `done` line. The vendor
  * documents the message's name; where the name sits in the data is assumed (the data itself, or its `type`), and any other shape is ignored.
+ * The script is a constant: the origin is read from the frame's `data-origin`, and with none there no message counts.
  */
-const listener = (origin: string): string =>
-  `var f=document.getElementById('pay'),d=document.getElementById('done');window.addEventListener('message',function(e){if(e.origin!==${JSON.stringify(origin)}||e.source!==f.contentWindow)return;var m=e.data;if((m&&typeof m==='object'?m.type:m)==='CrowdedPaymentSuccess')d.hidden=false;});`;
+const LISTENER =
+  "var f=document.getElementById('pay'),d=document.getElementById('done'),o=f.getAttribute('data-origin');window.addEventListener('message',function(e){if(!o||e.origin!==o||e.source!==f.contentWindow)return;var m=e.data;if((m&&typeof m==='object'?m.type:m)==='CrowdedPaymentSuccess')d.hidden=false;});";
 
 function payPage(p: Payable): HttpResponse<string> {
   const origin = new URL(p.embedUrl).origin;
   // The frame's permissions are the ones the vendor documents: it cannot move this page to another address.
-  const frame = `<iframe id="pay" title="${COPY.title[0]}" src="${esc(p.embedUrl)}" sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts allow-forms allow-same-origin" allow="payment" referrerpolicy="no-referrer"></iframe>`;
-  return html(200, `<p class="amount" dir="ltr">${esc(format(p.amount, 'en-US'))}</p>${lines(COPY.statement)}<div id="done" hidden>${lines(COPY.done)}</div>${frame}${lines(COPY.after)}`, { origin, script: listener(origin) });
+  const frame = `<iframe id="pay" title="${COPY.title[0]}" data-origin="${esc(origin)}" src="${esc(p.embedUrl)}" sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts allow-forms allow-same-origin" allow="payment" referrerpolicy="no-referrer"></iframe>`;
+  return html(200, `<p class="amount" dir="ltr">${esc(format(p.amount, 'en-US'))}</p>${lines(COPY.statement)}<div id="done" hidden>${lines(COPY.done)}</div>${frame}${lines(COPY.after)}`, { origin });
 }
 
 export function payPageHandlers(d: { links: PayPageLinks; flags: FeatureFlags; loads: { payable(loadId: string, now: Date): Promise<Payable | undefined> } }): Record<string, Handler> {
-  let bucket = { minute: -1, used: 0 };
+  // One minute's views, by load. A load is noted only when a view is spent, so there are never more than PAGES_PER_MINUTE of them.
+  let bucket = { minute: -1, used: 0, byLoad: new Map<string, number>() };
   const closed = () => html(404, lines(COPY.closed));
   return {
     // Public: the token is the permission. Every answer is a page, since a person reads it.
@@ -116,9 +120,11 @@ export function payPageHandlers(d: { links: PayPageLinks; flags: FeatureFlags; l
       const id = d.links.read(req.params['token'] ?? '', req.now);
       if (id === undefined || !(await d.flags.isOn(ACH_FLAG))) return closed();
       const minute = Math.floor(req.now.getTime() / 60_000);
-      if (bucket.minute !== minute) bucket = { minute, used: 0 };
-      if (bucket.used >= PAGES_PER_MINUTE) return html(429, lines(COPY.unavailable));
+      if (bucket.minute !== minute) bucket = { minute, used: 0, byLoad: new Map() };
+      const ofLoad = bucket.byLoad.get(id) ?? 0;
+      if (ofLoad >= PAGES_PER_LOAD || bucket.used >= PAGES_PER_MINUTE) return html(429, lines(COPY.unavailable));
       bucket.used += 1;
+      bucket.byLoad.set(id, ofLoad + 1);
       try {
         const payable = await d.loads.payable(id, req.now);
         return payable ? payPage(payable) : closed();

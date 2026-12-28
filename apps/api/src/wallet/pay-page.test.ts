@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { DomainError, money } from '@zuz/domain';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { HttpRequest } from '../http.ts';
-import { payPageHandlers, PayPageLinks, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
+import { payPageHandlers, PayPageLinks, PAGES_PER_LOAD, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
 
 const T = new Date('2026-12-28T09:00:00Z');
 const ID = '01890000-0000-7000-8000-000000000001';
@@ -21,7 +21,8 @@ function page(payable: (id: string) => Promise<Payable | undefined> = async () =
   const handler = payPageHandlers({ links: l, flags, loads: { payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
   const open = (token: string, now = T) => handler({ params: { token }, now, traceId: 't', headers: {} } as unknown as HttpRequest);
   const token = l.urlFor(ID, undefined, T)!.split('/').at(-1)!;
-  return { open, token, asked };
+  const tokenOf = (n: number) => l.urlFor(`01890000-0000-7000-8000-${String(n).padStart(12, '0')}`, undefined, T)!.split('/').at(-1)!;
+  return { open, token, tokenOf, asked };
 }
 
 describe('the address', () => {
@@ -93,26 +94,39 @@ describe('the page', () => {
   it('asks the vendor a bounded number of times a minute, and a bad token uses none of them', async () => {
     const p = page();
     for (let i = 0; i < PAGES_PER_MINUTE + 5; i++) await p.open('bad');
-    for (let i = 0; i < PAGES_PER_MINUTE; i++) expect((await p.open(p.token)).status).toBe(200);
-    expect((await p.open(p.token)).status).toBe(429);
+    for (let i = 0; i < PAGES_PER_MINUTE; i++) expect((await p.open(p.tokenOf(i))).status).toBe(200);
+    expect((await p.open(p.tokenOf(PAGES_PER_MINUTE))).status).toBe(429);
     expect(p.asked).toHaveLength(PAGES_PER_MINUTE);
     expect((await p.open(p.token, new Date(T.getTime() + 60_000))).status).toBe(200);
+  });
+
+  it('one load reloaded without end is stopped at its own limit, and another load still opens', async () => {
+    const p = page();
+    const statuses: number[] = [];
+    for (let i = 0; i < PAGES_PER_MINUTE * 2; i++) statuses.push((await p.open(p.tokenOf(1))).status);
+    expect(statuses.filter((x) => x === 200)).toHaveLength(PAGES_PER_LOAD);
+    expect(statuses.lastIndexOf(200)).toBe(PAGES_PER_LOAD - 1);
+    expect(p.asked).toHaveLength(PAGES_PER_LOAD);
+    expect((await p.open(p.tokenOf(2))).status).toBe(200);
+    expect((await p.open(p.tokenOf(1), new Date(T.getTime() + 60_000))).status).toBe(200);
   });
 });
 
 describe('a message from the frame', () => {
   /** Runs the page's own script over a stand-in document and returns how to send it a message. */
-  const listening = async () => {
+  const listening = async (dataOrigin?: string | null) => {
     const { open, token } = page();
-    const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec((await open(token)).body as string)![1]!;
-    const frame = { contentWindow: {} };
+    const html = (await open(token)).body as string;
+    const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html)![1]!;
+    const attribute = dataOrigin === undefined ? /<iframe[^>]* data-origin="([^"]*)"/.exec(html)![1]! : dataOrigin;
+    const frame = { contentWindow: {}, getAttribute: (name: string) => (name === 'data-origin' ? attribute : null) };
     const done = { hidden: true };
     let listener: ((e: unknown) => void) | undefined;
     vm.runInNewContext(script, {
       document: { getElementById: (id: string) => (id === 'pay' ? frame : id === 'done' ? done : null) },
       window: { addEventListener: (type: string, f: (e: unknown) => void) => type === 'message' && (listener = f) },
     });
-    return { frame, done, send: (e: object) => listener!(e) };
+    return { script, frame, done, send: (e: object) => listener!(e) };
   };
   const origin = 'https://collect.vendor.example';
   const success = { type: 'CrowdedPaymentSuccess' };
@@ -128,6 +142,15 @@ describe('a message from the frame', () => {
     expect(done.hidden).toBe(true);
     send({ origin, source: frame.contentWindow, data: success });
     expect(done.hidden).toBe(false);
+  });
+
+  it('with no origin on the frame, no message counts; the script holds nothing of the load', async () => {
+    for (const none of ['', null]) {
+      const { frame, done, send, script } = await listening(none);
+      for (const from of ['', null, 'null', undefined, origin]) send({ origin: from, source: frame.contentWindow, data: success });
+      expect(done.hidden).toBe(true);
+      expect(script).not.toContain('vendor.example');
+    }
   });
 
   it('the text it shows does not say that the money arrived', async () => {
