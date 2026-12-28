@@ -414,26 +414,25 @@ describe("TST-WAL-005: a refund's amount is set aside first (T-2011)", () => {
     expect(await purse(m)).toEqual([0n, 4_500n]);
   });
 
-  it('a lost answer and an outage are 503 with the amount aside; a read does not ask again, the next Close ends with one refund', async () => {
-    for (const [phone, how] of [['+12125556008', 'lost'], ['+12125556009', 'outage'], ['+12125556010', 'other']] as const) {
-      const m = await register(phone);
-      const l = await load(m, 3_000n);
-      const key = keyOf(m, l);
-      const spy = vi.spyOn(funding(), 'refund');
-      if (how === 'lost') funding().loseNextRefundAnswer();
-      else spy.mockRejectedValueOnce(how === 'outage' ? new FundingError('PROVIDER_UNAVAILABLE', 'down') : new Error('socket hang up'));
-      const r = await close(m);
-      expect(r.status).toBe(how === 'other' ? 500 : 503);
-      if (how !== 'other') expect(r.body).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
-      expect([(await refundOf(key)).state, await steps(key), await purse(m)]).toEqual(['submitted', ['hold'], [0n, 3_000n]]);
-      expect(await read(m)).toMatchObject({ state: 'refunding' });
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(await close2(m)).toMatchObject({ state: 'closed' });
-      expect(spy.mock.calls.map((c) => [c[0].amount, c[1]])).toEqual([[money(3_000n, 'USD'), key], [money(3_000n, 'USD'), key]]);
-      spy.mockRestore();
-      expect(funding().refundCount(await vendorOf(l))).toBe(1);
-      expect(await booked(key)).toEqual([HELD(3_000), PAID(3_000)]);
-    }
+  // One test per case, so each has its own time budget (T-2094).
+  it.each([['lost', '+12125556008'], ['outage', '+12125556009'], ['other', '+12125556010']] as const)('a lost answer and an outage are 503 with the amount aside; a read does not ask again, the next Close ends with one refund (%s)', async (how, phone) => {
+    const m = await register(phone);
+    const l = await load(m, 3_000n);
+    const key = keyOf(m, l);
+    const spy = vi.spyOn(funding(), 'refund');
+    if (how === 'lost') funding().loseNextRefundAnswer();
+    else spy.mockRejectedValueOnce(how === 'outage' ? new FundingError('PROVIDER_UNAVAILABLE', 'down') : new Error('socket hang up'));
+    const r = await close(m);
+    expect(r.status).toBe(how === 'other' ? 500 : 503);
+    if (how !== 'other') expect(r.body).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect([(await refundOf(key)).state, await steps(key), await purse(m)]).toEqual(['submitted', ['hold'], [0n, 3_000n]]);
+    expect(await read(m)).toMatchObject({ state: 'refunding' });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(await close2(m)).toMatchObject({ state: 'closed' });
+    expect(spy.mock.calls.map((c) => [c[0].amount, c[1]])).toEqual([[money(3_000n, 'USD'), key], [money(3_000n, 'USD'), key]]);
+    spy.mockRestore();
+    expect(funding().refundCount(await vendorOf(l))).toBe(1);
+    expect(await booked(key)).toEqual([HELD(3_000), PAID(3_000)]);
   });
 
   it('a provider that cannot be reached is 503 on a read and on a Close, and ends nothing', async () => {
