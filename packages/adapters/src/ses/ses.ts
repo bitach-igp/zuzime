@@ -74,6 +74,8 @@ const plain = (s: string): string => s;
 
 /** SES errors that mean the message itself is wrong; every other failure is the provider's or ours to fix. */
 const REJECTED_MESSAGE = new Set(['BadRequestException', 'MessageRejected']);
+/** SES errors that refuse the request for now: the mail was not taken (T-2097). After any other failure it may have gone. */
+const NOT_TAKEN = new Set(['TooManyRequestsException', 'LimitExceededException', 'SendingPausedException', 'AccountSuspendedException', 'MailFromDomainNotVerifiedException']);
 
 const UTF8 = 'UTF-8';
 const content = (Data: string) => ({ Data, Charset: UTF8 });
@@ -139,7 +141,7 @@ export class SesNotifyAdapter implements NotifyPort {
     } catch (e) {
       const name = e instanceof Error && /^\w{1,64}$/.test(e.name) ? e.name : 'unknown';
       if (REJECTED_MESSAGE.has(name)) throw new NotifyError('VALIDATION_FAILED', `SES rejected the message (${name})`);
-      throw new NotifyError('PROVIDER_UNAVAILABLE', `SES send failed (${name})`);
+      throw new NotifyError('PROVIDER_UNAVAILABLE', `SES send failed (${name})`, NOT_TAKEN.has(name) ? { notTaken: true } : {});
     }
     const d: Delivery = { messageId, channel: 'email', status: 'sent' };
     this.known.set(messageId, d);

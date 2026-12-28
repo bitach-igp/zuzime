@@ -49,7 +49,8 @@ export class PostmarkNotifyAdapter implements NotifyPort {
       } catch {
         throw new NotifyError('PROVIDER_UNAVAILABLE', 'Postmark unreachable');
       }
-      if (res.status === 429 || res.status >= 500) throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark returned ${res.status}`);
+      // A 429 took no mail (T-2097); after a server error it may have gone.
+      if (res.status === 429 || res.status >= 500) throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark returned ${res.status}`, res.status === 429 ? { notTaken: true } : {});
       const body = (await res.json()) as { MessageID?: string; ErrorCode?: number; Message?: string };
       if (res.status === 422 || (body.ErrorCode ?? 0) !== 0) {
         const code = body.ErrorCode ?? 0;

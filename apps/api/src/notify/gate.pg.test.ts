@@ -159,4 +159,65 @@ run('T-1851 NoticeGate on real Postgres as club_app', () => {
     expect(all.filter((o) => o.action === 'sent').length).toBeGreaterThan(0);
     expect(await gate().send(party, notice, key, MORNING)).toEqual({ action: 'sent' });
   }, TEST_MS);
+
+  describe('one email is asked for at most once (T-2097)', () => {
+    const emails = { emailOf: async () => (await sleep(5), 'member@example.test') };
+    const mailGate = (o: { db?: Database; emails?: typeof emails } = {}) => new NoticeGate({ db: o.db ?? app, identity: members, port, optOuts, emails: o.emails ?? emails, clock: () => new Date(0) });
+    const mail: GateNotice = { ...notice, channel: 'email' };
+    const queueMail = async (): Promise<string> => {
+      const key = `pg-${uuidv7()}`;
+      expect(await mailGate().send(uuidv7(), mail, key, NIGHT)).toMatchObject({ action: 'queued' });
+      return key;
+    };
+    const after = (min: number) => new Date(MORNING.getTime() + min * 60_000);
+    const row = async (key: string) => (await admin.query<{ state: string; asked: boolean }>('select state, asked_at is not null as asked from notify.queued_notice where idempotency_key = $1', [key])).rows[0];
+    const LOST = [{ outcome: 'dropped', undelivered: true }];
+
+    it('a process that stops after `asked_at` and before the outcome is never followed by a second request', async () => {
+      const key = await queueMail();
+      let stopped = false;
+      const dying: Database = { query: (t, v) => (stopped ? Promise.reject(new Error('stopped')) : app.query(t, v)), transaction: app.transaction.bind(app) };
+      duringSend = async () => {
+        expect(await row(key)).toEqual({ state: 'queued', asked: true });
+        stopped = true;
+      };
+      await mailGate({ db: dying }).release(MORNING, 1);
+      expect(await row(key)).toEqual({ state: 'queued', asked: true });
+      expect(await mailGate().release(after(5), 10)).toMatchObject(LOST);
+      expect(await mailGate().release(after(600), 10)).toEqual([]);
+      expect(asked).toEqual([key]);
+      expect(await row(key)).toMatchObject({ state: 'dropped' });
+    }, TEST_MS);
+
+    it('of two releases at once, one asks', async () => {
+      const keys = [await queueMail()];
+      const both = await Promise.all([mailGate().release(MORNING, 10), mailGate().release(MORNING, 10)]);
+      expect(both.flat().map((r) => r.outcome)).toEqual(['sent']);
+      expect(asked).toEqual(keys);
+    }, TEST_MS);
+
+    it('a claim that was overtaken before its request does not ask', async () => {
+      const key = await queueMail();
+      const slow = { emailOf: async () => (await mailGate().release(after(5), 10), 'member@example.test') };
+      expect((await mailGate({ emails: slow }).release(MORNING, 1)).map((r) => r.outcome)).toEqual(['sent']);
+      expect(asked).toEqual([key]);
+    }, TEST_MS);
+
+    it('the `sent` of a slow send and the drop by a later claim leave one request', async () => {
+      // The drop comes first: the row was still queued while the send ran.
+      const dropped = await queueMail();
+      duringSend = async () => expect(await mailGate().release(after(5), 10)).toMatchObject(LOST);
+      expect((await mailGate().release(MORNING, 1)).map((r) => r.outcome)).toEqual(['dropped']);
+      expect(await row(dropped)).toMatchObject({ state: 'dropped' });
+      // Both end it at the same time.
+      const raced = await queueMail();
+      let later: Promise<unknown> = Promise.resolve();
+      duringSend = async () => void (later = mailGate().release(after(5), 10));
+      await mailGate().release(MORNING, 1);
+      await later;
+      expect(['sent', 'dropped']).toContain((await row(raced))!.state);
+      expect(await mailGate().release(after(600), 10)).toEqual([]);
+      expect(asked).toEqual([dropped, raced]);
+    }, TEST_MS);
+  });
 });

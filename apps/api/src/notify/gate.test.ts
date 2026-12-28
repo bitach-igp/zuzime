@@ -7,6 +7,7 @@ import { money, Secret, uuidv7 } from '@zuz/domain';
 import { IdempotencyStore, NotifyError, type Channel, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { FundingDetailsService } from '../me/funding-details.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { PhoneOptOutService, SYSTEM_ACTOR } from '../p2p/opt-out.ts';
@@ -82,6 +83,7 @@ let keys = 0;
 const newKey = () => `notice-${++keys}`;
 interface Row {
   id: string;
+  asked_at: Date | null;
   state: string;
   data: unknown;
   amount_minor: string | null;
@@ -544,7 +546,7 @@ describe('NoticeGate.release (REQ-NOT-001)', () => {
     const check = async () => {
       const all = await rows();
       expect(all).toHaveLength(1);
-      expect(Object.keys(all[0]!)).toHaveLength(15);
+      expect(Object.keys(all[0]!)).toHaveLength(16);
       const whole = JSON.stringify(all);
       for (const s of [phone, phone.slice(1), phone.slice(-7), 'PushToken', '@', '$', '1,234.50', '1234.50']) expect(whole).not.toContain(s);
     };
@@ -913,5 +915,190 @@ describe('a release tells each outcome as it happens (T-2153, TST-NOT-001)', () 
     ended.push(...(await gate.release(MORNING, 10)));
     expect(ended.map((r) => r.outcome)).toEqual(['dropped', 'dropped', 'dropped', 'dropped']);
     for (const r of ended) expect(r).not.toHaveProperty('undelivered');
+  });
+});
+
+describe('an email to a member (T-2097)', () => {
+  let details: FundingDetailsService;
+  const email = (o: Partial<GateNotice> = {}) => text({ channel: 'email', template: 'a.mail', ...o });
+  const setEmail = (partyId: string, address: string) => details.set(partyId, { firstName: 'Dana', lastName: 'Levi', email: address }, DAY);
+  async function mailed(o: { devices?: number } = {}): Promise<{ partyId: string; address: string }> {
+    const partyId = await member(o);
+    const address = `m${phones}@example.test`;
+    await setEmail(partyId, address);
+    return { partyId, address };
+  }
+  const queue = async (partyId: string, key = newKey()) => {
+    expect(await gate.send(partyId, email(), key, NIGHT)).toMatchObject({ action: 'queued' });
+    return key;
+  };
+  /** Everything due from here on, for longer than any wait and any time to give up. */
+  const drain = async (from: Date) => {
+    const seen: Released[] = [];
+    for (let h = 0; h <= 72; h += 1) seen.push(...(await gate.release(later(from, h * 60 * MIN), 50)));
+    return seen.map(({ outcome, undelivered }) => ({ outcome, ...(undelivered ? { undelivered } : {}) }));
+  };
+  const LOST = { outcome: 'dropped', undelivered: true };
+  const lost = (n: Notification) => new NotifyError('PROVIDER_UNAVAILABLE', `lost ${n.to}`);
+  const refused = (n: Notification) => new NotifyError('PROVIDER_UNAVAILABLE', `busy ${n.to}`, { notTaken: true });
+
+  beforeAll(() => {
+    details = new FundingDetailsService({ db, pii, identity, audit: new AuditService(db) });
+  });
+  beforeEach(() => {
+    gate = newGate({ emails: details });
+  });
+
+  it('by day it goes to the opened address, in the language and with the amount of a text, once for its key', async () => {
+    const { partyId, address } = await mailed();
+    await prefs.set(partyId, { language: 'he' }, DAY);
+    expect(await gate.send(partyId, email(), 'mail-day', DAY)).toEqual({ action: 'sent' });
+    expect(await gate.send(partyId, email(), 'mail-day', DAY)).toEqual({ action: 'sent' });
+    expect(port.sent).toMatchObject([{ channel: 'email', to: address, locale: 'he', data: { amount: '\u20671,234.50\u00a0$\u2069' }, key: 'mail-day' }]);
+    expect(port.asked).toHaveLength(1);
+  });
+
+  it('at night it waits, and goes to the address of the moment it is sent', async () => {
+    const { partyId } = await mailed();
+    await queue(partyId);
+    expect(port.asked).toEqual([]);
+    expect(await rows()).toMatchObject([{ state: 'queued', asked_at: null }]);
+    await setEmail(partyId, 'new@example.test');
+    expect(await outcomes(MORNING)).toEqual(['sent']);
+    expect(port.sent.map((n) => n.to)).toEqual(['new@example.test']);
+  });
+
+  it('opted out, email not allowed, closed, erased, no row, an invitation email and a gate with no `emails` send nothing', async () => {
+    const [off, noMail, closed, erased, invited] = [await mailed(), await mailed(), await mailed(), await mailed(), await mailed()].map((m) => m.partyId) as [string, string, string, string, string];
+    const none = await member();
+    const all = [off, noMail, closed, erased, invited, none];
+    for (const p of all) await queue(p);
+    await prefs.set(off, { optOut: ['money'] }, DAY);
+    await prefs.set(noMail, { channels: { money: ['push', 'sms'] } }, DAY);
+    for (const p of [closed, erased]) await identity.setUserStatus(p, 'closed');
+    await db.query('select identity.erase_closed_party($1::uuid, $2::bytea, $3::bytea)', [erased, randomBytes(32), pii.seal('', 'identity.user_account.phone')]);
+    await details.set(invited, { inviteEmail: 'parent@example.test' }, DAY);
+    expect(await drain(MORNING)).toEqual(all.map(() => ({ outcome: 'dropped' })));
+    // By day, too: a closed member's address is not used, unlike a phone.
+    expect(await gate.send(off, email(), newKey(), DAY)).toEqual({ action: 'suppressed', reason: 'opted_out' });
+    expect(await gate.send(noMail, email(), newKey(), DAY)).toEqual({ action: 'suppressed', reason: 'channel_not_allowed' });
+    for (const p of [closed, erased, invited, none]) expect(await gate.send(p, email(), newKey(), DAY)).toEqual({ action: 'dropped' });
+    expect(await newGate().send((await mailed()).partyId, email(), newKey(), DAY)).toEqual({ action: 'dropped' });
+    expect(port.asked).toEqual([]);
+  });
+
+  it.each(['night', 'day'])('an answer that the mail was not taken is tried again, and one mail goes (%s)', async (when) => {
+    const { partyId, address } = await mailed();
+    port.answer = refused;
+    let first = MORNING;
+    if (when === 'night') {
+      await queue(partyId);
+      expect(await outcomes(MORNING)).toEqual(['failed']);
+    } else {
+      first = DAY;
+      expect(await gate.send(partyId, email(), newKey(), DAY)).toMatchObject({ action: 'queued' });
+    }
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 1, asked_at: null }]);
+    port.answer = () => ({ status: 'failed', failureCode: 'RATE_LIMITED' });
+    expect(await outcomes(later(first, 5 * MIN))).toEqual(['failed']);
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 2, asked_at: null }]);
+    port.answer = () => ({ status: 'sent' });
+    expect(await drain(later(first, 15 * MIN))).toEqual([{ outcome: 'sent' }]);
+    expect(port.sent.map((n) => n.to)).toEqual([address]);
+  });
+
+  it('a mail that is never taken ends after its 8 tries', async () => {
+    await queue((await mailed()).partyId);
+    port.answer = refused;
+    expect(await drain(MORNING)).toEqual([...Array.from({ length: MAX_TRIES - 1 }, () => ({ outcome: 'failed' })), LOST]);
+    expect(port.asked).toHaveLength(MAX_TRIES);
+  });
+
+  it.each([
+    ['a lost connection', lost],
+    ['an error that is not the port\'s', (n: Notification) => new Error(`boom ${n.to}`)],
+  ] as const)('%s ends the mail undelivered, with one request, whatever is released later', async (_what, answer) => {
+    await queue((await mailed()).partyId);
+    port.answer = answer;
+    expect(await drain(MORNING)).toEqual([LOST]);
+    expect(await rows()).toMatchObject([{ state: 'dropped', data: {}, amount_minor: null }]);
+    expect(port.asked).toHaveLength(1);
+  });
+
+  it('by day such a mail is never asked for again, and the next release ends it, where it is counted', async () => {
+    const { partyId } = await mailed();
+    port.answer = lost;
+    expect(await gate.send(partyId, email(), 'mail-lost', DAY)).toEqual({ action: 'queued', releaseAt: later(DAY, 5 * MIN).toISOString() });
+    expect(await rows()).toMatchObject([{ state: 'queued', asked_at: DAY }]);
+    port.answer = () => ({ status: 'sent' });
+    expect(await drain(DAY)).toEqual([LOST]);
+    expect(await gate.send(partyId, email(), 'mail-lost', later(DAY, 60 * MIN))).toEqual({ action: 'dropped' });
+    expect(port.asked).toEqual(['mail-lost']);
+  });
+
+  it('a mail that was taken but whose outcome could not be written is not asked for again', async () => {
+    await queue((await mailed()).partyId);
+    const stopped = newGate({ emails: details, db: { transaction: db.transaction, query: (t, v) => (/set state/.test(t) ? Promise.reject(new Error('stopped')) : db.query(t, v)) } });
+    expect((await stopped.release(MORNING, 10)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(await drain(MORNING)).toEqual([LOST]);
+    expect(port.sent).toHaveLength(1);
+  });
+
+  it.each(['the preferences', 'the account', 'the address', 'the mark'])('%s that cannot be read or written before the request leaves the mail queued and not asked for; it goes later, once', async (what) => {
+    const { partyId } = await mailed();
+    await queue(partyId);
+    const down = () => Promise.reject(new Error('down'));
+    const sql = { 'the preferences': /notify\.preference/, 'the mark': /set asked_at/ }[what];
+    const part = newGate({
+      emails: what === 'the address' ? { emailOf: down } : details,
+      ...(what === 'the account' ? { identity: { listDevices: (id) => identity.listDevices(id), findUser: down } } : {}),
+      ...(sql ? { db: { transaction: db.transaction, query: (t, v) => (sql.test(t) ? down() : db.query(t, v)) } } : {}),
+    });
+    expect((await part.release(MORNING, 10)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(port.asked).toEqual([]);
+    expect(await rows()).toMatchObject([{ state: 'queued', asked_at: null }]);
+    expect(await drain(MORNING)).toEqual([{ outcome: 'sent' }]);
+    expect(port.asked).toHaveLength(1);
+  });
+
+  it('the mark is committed before the request, and only the claim that holds the row writes it', async () => {
+    const { partyId } = await mailed();
+    await queue(partyId);
+    const marks: unknown[] = [];
+    port.answer = async () => (marks.push((await rows())[0]!.asked_at), { status: 'sent' });
+    // The first claim is slow to find the address: meanwhile its wait ends and another claim sends.
+    const slow = newGate({ emails: { emailOf: async (id) => (await gate.release(later(MORNING, 5 * MIN), 10), details.emailOf(id)) } });
+    expect((await slow.release(MORNING, 1)).map((r) => r.outcome)).toEqual(['sent']);
+    expect(marks).toEqual([later(MORNING, 5 * MIN)]);
+    expect(port.asked).toHaveLength(1);
+  });
+
+  it('the same steps by SMS are as before: an unknown outcome is asked for again, and nothing is marked', async () => {
+    const { partyId } = await mailed();
+    port.answer = lost;
+    await gate.send(partyId, text(), 'sms-lost', DAY);
+    expect(await rows()).toMatchObject([{ state: 'queued', asked_at: null }]);
+    port.answer = refused;
+    expect(await outcomes(later(DAY, 5 * MIN))).toEqual(['failed']);
+    port.answer = () => ({ status: 'sent' });
+    expect(await drain(DAY)).toEqual([{ outcome: 'sent' }]);
+    expect(port.asked).toEqual(['sms-lost', 'sms-lost', 'sms-lost']);
+    expect(await rows()).toMatchObject([{ state: 'sent', asked_at: null }]);
+  });
+
+  it('no row, answer or console line holds the address', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => undefined));
+    const said: unknown[] = [];
+    for (const answer of [() => ({ status: 'sent' as const }), lost, refused]) {
+      const [night, day] = [await mailed(), await mailed()];
+      port.answer = answer;
+      await queue(night.partyId);
+      said.push(await rows(), await gate.release(MORNING, 10), await gate.send(day.partyId, email(), newKey(), DAY), await rows());
+    }
+    said.push(await gate.send((await mailed()).partyId, email({ category: 'security' }), newKey(), DAY).catch(String));
+    said.push(...spies.map((s) => s.mock.calls));
+    for (const s of spies) s.mockRestore();
+    expect(port.asked).toHaveLength(7);
+    expect(JSON.stringify(said)).not.toContain('example.test');
   });
 });
