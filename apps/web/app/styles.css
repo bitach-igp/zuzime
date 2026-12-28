@@ -41,6 +41,10 @@ html[data-lang="en"] .block[data-l="he"], html[data-lang="he"] .block[data-l="en
 .choice input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .choice span { display: flex; align-items: center; min-height: var(--space-12); padding: var(--space-2) var(--space-4); background: var(--color-bg-surface); border: var(--border-width-default) solid var(--color-border-strong); border-radius: var(--radius-full); }
 .choice input:checked + span { color: var(--color-text-on-action); background: var(--color-action-primary); border-color: var(--color-action-primary); }
+/* Forced colours drop background and text colour: keep the chosen category visible. */
+@media (forced-colors: active) { .choice input:checked + span { forced-color-adjust: none; color: HighlightText; background: Highlight; border-color: Highlight; } }
+/* The same look for a secondary action that is a button, not a link (T-2080). */
+button.button { font: inherit; color: var(--color-action-primary); background: transparent; cursor: pointer; }
 .notice { margin-block: var(--space-4); padding: var(--space-1) var(--space-4); background: var(--color-action-primary-subtle); border-radius: var(--radius-card); }
 .submit { width: 100%; min-height: var(--space-12); padding: var(--space-2) var(--space-4); font: inherit; font-weight: var(--font-weight-semibold); color: var(--color-text-on-action); background: var(--color-action-primary); border: 0; border-radius: var(--radius-md); cursor: pointer; }
 .submit:hover { background: var(--color-action-primary-hover); }

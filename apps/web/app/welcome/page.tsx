@@ -1,8 +1,10 @@
 // The join page (T-2079, REQ-INS-031), /welcome#<token>: a person an organization added confirms a phone and gives five details, with no
 // app. A static page: both languages, six steps (`data-join`), all hidden, and one line that asks for JavaScript. The script that runs the
-// steps (T-2080) hides that line and shows one step at a time; every text it needs is in the markup (`data-text`, `data-*` of the status
-// line), so it holds none. Nothing here sends anything: the forms have no address, `method="dialog"` does nothing outside a dialog, and
+// steps (`public/welcome.js`, T-2080) hides that line and shows one step at a time; every text it needs is in the markup (`data-text`,
+// `data-*` of the status line), so it holds none. Nothing here sends anything: the forms have no address, `method="dialog"` does nothing outside a dialog, and
 // the typed fields have no name, so a stray Enter cannot put a detail in an address. No page links here, and it is not indexed.
+// The site's policy blocks Next's inline bootstrap, so React does not run here. Where it does (a local server without the policy), a text
+// the script changed first would make React build the page again without the script's listeners: hence `suppressHydrationWarning`.
 import type { InputHTMLAttributes } from 'react';
 import { Bilingual } from '../bilingual.tsx';
 import type { Lang } from '../../src/copy.ts';
@@ -70,7 +72,7 @@ function Steps({ lang }: { lang: Lang }) {
         <p>
           {c.invitedBy}{' '}
           <strong>
-            <bdi data-join-institution>{c.institution}</bdi>
+            <bdi data-join-institution suppressHydrationWarning>{c.institution}</bdi>
           </strong>
         </p>
         <h2>{c.phoneTitle}</h2>
@@ -82,10 +84,22 @@ function Steps({ lang }: { lang: Lang }) {
 
       <div data-join="code" hidden>
         <h2>{c.codeTitle}</h2>
+        <p>
+          {c.codeSentTo} <bdi dir="ltr" data-join-phone />
+        </p>
         <form method="dialog" noValidate>
           <Field lang={lang} field="code" label={c.codeLabel} hint={c.codeHint} error={c.codeError} input={{ type: 'text', inputMode: 'numeric', autoComplete: 'one-time-code', maxLength: 6, dir: 'ltr' }} />
           <button className="submit">{c.codeButton}</button>
         </form>
+        <p className="muted" role="status" data-join-sent data-text={c.codeResent} />
+        <p className="choices">
+          <button type="button" className="button" data-join-act="resend">
+            {c.codeResend}
+          </button>
+          <button type="button" className="button" data-join-act="change">
+            {c.codeChange}
+          </button>
+        </p>
       </div>
 
       <div data-join="details" hidden>
@@ -126,13 +140,34 @@ function Steps({ lang }: { lang: Lang }) {
       <div data-join="gone" hidden>
         <h2>{c.goneTitle}</h2>
         <p data-join-gone="invalid">{c.goneBody}</p>
+        <p data-join-gone="reopen" hidden>
+          {c.goneReopen}
+        </p>
         <p data-join-gone="unsure" hidden>
           {c.goneUnsure}
         </p>
       </div>
 
+      <p className="muted" data-join-opening hidden>
+        {c.opening}
+      </p>
+
       {/* Under the step's button, and outside the steps, so a message stays when the step changes. */}
-      <p className="field-error" role="alert" data-join-status data-busy={c.busy} data-offline={c.offline} data-ended={c.ended} data-adult={c.adult} />
+      <p
+        className="field-error"
+        role="alert"
+        suppressHydrationWarning
+        data-join-status
+        data-busy={c.busy}
+        data-busy-code={c.busyCode}
+        data-busy-verify={c.busyVerify}
+        data-spent={c.spent}
+        data-unsupported={c.unsupported}
+        data-offline={c.offline}
+        data-server={c.server}
+        data-ended={c.ended}
+        data-adult={c.adult}
+      />
     </>
   );
 }
@@ -143,6 +178,7 @@ export default function JoinPage() {
     <div id="join" className="join" data-api={api}>
       <img className="join-logo" src="/welcome-logo.png" alt="Zuz" width={480} height={288} />
       <Bilingual as="section" render={(lang) => <Steps lang={lang} />} />
+      <script src="/welcome.js" defer />
     </div>
   );
 }
