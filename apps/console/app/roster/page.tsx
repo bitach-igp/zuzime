@@ -1,9 +1,10 @@
 // I04 roster (T-0639, REQ-INS-019): the roster with status and cohort filters and paging; rows can be selected
 // across pages and placed in a cohort. Names are roster text, shown as written; no row carries spend.
 import { redirect } from 'next/navigation';
-import { codeOf, institutionApi } from '../../src/api.ts';
+import { codeOf, institutionApi, memberApi } from '../../src/api.ts';
 import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
+import { offered } from '../../src/join.ts';
 import { requestContext } from '../../src/request.ts';
 import { filterFrom, nextHref, STATUSES, toQuery } from '../../src/roster.ts';
 import { ImportLink } from './ImportLink.tsx';
@@ -16,8 +17,13 @@ export default async function RosterPage({ searchParams }: { searchParams: Promi
   const api = institutionApi(getConfig().CONSOLE_API_URL, access);
   let page;
   let cohorts;
+  let join;
   try {
-    [page, cohorts] = await Promise.all([api.roster(landing.institution.id, toQuery(filter)), api.cohorts(landing.institution.id)]);
+    [page, cohorts, join] = await Promise.all([
+      api.roster(landing.institution.id, toQuery(filter)),
+      api.cohorts(landing.institution.id),
+      offered(landing.role, (signal) => memberApi(getConfig().CONSOLE_API_URL, access).capabilities(signal)),
+    ]);
   } catch (e) {
     if (!codeOf(e)) throw e;
     return <div className="card" role="status" data-testid="roster-unavailable">{t('dash.unavailable', locale)}</div>;
@@ -28,6 +34,7 @@ export default async function RosterPage({ searchParams }: { searchParams: Promi
       <h1>{t('roster.title', locale)}</h1>
       <p>
         <ImportLink locale={locale} />
+        {join ? <> · <a href="/roster/join" data-testid="roster-join-link">{t('join.title', locale)}</a></> : null}
       </p>
       <form method="get" className="row card">
         <label>
