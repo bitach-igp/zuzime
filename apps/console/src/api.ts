@@ -131,6 +131,13 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     cancelMemberFunderLink: (id: string, memberId: string) => c.post('/institutions/{id}/members/{memberId}/funder-link/cancel', { path: { id, memberId } }),
     /** T-1806: no body; the step-up token goes with it. */
     openMemberPerDiem: (id: string, memberId: string, idempotencyKey: string) => c.post('/institutions/{id}/members/{memberId}/per-diem', { path: { id, memberId }, idempotencyKey }),
+    /** T-2081: the five staff calls of a join request (REQ-INS-031). A link is in the answer that makes it only; only the approval takes the step-up token. */
+    joinRequests: (id: string, query: { status?: Schemas['JoinRequestStatus']; cursor?: string }) => c.get('/institutions/{id}/join-requests', { path: { id }, query }),
+    createJoinRequest: (id: string, name: string, idempotencyKey: string) => c.post('/institutions/{id}/join-requests', { path: { id }, body: { name }, idempotencyKey }),
+    renewJoinLink: (id: string, requestId: string, idempotencyKey: string) => c.post('/institutions/{id}/join-requests/{requestId}/link', { path: { id, requestId }, idempotencyKey }),
+    refuseJoinRequest: (id: string, requestId: string, reason: 'not_known' | 'wrong_details' | 'duplicate', idempotencyKey: string) =>
+      c.post('/institutions/{id}/join-requests/{requestId}/refuse', { path: { id, requestId }, body: { reason }, idempotencyKey }),
+    approveJoinRequest: (id: string, requestId: string, idempotencyKey: string) => c.post('/institutions/{id}/join-requests/{requestId}/approve', { path: { id, requestId }, idempotencyKey }),
     approveStaffGrant: (id: string, grantId: string) => c.post('/institutions/{id}/staff-grants/{grantId}/approve', { path: { id, grantId } }),
   };
 }

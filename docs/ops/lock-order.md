@@ -48,6 +48,7 @@ rows `for share` (`approvals/standing.ts`, T-2124); for a Zuz staff change the s
 | A join request: a creation | `institutions/join/staff.ts` | (T-2075) The `join-requests:` advisory lock of the institution; the new `org.join_request` row and its new `org.member` row; the staff member's hourly row of `identity.auth_rate_bucket`; the audit chain last. |
 | A join request: a renewed link | `institutions/join/staff.ts` | (T-2075) The `org.join_request` row `for update`; the staff member's hourly row of `identity.auth_rate_bucket`; the audit chain last. |
 | A join request: a refusal | `institutions/join/staff.ts` | (T-2075) The `org.join_request` row `for update`; its `org.member` row; the audit chain last. |
+| A join request: an approval | `institutions/join/approve.ts` | (T-2078) The `org.join_request` row `for update`; the approver's `org.staff` row `for share`; the `org.member` row `for update`; the new `identity.user_account` row, whose insert may wait at the phone's unique index for a sign-up or for another approval of the same phone; the `recipient-profile:` advisory lock of the new account and its new profile rows; its new `identity.member_funding_details` row; then the member and the request rows again, both already held; the audit chain last. It locks no user row that was there before. |
 
 ## Per-diem accounts and cases
 
