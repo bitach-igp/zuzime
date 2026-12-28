@@ -5,6 +5,6 @@ import { main } from './tmp-probe.mjs';
 
 it('Crowded sandbox embed check', async () => {
   const pub = readFileSync(new URL('./tmp-probe.pub', import.meta.url), 'utf8');
-  const code = await main('setup', process.env, { fetch: globalThis.fetch, pub, out: (l: string) => process.stdout.write(`PROBE ${l}\n`) });
+  const code = await main('check', process.env, { fetch: globalThis.fetch, pub, out: (l: string) => process.stdout.write(`PROBE ${l}\n`) });
   expect(code).toBe(0);
 }, 480_000);

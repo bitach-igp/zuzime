@@ -57,10 +57,10 @@ export async function main(mode, env, { fetch, out, pub }) {
     for (const r of opened.data?.results ?? []) out(`per-diem item: error=${!!r.error} account=${!!r.accountCreated} card=${!!r.cardCreated} ${r.error ? scrub(`${r.errorCode} ${r.message}`) : ''}`);
   }
 
-  const accounts = await call('list accounts', 'GET', `${c}/accounts`);
+  const accounts = await call('list accounts', 'GET', `${c}/accounts?pagination%5Blimit%5D=100`);
   result.accounts = list(accounts.data).filter((a) => a.contactId === contact.id || a.product === 'checking' || a.product === 'org')
     .map((a) => ({ id: a.id, product: a.product, status: a.status, balance: a.balance, hold: a.hold, available: a.available }));
-  const cards = await call('list cards', 'GET', `${c}/cards?filter%5BdepositProduct%5D%5B%5D=perdiem`);
+  const cards = await call('list cards', 'GET', `${c}/cards?filter%5BdepositProduct%5D%5B%5D=perdiem&pagination%5Blimit%5D=100`);
   result.cards = list(cards.data).filter((x) => x.contactId === contact.id);
   out(`per-diem cards for the test contact: ${result.cards.length}`);
 
@@ -81,6 +81,8 @@ export async function main(mode, env, { fetch, out, pub }) {
     const intents = await call('list intents', 'GET', `${c}/collections/${col.id}/intents`);
     result.intents = list(intents.data);
     for (const i of result.intents) for (const p of i.payments ?? []) out(`payment: ${scrub(`${p.method} ${p.status} ${p.incompleteReason ?? ''}`)}`);
+    result.collection = (await call('get collection', 'GET', `${c}/collections/${col.id}`)).data;
+    result.transactions = list((await call('list transactions', 'GET', `${c}/transactions?pagination%5Blimit%5D=100`)).data);
   }
   finish();
   return 0;
