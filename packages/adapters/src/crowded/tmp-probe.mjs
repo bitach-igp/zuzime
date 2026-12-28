@@ -1,287 +1,97 @@
-import { randomBytes, randomInt } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+// Temporary sandbox embed check, not for merge. Prints statuses only; ids and links leave the job encrypted.
+import { constants, createCipheriv, publicEncrypt, randomBytes, randomInt, randomUUID } from 'node:crypto';
 
-const HOST = 'sandbox-api.crowdedfinance.com';
-const BASE = `https://${HOST}/api/v1`;
-const REASON = 'ByCustomer';
+const BASE = 'https://sandbox-api.crowdedfinance.com/api/v1';
+const TITLE = 'Zzprobe embed check';
 
-const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-const safeId = (v) => (typeof v === 'string' || typeof v === 'number') && /^[\w-]{1,64}$/.test(String(v));
-const digits = (v) => String(v ?? '').replace(/\D/g, '');
-const lower = (v) => String(v ?? '').toLowerCase();
-const statusWord = (v) => (v === undefined || v === null ? 'none' : ['Active', 'Failed', 'Archived'].includes(v) ? v : 'Other');
-const listOf = (b) => (Array.isArray(b?.data) ? b.data : Array.isArray(b?.data?.data) ? b.data.data : undefined);
-
-function keyNames(value) {
-  const out = new Set();
-  const word = (k) => (/^[A-Za-z_]{1,40}$/.test(k) ? k : '<key>');
-  const walk = (x, prefix, depth) => {
-    if (Array.isArray(x)) return x.forEach((e) => walk(e, `${prefix}[]`, depth));
-    if (!isObj(x) || depth >= 3) return;
-    for (const [k, v] of Object.entries(x)) {
-      const p = prefix ? `${prefix}.${word(k)}` : word(k);
-      out.add(p);
-      walk(v, p, depth + 1);
-    }
-  };
-  walk(value, '', 0);
-  return [...out].sort().join(', ') || 'none';
-}
-
-function dryRun(out) {
-  const c = `${BASE}/chapters/<chapter>/contacts`;
-  for (const line of [
-    'DRY RUN: nothing is sent and no environment variable is read.',
-    `1. GET  ${c}?search=<test number>            (also without the +; abort if anyone has the number)`,
-    `2. POST ${c}                                 {"data":[{contact A: fake name, example.com email, <test number>}]}`,
-    `3. GET  ${c}/<A>  and  ?search=<test number>, ?search=<A email>`,
-    `4. POST ${c}/<A>/archive                     {"reason":"${REASON}"}  (if 400/422, once more as {"data":{"reason":...}})`,
-    '5. GET  the same three reads, and again after 10 seconds',
-    `6. POST ${c}/<A>/archive                     (repeat)`,
-    `7. POST ${c}                                 {"data":[{contact B: same <test number>, other fake name and email}]}`,
-    '8. GET  search by number and by B email',
-    `9. POST ${c}/<id>/archive                    cleanup: only contacts carrying this run's own email`,
-  ]) out(line);
-}
-
-export async function main(argv, env, { fetch, sleep, out }) {
-  const unknown = argv.filter((a) => a !== '--dry-run');
-  if (unknown.length) {
-    out('refused: the only option is --dry-run; nothing sent');
-    return 2;
-  }
-  if (argv.includes('--dry-run')) {
-    dryRun(out);
-    return 0;
-  }
+export async function main(mode, env, { fetch, out, pub }) {
   const override = (env.CROWDED_BASE_URL ?? '').replace(/\/$/, '');
-  if (override && override !== BASE) {
-    out('refused: CROWDED_BASE_URL is not the Crowded sandbox; nothing sent');
-    return 2;
-  }
+  if (override && override !== BASE) { out('refused: not the sandbox; nothing sent'); return 2; }
   const token = env.CROWDED_SANDBOX_TOKEN || '';
   const chapter = env.CROWDED_SANDBOX_CHAPTER_ID || '';
-  if (!token || !/^[\w-]{1,64}$/.test(chapter)) {
-    out(`refused: CROWDED_SANDBOX_TOKEN ${token ? 'set' : 'missing'}, CROWDED_SANDBOX_CHAPTER_ID ${chapter ? 'set' : 'missing'} (must be a plain id); nothing sent`);
-    return 2;
+  const email = (env.CROWDED_TEST_EMAIL || '').trim();
+  if (!token || !/^[\w-]{1,64}$/.test(chapter) || !email.includes('@')) { out(`refused: token ${!!token} chapter ${!!chapter} email ${email.includes('@')}`); return 2; }
+  const scrub = (s) => String(s)
+    .split(token).join('<r>').split(chapter).join('<r>')
+    .replace(/[^\s"']+@[^\s"']+/g, '<email>')
+    .replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi, '<uuid>')
+    .replace(/https?:\/\/\S+/g, '<url>')
+    .replace(/\d{5,}/g, '<n>')
+    .slice(0, 300);
+  const result = { mode, steps: [] };
+  const names = (v) => (v && typeof v === 'object' ? Object.keys(Array.isArray(v) ? (v[0] ?? {}) : v).filter((k) => /^[A-Za-z]{1,30}$/.test(k)).join(',') : typeof v);
+
+  async function call(label, method, path, body) {
+    const res = await fetch(`${BASE}/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify({ data: body }) }),
+      signal: globalThis.AbortSignal.timeout(60_000),
+    });
+    const json = await res.json().catch(() => null);
+    const data = json && typeof json === 'object' && 'data' in json ? json.data : json;
+    out(`${new Date().toISOString()} ${label}: ${res.status} [${names(Array.isArray(data?.data) ? data.data : data)}]${res.ok ? '' : ` ${scrub(JSON.stringify(json))}`}`);
+    result.steps.push({ label, status: res.status, at: new Date().toISOString(), body: json });
+    return { ok: res.ok, status: res.status, data };
   }
+  const list = (d) => (Array.isArray(d) ? d : Array.isArray(d?.data) ? d.data : []);
+  const c = `chapters/${chapter}`;
 
-  const run = randomBytes(6).toString('hex');
-  const mobile = `+120255501${String(randomInt(0, 100)).padStart(2, '0')}`;
-  const A = { firstName: 'Zzprobe', lastName: 'Donotuse', mobile, email: `archive-probe-a-${run}@example.com`, dateOfBirth: '1990-01-01' };
-  const B = { firstName: 'Zzprobe', lastName: 'Secondfake', mobile, email: `archive-probe-b-${run}@example.com`, dateOfBirth: '1990-01-01' };
-  const ours = new Set([A.email, B.email]);
-  const mine = new Set(); // ids proven to be this run's: the record with that id carries one of this run's emails
-  const secrets = [token, chapter, mobile, digits(mobile), A.email, B.email, run];
-  const emit = (line) => {
-    let s = String(line);
-    for (const v of [...secrets].filter((x) => x.length >= 3).sort((a, b) => b.length - a.length)) s = s.split(v).join('<redacted>');
-    out(s);
-  };
+  const found = await call('find contact', 'GET', `${c}/contacts?search=${encodeURIComponent(email)}`);
+  let contact = list(found.data).find((x) => String(x.email).toLowerCase() === email.toLowerCase());
 
-  const contacts = `chapters/${chapter}/contacts`;
-  let sent = 0;
-  async function call(method, path, { query, body } = {}) {
-    const rest = path === contacts ? '' : path.startsWith(`${contacts}/`) ? path.slice(contacts.length + 1) : undefined;
-    const archiveId = rest?.endsWith('/archive') ? rest.slice(0, -'/archive'.length) : undefined;
-    const allowed = (method === 'GET' && rest !== undefined && (rest === '' || safeId(rest)))
-      || (method === 'POST' && rest === '')
-      || (method === 'POST' && archiveId !== undefined && mine.has(archiveId));
-    const url = new globalThis.URL(`${BASE}/${path}`);
-    for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, String(v));
-    if (!allowed || url.protocol !== 'https:' || url.host !== HOST) throw new Error('request not allowed');
-    if (sent++ > 0) await sleep(1000);
-    try {
-      const res = await fetch(url.href, {
-        method,
-        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        redirect: 'manual',
-        signal: globalThis.AbortSignal.timeout(20000),
-      });
-      let parsed;
-      try {
-        parsed = await res.json();
-      } catch {
-        parsed = undefined;
-      }
-      return { status: res.status, ok: res.status >= 200 && res.status < 300, body: parsed };
-    } catch {
-      return { status: 0, ok: false, body: undefined }; // HTTP 0 = no answer (network or timeout)
+  if (mode === 'setup') {
+    for (let i = 0; !contact && i < 4; i++) {
+      const mobile = `+120255501${String(randomInt(0, 100)).padStart(2, '0')}`;
+      const made = await call('create contact', 'POST', `${c}/contacts`, [{ firstName: 'Zzprobe', lastName: 'Embed', mobile, email, dateOfBirth: '1990-01-01' }]);
+      const row = list(made.data)[0];
+      if (row?.status === 'Active') contact = row;
+      else out(`create contact item: ${scrub(JSON.stringify(row?.error ?? row?.status ?? null))}`);
     }
   }
+  if (!contact) { out('no test contact; stopping'); finish(); return 1; }
+  result.contactId = contact.id;
 
-  async function search(term) {
-    const items = [];
-    for (let offset = 0, page = 0; page < 20; page++) {
-      const r = await call('GET', contacts, { query: { search: term, 'pagination[limit]': 100, 'pagination[offset]': offset } });
-      const got = r.ok ? listOf(r.body) : undefined;
-      if (!got) return { ok: false, status: r.status, items };
-      items.push(...got.filter(isObj));
-      offset += got.length;
-      const total = r.body?.meta?.pagination?.total ?? r.body?.data?.meta?.pagination?.total;
-      if (got.length === 0 || (typeof total === 'number' ? offset >= total : got.length < 100)) return { ok: true, status: r.status, items };
-    }
-    return { ok: false, status: 200, items };
+  if (mode === 'setup') {
+    const opened = await call('open per-diem', 'POST', `${c}/accounts`, { items: [{ contactId: contact.id, product: 'perdiem', withDigitalCard: true }], idempotencyKey: randomUUID() });
+    for (const r of opened.data?.results ?? []) out(`per-diem item: error=${!!r.error} account=${!!r.accountCreated} card=${!!r.cardCreated} ${r.error ? scrub(`${r.errorCode} ${r.message}`) : ''}`);
   }
 
-  const getOne = (id) => call('GET', `${contacts}/${id}`);
-  const isOurs = (record) => isObj(record) && ours.has(lower(record.email));
-  /** Adds an id to `mine` only when the vendor's own record for it carries this run's email. */
-  async function claim(id) {
-    if (!safeId(id)) return false;
-    if (mine.has(String(id))) return true;
-    const r = await getOne(String(id));
-    if (r.ok && isOurs(r.body?.data)) mine.add(String(id));
-    return mine.has(String(id));
+  const accounts = await call('list accounts', 'GET', `${c}/accounts`);
+  result.accounts = list(accounts.data).filter((a) => a.contactId === contact.id || a.product === 'checking' || a.product === 'org')
+    .map((a) => ({ id: a.id, product: a.product, status: a.status, balance: a.balance, hold: a.hold, available: a.available }));
+  const cards = await call('list cards', 'GET', `${c}/cards?filter%5BdepositProduct%5D%5B%5D=perdiem`);
+  result.cards = list(cards.data).filter((x) => x.contactId === contact.id);
+  out(`per-diem cards for the test contact: ${result.cards.length}`);
+
+  const cols = await call('list collections', 'GET', `${c}/collections?search=${encodeURIComponent(TITLE)}`);
+  let col = list(cols.data).find((x) => x.title === TITLE);
+  if (mode === 'setup') {
+    if (!col) col = (await call('create collection', 'POST', `${c}/collections`, { title: TITLE })).data;
+    if (col?.id) {
+      const intent = await call('create payment intent', 'POST', `${c}/collections/${col.id}/intents`, { contactId: contact.id, requestedAmount: 2000, payerIp: '203.0.113.10', userConsented: true });
+      result.collectionId = col.id;
+      result.intent = intent.data;
+      out(`payment link present: ${typeof intent.data?.paymentUrl === 'string'}`);
+    }
+    const tok = await call('embedded token', 'POST', `${c}/contacts/${contact.id}/embedded-token`);
+    result.embedded = tok.data;
+    out(`token expiresIn: ${Number(tok.data?.expiresIn) || 'none'}`);
+  } else if (col?.id) {
+    const intents = await call('list intents', 'GET', `${c}/collections/${col.id}/intents`);
+    result.intents = list(intents.data);
+    for (const i of result.intents) for (const p of i.payments ?? []) out(`payment: ${scrub(`${p.method} ${p.status} ${p.incompleteReason ?? ''}`)}`);
   }
+  finish();
+  return 0;
 
-  async function observe(label, id, email) {
-    const g = await getOne(id);
-    const d = g.body?.data;
-    emit(`${label}.get_by_id: HTTP ${g.status} status=${statusWord(d?.status)} archivedAt_set=${Boolean(d?.archivedAt)}`);
-    const byPhone = await search(mobile);
-    const byEmail = await search(email);
-    const hit = (r) => r.items.find((c) => String(c.id) === id);
-    for (const [name, r] of [['phone_search', byPhone], ['email_search', byEmail]]) {
-      const h = hit(r);
-      emit(`${label}.${name}: HTTP ${r.status} returns_contact=${r.ok ? Boolean(h) : 'unknown'} status=${statusWord(h?.status)}`);
-    }
-    return { get: g, byPhone, found: byPhone.ok ? Boolean(hit(byPhone)) : 'unknown', status: statusWord(hit(byPhone)?.status) };
+  function finish() {
+    const key = randomBytes(32);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const body = Buffer.concat([cipher.update(JSON.stringify(result), 'utf8'), cipher.final()]);
+    const wrapped = publicEncrypt({ key: pub, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, key);
+    const blob = [wrapped, iv, cipher.getAuthTag(), body].map((b) => b.toString('base64')).join('.');
+    for (let i = 0; i < blob.length; i += 120) out(`ENC ${blob.slice(i, i + 120)}`);
   }
-
-  async function create(label, details) {
-    const r = await call('POST', contacts, { body: { data: [details] } });
-    const e = Array.isArray(r.body?.data) ? r.body.data[0] : undefined;
-    const hasId = isObj(e) && safeId(e.id);
-    const errorText = lower(JSON.stringify([e?.error ?? null, r.ok ? null : r.body ?? null]));
-    emit(`${label}.create: HTTP ${r.status} entry_status=${statusWord(e?.status)} has_id=${hasId} has_error=${Boolean(e?.error)} error_mentions_duplicate=${/duplicat|already|exist|unique|taken/.test(errorText)}`);
-    emit(`${label}.create_keys: ${keyNames(r.body)}`);
-    let id = hasId && (await claim(e.id)) ? String(e.id) : undefined;
-    if (!id) {
-      const s = await search(details.email);
-      const h = s.items.find((c) => lower(c.email) === details.email);
-      if (h && (await claim(h.id))) id = String(h.id);
-    }
-    const created = id !== undefined && r.ok && hasId && e.status !== 'Failed';
-    return { id, created, response: r };
-  }
-
-  async function archive(label, id) {
-    const path = `${contacts}/${id}/archive`;
-    let r = await call('POST', path, { body: { reason: REASON } });
-    emit(`${label}: HTTP ${r.status} status=${statusWord(r.body?.data?.status)}`);
-    if (r.status === 400 || r.status === 422) {
-      r = await call('POST', path, { body: { data: { reason: REASON } } });
-      emit(`${label}_wrapped_body: HTTP ${r.status} status=${statusWord(r.body?.data?.status)}`);
-    }
-    if (!r.ok) emit(`${label}_keys: ${keyNames(r.body)}`);
-    return r;
-  }
-
-  const answers = {
-    archive_accepted: 'unknown',
-    archived_still_in_phone_search: 'unknown',
-    archived_status_in_search: 'unknown',
-    archived_still_in_phone_search_after_10s: 'unknown',
-    repeat_archive_http: 'unknown',
-    same_number_new_contact_created: 'unknown',
-    new_contact_is_the_old_record: 'unknown',
-    first_phone_match_is_the_archived_one: 'unknown',
-  };
-  let completed = false;
-  let createAttempted = false;
-  try {
-    for (const term of [mobile, digits(mobile)]) {
-      const s = await search(term);
-      if (!s.ok) {
-        emit(`preflight: search failed, HTTP ${s.status}; nothing created`);
-        return 1;
-      }
-      if (s.items.some((c) => digits(c.mobile).endsWith(digits(mobile).slice(-10)))) {
-        emit('preflight: the test number already exists; nothing created (run again to draw another number)');
-        return 1;
-      }
-    }
-    emit('preflight: number_free=true');
-
-    createAttempted = true;
-    const a = await create('first', A);
-    if (!a.created) {
-      emit('stopped: the first contact was not created');
-      return 1;
-    }
-    const before = await observe('before_archive', a.id, A.email);
-    emit(`before_archive.phone_stored_as_sent: ${before.get.body?.data?.mobile === mobile}`);
-    emit(`before_archive.name_stored_as_sent: ${before.get.body?.data?.firstName === A.firstName && before.get.body?.data?.lastName === A.lastName}`);
-    emit(`before_archive.contact_keys: ${keyNames(before.get.body?.data)}`);
-
-    const first = await archive('archive', a.id);
-    answers.archive_accepted = first.ok || (await getOne(a.id)).body?.data?.status === 'Archived';
-    if (!answers.archive_accepted) {
-      emit('stopped: archive was not accepted');
-      return 1;
-    }
-    const after = await observe('after_archive', a.id, A.email);
-    answers.archived_still_in_phone_search = after.found;
-    answers.archived_status_in_search = after.status;
-    await sleep(10000);
-    const later = await observe('after_10s', a.id, A.email);
-    answers.archived_still_in_phone_search_after_10s = later.found;
-
-    answers.repeat_archive_http = (await archive('repeat_archive', a.id)).status;
-
-    const b = await create('second', B);
-    answers.same_number_new_contact_created = b.created && b.id !== a.id ? true : b.response.status === 0 || b.response.status >= 500 ? 'unknown' : false;
-    answers.new_contact_is_the_old_record = b.id === undefined ? false : b.id === a.id;
-    const all = await search(mobile);
-    if (all.ok) {
-      const exact = all.items.filter((c) => c.mobile === mobile);
-      emit(`after_second.phone_search: matches=${exact.length} statuses=${exact.map((c) => statusWord(c.status)).join(',') || 'none'}`);
-      answers.first_phone_match_is_the_archived_one = exact.length > 0 && String(exact[0].id) === a.id && exact[0].status === 'Archived';
-    }
-    completed = true;
-    return 0;
-  } catch (e) {
-    emit(`internal error: ${/^[A-Za-z]{1,32}$/.test(e?.name) ? e.name : 'unknown'}`);
-    return 1;
-  } finally {
-    let clean = true;
-    if (createAttempted) {
-      try {
-        for (const email of ours) {
-          const s = await search(email);
-          if (!s.ok) clean = false;
-          for (const c of s.items) if (lower(c.email) === email) await claim(c.id);
-        }
-        let n = 0;
-        for (const id of mine) {
-          n++;
-          let d = (await getOne(id)).body?.data;
-          if (d?.status !== 'Archived') {
-            await archive(`cleanup.archive_${n}`, id);
-            d = (await getOne(id)).body?.data;
-          }
-          const done = d?.status === 'Archived';
-          if (!done) clean = false;
-          emit(`cleanup.contact_${n}: archived=${done} status=${statusWord(d?.status)}`);
-        }
-      } catch {
-        clean = false;
-      }
-    }
-    emit('--- answers ---');
-    for (const [k, v] of Object.entries(answers)) emit(`${k}: ${v}`);
-    emit(`completed: ${completed}`);
-    emit(`cleanup_complete: ${clean}`);
-    emit('--- end ---');
-    if (!clean) process.exitCode = 1;
-  }
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const sleep = (ms) => new Promise((r) => globalThis.setTimeout(r, ms));
-  const code = await main(process.argv.slice(2), process.env, { fetch: globalThis.fetch, sleep, out: (l) => console.log(l) });
-  process.exitCode = process.exitCode || code;
 }

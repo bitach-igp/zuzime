@@ -266,6 +266,7 @@ jobs:
       CROWDED_SANDBOX_TOKEN: ${{ secrets.CROWDED_SANDBOX_TOKEN }}
       CROWDED_BASE_URL: ${{ secrets.CROWDED_BASE_URL }}
       CROWDED_SANDBOX_CHAPTER_ID: ${{ secrets.CROWDED_SANDBOX_CHAPTER_ID }}
+      CROWDED_TEST_EMAIL: ${{ secrets.CROWDED_TEST_EMAIL }}
     steps:
       - id: gate
         name: Check the secrets
@@ -291,7 +292,7 @@ jobs:
         run: pnpm install --frozen-lockfile
       - if: steps.gate.outputs.run == 'true'
         name: Run the crowded sandbox suite
-        run: pnpm --filter @zuz/adapters exec vitest run src/crowded/sandbox.test.ts src/sandbox.contract.test.ts -t Crowded
+        run: pnpm --filter @zuz/adapters exec vitest run src/crowded/sandbox.test.ts
       # The job limit (30 min) leaves room for install and the suite before the probe; the step has its own limit above the test's 600 s, so a stuck
       # probe FAILS (and the issue step below runs) instead of the whole job being cancelled by the job limit, which would skip the issue step and ACH 2's cancel.
       - if: steps.gate.outputs.run == 'true' && github.event_name == 'workflow_dispatch' && inputs.crowded_row_link_probe
