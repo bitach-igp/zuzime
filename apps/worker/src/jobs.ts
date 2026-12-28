@@ -12,6 +12,7 @@ import { AUTH_EVENT_CYCLE_MS } from '@zuz/api/auth/auth-events';
 import { cardIssuingProcessor } from '@zuz/api/cards/settlement';
 import type { Database } from '@zuz/api/db';
 import { PostgresAllowanceActivities } from '@zuz/api/institutions/allowance/activities';
+import { JoinRequestStore } from '@zuz/api/institutions/join/store';
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { NoticeGate } from '@zuz/api/notify/gate';
@@ -39,6 +40,7 @@ import { VOID_STALE_CYCLE_MS, VoidStaleConversionsJob } from './fx/void-stale.ts
 import { ALLOWANCE_PENDING_CYCLE_MS, AllowancePendingJob } from './institutions/allowance-pending-job.ts';
 import { DepositReconcileJob } from './institutions/deposit-reconcile.ts';
 import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.ts';
+import { JOIN_EXPIRY_CYCLE_MS, JoinExpiryJob } from './institutions/join-expiry-job.ts';
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { FOUNDING_ALERT_CYCLE_MS, FoundingAlertJob } from './staff/founding-alert.ts';
@@ -230,6 +232,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const achHolds = new ReleaseHoldsJob(s.transfers, s.loads, clock);
   const requests = new ExpireRequestsJob(s.requests, clock);
   const inviteExpiry = new ExpireInvitesJob(s.recipientInvites, s.requestLinks, clock);
+  const joinExpiry = new JoinExpiryJob(new JoinRequestStore(db, s.pii), clock);
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
   // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
@@ -446,6 +449,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'us-funding-sweep', scope: 'market', everyMs: US_FUNDING_SWEEP_CYCLE_MS, run: async () => ((await s.flags.isOn(US_BANKING_FLAG)) ? s.usFunding.sweep(market, clock()) : { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] }) },
     { name: 'p2p-expire-requests', scope: 'club', everyMs: EXPIRE_CYCLE_MS, run: () => requests.run() },
     { name: 'p2p-expire-invites', scope: 'club', everyMs: EXPIRE_INVITES_CYCLE_MS, run: () => inviteExpiry.run() },
+    { name: 'join-expire-requests', scope: 'club', everyMs: JOIN_EXPIRY_CYCLE_MS, run: () => joinExpiry.run() },
     { name: 'auto-reload', scope: 'market', everyMs: AUTO_RELOAD_CYCLE_MS, run: () => autoReload.run() },
     { name: 'agent-expire-intents', scope: 'club', everyMs: EXPIRE_INTENTS_CYCLE_MS, run: () => intents.run() },
     { name: 'agent-notify-intents', scope: 'club', everyMs: NOTIFY_INTENTS_CYCLE_MS, run: () => intentNotices.run() },

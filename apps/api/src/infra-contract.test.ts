@@ -11,6 +11,7 @@ import pg from 'pg';
 import { describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { apiConfigSchema, AUTH_PASSKEY_PORT, loadApiConfig, loadWorkerConfig, PROVIDER_PORTS, workerConfigSchema } from './config.ts';
+import { isHttpsOrigin } from './web-links.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const read = (p: string): string => fs.readFileSync(path.join(ROOT, p), 'utf8');
@@ -925,6 +926,38 @@ describe('TST-INS-022: only staging can name the institution with an existing US
     for (const file of ['infra/terraform/envs/prod/main.tf', 'infra/terraform/envs/prod/variables.tf', 'infra/terraform/envs/prod/outputs.tf', 'infra/preview/main.tf', 'infra/preview/variables.tf']) {
       expect(read(file), file).not.toMatch(/us_banking_sandbox/i);
     }
+  });
+});
+
+// T-2093: the member app's web origin, which the join link, the invite links and the assistants' consent address are built on.
+describe('TST-INS-031: staging can pass the member app origin (T-2093)', () => {
+  const staging = read('infra/terraform/envs/staging/main.tf');
+  const moduleBody = (name: string) => staging.slice(staging.indexOf(`module "${name}" {`), staging.indexOf('\nmodule "', staging.indexOf(`module "${name}" {`) + 10));
+  const variable = () => /variable "member_app_url" \{[\s\S]*?\n\}/.exec(read('infra/terraform/envs/staging/variables.tf'))?.[0] ?? '';
+
+  it('maps the variable to the key for the api and worker only, and only when set', () => {
+    expect(staging).toMatch(/member_app_env\s*=\s*var\.member_app_url == "" \? tomap\(\{\}\) : tomap\(\{ MEMBER_APP_URL = var\.member_app_url \}\)/);
+    for (const name of ['api', 'worker']) expect(moduleBody(name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.member_app_env/);
+    // The definition and the two merges are the only uses, so no other service or shared map carries it.
+    expect(staging.match(/member_app_env/g)).toHaveLength(3);
+    expect(staging.match(/MEMBER_APP_URL/g)).toHaveLength(1);
+    expect(variable()).toMatch(/default\s*=\s*""/);
+  });
+
+  it('takes one bare https origin, which the links and the cross-origin answer take as well', () => {
+    const pattern = /condition\s*=\s*var\.member_app_url == "" \|\| can\(regex\("([^"\\]+)", var\.member_app_url\)\)/.exec(variable())?.[1];
+    expect(pattern).toBeDefined();
+    const rule = new RegExp(pattern!);
+    for (const v of ['https://app.example.com', 'https://example.com', 'https://a-b.xn--p1ai']) {
+      expect(rule.test(v), v).toBe(true);
+      expect(isHttpsOrigin(v), v).toBe(true);
+    }
+    for (const v of [
+      'http://app.example.com', 'app.example.com', 'https://', 'https://localhost', 'https://app.example.com/', 'https://app.example.com/welcome',
+      'https://*.example.com', 'https://app.example.com?a=1', 'https://app.example.com#a', 'https://user@app.example.com', 'https://app.example.com:443',
+      'https://APP.example.com', 'https://192.0.2.1', 'https://app..example.com', 'https://-app.example.com', ' https://app.example.com',
+      'https://app.example.com https://b.example.com', 'https://app.example.com,https://b.example.com', 'https://app.example.com\n',
+    ]) expect(rule.test(v), v).toBe(false);
   });
 });
 
