@@ -1,0 +1,141 @@
+// TST-WAL-002 (T-2083): the payment page on our own address, apart from the app: its token, its headers, its text and the script that listens to
+// the frame. The whole path through the app is in load-crowded.test.ts.
+import { createHash } from 'node:crypto';
+import vm from 'node:vm';
+import { describe, expect, it } from 'vitest';
+import { DomainError, money } from '@zuz/domain';
+import { StaticFlags } from '../billing/capabilities.ts';
+import type { HttpRequest } from '../http.ts';
+import { payPageHandlers, PayPageLinks, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
+
+const T = new Date('2026-12-28T09:00:00Z');
+const ID = '01890000-0000-7000-8000-000000000001';
+const EMBED = 'https://collect.vendor.example/collection/c1/embedded?collectintentuuid=i1&x="><script>alert(1)</script>&options=e30%3D';
+const index = (value: string, context: string) => createHash('sha256').update(`${context}|${value}`).digest();
+
+const links = (issuer = 'https://api.zuz.example') => new PayPageLinks({ issuer, index });
+const on = new StaticFlags(undefined, { 'funding.ach': true });
+function page(payable: (id: string) => Promise<Payable | undefined> = async () => ({ embedUrl: EMBED, amount: money(12_345n, 'USD') }), flags = on) {
+  const l = links();
+  const asked: string[] = [];
+  const handler = payPageHandlers({ links: l, flags, loads: { payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
+  const open = (token: string, now = T) => handler({ params: { token }, now, traceId: 't', headers: {} } as unknown as HttpRequest);
+  const token = l.urlFor(ID, undefined, T)!.split('/').at(-1)!;
+  return { open, token, asked };
+}
+
+describe('the address', () => {
+  it('lives an hour, or until the vendor page lapses when that is sooner', () => {
+    const l = links();
+    const token = (expiresAt?: string) => l.urlFor(ID, expiresAt, T)!.split('/').at(-1)!;
+    const at = (ms: number) => new Date(T.getTime() + ms);
+    expect(l.read(token(), at(TOKEN_TTL_MS - 1000))).toBe(ID);
+    expect(l.read(token(), at(TOKEN_TTL_MS))).toBeUndefined();
+    const soon = token(at(60_000).toISOString());
+    expect(l.read(soon, at(59_000))).toBe(ID);
+    expect(l.read(soon, at(60_000))).toBeUndefined();
+    expect(l.read(token(at(9 * TOKEN_TTL_MS).toISOString()), at(TOKEN_TTL_MS))).toBeUndefined();
+  });
+
+  it('is offered only on https', () => {
+    expect(links('http://localhost:3000').urlFor(ID, undefined, T)).toBeUndefined();
+  });
+});
+
+describe('the page', () => {
+  it('frames only the load\'s vendor origin, lets nobody frame it, and keeps its address to itself', async () => {
+    const { open, token } = page();
+    const r = await open(token);
+    const csp = r.headers!['content-security-policy']!;
+    const nonce = /'nonce-([^']+)'/.exec(csp)![1]!;
+    expect(csp).toBe(`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; frame-src https://collect.vendor.example; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+    expect(r.headers).toMatchObject({ 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'x-robots-tag': 'noindex' });
+    const html = r.body as string;
+    expect(html.match(/<script/g)).toHaveLength(1);
+    expect(html).toContain(`<script nonce="${nonce}">`);
+    expect(html).toContain('sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts allow-forms allow-same-origin"');
+    expect(html).toContain('allow="payment"');
+    expect(html).toContain('$123.45');
+    expect((await open(token)).headers!['content-security-policy']).not.toBe(csp);
+  });
+
+  it('says in English and Hebrew what the bank statement may show', async () => {
+    const { open, token } = page();
+    const html = (await open(token)).body as string;
+    expect(html).toContain("Your bank statement may show our banking partner's name along with your organization's.");
+    expect(html).toMatch(/<p lang="he" dir="rtl">[^<]*בדף החשבון[^<]*השותף הבנקאי[^<]*<\/p>/);
+  });
+
+  it('a load with nothing to pay, a refusal, an outage and a bad token each answer a page with no frame', async () => {
+    const answer = async (f: () => Promise<Payable | undefined>) => {
+      const p = page(f);
+      return p.open(p.token);
+    };
+    const fail = (code: 'PROVIDER_UNAVAILABLE' | 'IDEMPOTENCY_CONFLICT' | 'VALIDATION_FAILED') => async (): Promise<Payable> => {
+      throw new DomainError(code, 'secret detail');
+    };
+    for (const [f, status] of [[async () => undefined, 404], [fail('IDEMPOTENCY_CONFLICT'), 404], [fail('VALIDATION_FAILED'), 404], [fail('PROVIDER_UNAVAILABLE'), 503]] as const) {
+      const r = await answer(f);
+      expect(r.status).toBe(status);
+      expect(r.headers!['content-type']).toBe('text/html; charset=utf-8');
+      expect(r.headers!['content-security-policy']).toContain("frame-src 'none'");
+      expect(r.body as string).not.toMatch(/<iframe|secret detail/);
+      expect(r.body as string).toMatch(/lang="he"/);
+    }
+    const p = page();
+    expect((await p.open('x')).status).toBe(404);
+    expect(p.asked).toEqual([]);
+    const off = page(undefined, new StaticFlags(undefined, {}));
+    expect((await off.open(off.token)).status).toBe(404);
+    expect(off.asked).toEqual([]);
+  });
+
+  it('asks the vendor a bounded number of times a minute, and a bad token uses none of them', async () => {
+    const p = page();
+    for (let i = 0; i < PAGES_PER_MINUTE + 5; i++) await p.open('bad');
+    for (let i = 0; i < PAGES_PER_MINUTE; i++) expect((await p.open(p.token)).status).toBe(200);
+    expect((await p.open(p.token)).status).toBe(429);
+    expect(p.asked).toHaveLength(PAGES_PER_MINUTE);
+    expect((await p.open(p.token, new Date(T.getTime() + 60_000))).status).toBe(200);
+  });
+});
+
+describe('a message from the frame', () => {
+  /** Runs the page's own script over a stand-in document and returns how to send it a message. */
+  const listening = async () => {
+    const { open, token } = page();
+    const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec((await open(token)).body as string)![1]!;
+    const frame = { contentWindow: {} };
+    const done = { hidden: true };
+    let listener: ((e: unknown) => void) | undefined;
+    vm.runInNewContext(script, {
+      document: { getElementById: (id: string) => (id === 'pay' ? frame : id === 'done' ? done : null) },
+      window: { addEventListener: (type: string, f: (e: unknown) => void) => type === 'message' && (listener = f) },
+    });
+    return { frame, done, send: (e: object) => listener!(e) };
+  };
+  const origin = 'https://collect.vendor.example';
+  const success = { type: 'CrowdedPaymentSuccess' };
+
+  it('from the vendor\'s frame and origin only, shows where to look next and nothing else', async () => {
+    const { frame, done, send } = await listening();
+    send({ origin: 'https://evil.example', source: frame.contentWindow, data: success });
+    send({ origin: `${origin}.evil.example`, source: frame.contentWindow, data: success });
+    send({ origin: 'null', source: frame.contentWindow, data: success });
+    send({ origin, source: {}, data: success });
+    send({ origin, source: frame.contentWindow, data: { type: 'CrowdedPaymentFailure' } });
+    send({ origin, source: frame.contentWindow, data: null });
+    expect(done.hidden).toBe(true);
+    send({ origin, source: frame.contentWindow, data: success });
+    expect(done.hidden).toBe(false);
+  });
+
+  it('the text it shows does not say that the money arrived', async () => {
+    const { open, token } = page();
+    const html = (await open(token)).body as string;
+    const done = /<div id="done" hidden>([\s\S]*?)<\/div>/.exec(html)![1]!;
+    expect(done).toContain('Go back to the app');
+    expect(done).not.toMatch(/received|succeeded|complete/i);
+    expect(html).not.toMatch(/fetch\(|XMLHttpRequest|postMessage/);
+  });
+});

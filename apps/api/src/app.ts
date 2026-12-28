@@ -132,6 +132,7 @@ import { FundingLinks, fundingLinkHandlers } from './billing/funding-links.ts';
 import { FeeAuthorizationService } from './billing/fee-authorization.ts';
 import { feeAuthorizationHandlers } from './billing/fee-authorization-handlers.ts';
 import { HouseholdService, householdHandlers } from './wallet/household.ts';
+import { PayPageLinks, payPageHandlers } from './wallet/pay-page.ts';
 import { TransactionService, transactionHandlers } from './wallet/transactions.ts';
 import { EntitlementService } from './billing/entitlements.ts';
 import { MembershipService, type Membership } from './billing/memberships.ts';
@@ -485,7 +486,8 @@ function buildServices(o: AppOptions) {
   // Hosted loads take the payer from the per-diem owner when a `member-account` binding exists (T-1450); a Crowded funding binding takes hosted loads only.
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const fundingProvider = o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator';
-  const loads = new LoadService({ db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) }) } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
+  const payPageLinks = new PayPageLinks({ issuer: o.issuer, index: (v, c) => pii.index(v, c) });
+  const loads = new LoadService({ payPage: payPageLinks, db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) }) } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
   webhooks.bind(FUNDING_PROVIDER, { verifier: loads.webhookVerifier(), process: (e) => loads.applyWebhook(e, clock.now()).then(() => undefined) });
   const autoReload = new AutoReloadService(o.db, accounts, loads, flags, o.market);
   const p2pLimits = new P2pLimitService(o.db, memberships, entitlements, plans);
@@ -553,7 +555,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf, pii };
+  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, payPageLinks, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf, pii };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -685,6 +687,7 @@ export function createApp(o: AppOptions): App {
     ...fundingLinkHandlers(s.fundingLinks, o.db, s.displayNames, s.audit),
     ...householdHandlers(s.households),
     ...transactionHandlers(s.transactions),
+    ...payPageHandlers({ links: s.payPageLinks, flags: s.flags, loads: s.loads }),
     ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit), { links: new StaffIdpLinks({ db: o.db, audit: s.audit }), identity: s.identity, tokens: s.tokens, audit: s.audit }),
     ...applicationHandlers(s.applications),
     ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf })),

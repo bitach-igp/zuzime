@@ -5152,6 +5152,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/pay/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payment page of a hosted load, on our own address (public)
+         * @description REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while `funding.ach` is off; 429 past 120 pages a minute for one API process; 503 when the provider does not answer.
+         */
+        readonly get: operations["viewPaymentPage"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/payouts": {
         readonly parameters: {
             readonly query?: never;
@@ -17671,6 +17691,37 @@ export interface operations {
                 };
             };
             readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly viewPaymentPage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The page */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
+            /** @description A page that says the payment page cannot be shown */
+            readonly default: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
         };
     };
     readonly listPayouts: {

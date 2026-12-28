@@ -123,7 +123,9 @@ export function createServer(app: App, options: { role?: ServiceRole; log?: Logg
     }
     const contentType = out.headers?.['content-type'] ?? 'application/json; charset=utf-8';
     res.writeHead(out.status, { ...out.headers, 'content-type': contentType, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-request-id': requestId });
-    res.end(out.body === undefined ? '' : JSON.stringify(out.body, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)));
+    // A page (T-2083) is sent as its handler wrote it; everything else is JSON.
+    if (typeof out.body === 'string' && contentType.startsWith('text/html')) res.end(out.body);
+    else res.end(out.body === undefined ? '' : JSON.stringify(out.body, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)));
     finish(out.status);
   });
 }
