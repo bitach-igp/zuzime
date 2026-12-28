@@ -255,7 +255,7 @@ describe('what an approval makes (TST-INS-031)', () => {
       action: 'institution.join.approve',
       subject: `institution:${inst}`,
       reason: 'join_request_approved',
-      payload: { requestId: r.id, memberId: r.memberId, fields: ['phone', 'category', 'firstName', 'lastName', 'email', 'dateOfBirth'] },
+      payload: { requestId: r.id, memberId: r.memberId, fields: ['phone', 'category', 'firstName', 'lastName', 'email', 'dateOfBirth'], noticeVersion: 'partner-email-v1' },
     });
     for (const v of [r.phone, DETAILS.firstName, DETAILS.lastName, DETAILS.email, DETAILS.dateOfBirth, DETAILS.category]) expect(JSON.stringify(entry)).not.toContain(v);
     expect((await app.services.audit.verify()).ok).toBe(true);

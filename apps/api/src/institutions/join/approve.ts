@@ -73,7 +73,7 @@ export function approveJoinHandlers(d: JoinDeps): Record<string, Handler> {
             await tx.query(`update org.member set status = 'verified', member_party_id = $2, updated_at = $3 where id = $1`, [r.memberId, partyId, now]);
             if (!(await store.approve(tx, institutionId, r.id, principal.partyId, now))) throw ended(r);
             await d.audit.record(
-              { actorId: principal.partyId, actorRole, action: 'institution.join.approve', subject: `institution:${institutionId}`, reason: 'join_request_approved', payload: { requestId: r.id, memberId: r.memberId, fields: FIELDS } },
+              { actorId: principal.partyId, actorRole, action: 'institution.join.approve', subject: `institution:${institutionId}`, reason: 'join_request_approved', payload: { requestId: r.id, memberId: r.memberId, fields: FIELDS, noticeVersion: given.noticeVersion } },
               now,
               inTx(tx),
             );
