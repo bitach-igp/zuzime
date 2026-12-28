@@ -110,6 +110,7 @@ describe('buildJobs (T-0022)', () => {
       'us-funding-sweep': 300,
       'p2p-expire-requests': 900,
       'p2p-expire-invites': 900,
+      'join-expire-requests': 900,
       'auto-reload': 900,
       'agent-expire-intents': 900,
       'agent-notify-intents': 60,
@@ -136,7 +137,7 @@ describe('buildJobs (T-0022)', () => {
   it('gives every job a scope: market jobs sweep their own market\'s rows, club jobs run one at a time in the club (T-0028)', () => {
     const byScope = (scope: string) => jobs.filter((j) => j.scope === scope).map((j) => j.name).sort();
     expect(byScope('market')).toEqual(['ach-release-holds', 'addon-fulfil', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
-    expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'kyb-refresh', 'metrics-recon', 'monitoring', 'notice-release', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
+    expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'join-expire-requests', 'kyb-refresh', 'metrics-recon', 'monitoring', 'notice-release', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
     expect(jobs.every((j) => j.scope === 'market' || j.scope === 'club')).toBe(true);
   });
 
@@ -926,6 +927,29 @@ describe('notice-release (T-1852)', () => {
     now = MORNING;
     expect(await workers.IL.run()).toEqual({ sent: 1, dropped: 1, moved: 1, failed: 1, purged: 0 });
     expect(sent.map((n) => n.to)).toEqual([good.phone]);
+  });
+
+  it('a waiting email goes to the address the member gave, and one whose answer was lost is counted and never sent again (T-2097)', async () => {
+    const [good, bad] = [await member(), await member()];
+    const address = (m: { phone: string }) => `m${m.phone.slice(1)}@example.test`;
+    for (const m of [good, bad]) {
+      await il.services.fundingDetails.set(m.partyId, { firstName: 'Dana', lastName: 'Levi', email: address(m) }, now);
+      await queue(m.partyId, { channel: 'email' });
+    }
+    const asked: string[] = [];
+    answer = (n) => {
+      asked.push(n.to);
+      if (n.to === address(bad)) throw new Error(`lost ${n.to}`);
+    };
+    const { job, failed } = counted();
+    now = MORNING;
+    expect(await job.run()).toEqual({ ...NONE, sent: 1, dropped: 1 });
+    expect(sent).toMatchObject([{ channel: 'email', to: address(good), data: { amount: '$50.00' } }]);
+    expect(failed()).toMatchObject([{ 'notice.failed': 1 }]);
+    now = later(MORNING, 3_600_000);
+    expect(await workers.IL.run()).toEqual(NONE);
+    expect(asked.sort()).toEqual([address(good), address(bad)].sort());
+    expect(lines.join()).not.toContain('example.test');
   });
 
   it('a request text whose payer joined the opt-out list, and one whose payer closed the account, are both dropped (T-2007)', async () => {

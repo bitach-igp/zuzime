@@ -1,9 +1,11 @@
 // The member's funding details (T-0738, REQ-WAL-002, ADR-018 option 2). TST-WAL-002: legal first and last name, email and an optional date of
 // birth (or an invitation email only) are asked once and kept sealed; only the caller reads them back; the reader gives SubAccountService
 // `{ owner }` (the mobile unsealed from the account row) or `{ inviteEmail }`, and nothing when no row exists. Fixture data only.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -81,6 +83,26 @@ describe('TST-WAL-002: the funding details', () => {
   it('reads nothing for owner details when the account row is gone (no phone to give)', async () => {
     await app.services.fundingDetails.set(lone, OWNER, NOW);
     expect(await app.services.fundingDetails.read(lone)).toBeUndefined();
+  });
+
+  it("`emailOf` opens the member's own email alone; an invitation email, an erased row and no row are `undefined` (T-2097)", async () => {
+    const [own, invited, erased] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    const { fundingDetails, pii } = app.services;
+    for (const p of [own, erased]) await fundingDetails.set(p, OWNER, NOW);
+    await fundingDetails.set(invited, { inviteEmail: 'sarah.parent@example.test' }, NOW);
+    const open = vi.spyOn(pii, 'open');
+    expect(await fundingDetails.emailOf(own)).toBe(OWNER.email);
+    expect(open.mock.calls.map(([, column]) => column)).toEqual(['identity.member_funding_details.email']);
+    expect(await fundingDetails.emailOf(invited)).toBeUndefined();
+    // The app here keeps its accounts in memory; the erasure needs a row.
+    const accounts = new PostgresIdentityRepository(db, pii);
+    await accounts.createUser({ partyId: erased, phone: '+14155550129', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await accounts.setUserStatus(erased, 'closed');
+    await db.query('select identity.erase_closed_party($1::uuid, $2::bytea, $3::bytea)', [erased, randomBytes(32), pii.seal('', 'identity.user_account.phone')]);
+    expect(await fundingDetails.emailOf(erased)).toBeUndefined();
+    expect(await fundingDetails.emailOf(uuidv7(NOW))).toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(1);
+    open.mockRestore();
   });
 
   it('refuses bad input naming the field, changes nothing, and echoes no value', async () => {

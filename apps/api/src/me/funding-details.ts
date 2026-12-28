@@ -138,6 +138,13 @@ export class FundingDetailsService implements OwnerDetailsReader {
     return { ...(p.inviteEmail !== undefined ? { inviteEmail: p.inviteEmail } : { firstName: p.firstName!, lastName: p.lastName!, email: p.email!, ...(p.dateOfBirth ? { dateOfBirth: p.dateOfBirth } : {}) }), updatedAt: now.toISOString() };
   }
 
+  /** The member's own email, for `NoticeGate` (T-2097). An invitation email is another person's, so a row with no name of the member answers nothing. */
+  async emailOf(partyId: string): Promise<string | undefined> {
+    const r = await this.db.query<Pick<Row, 'email'>>('select email from identity.member_funding_details where party_id = $1 and first_name is not null and last_name is not null', [partyId]);
+    const row = r.rows[0];
+    return row && this.pii.open(row.email, COL.email);
+  }
+
   /** T-0752's reader: the owner contact with the mobile from the account row, or the invitation email, or nothing. */
   async read(partyId: string): Promise<SubAccountOwnerDetails | undefined> {
     const row = await this.load(partyId);

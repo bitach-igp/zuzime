@@ -469,7 +469,9 @@ function buildServices(o: AppOptions) {
   const phoneOptOuts = new PhoneOptOutService({ db: o.db, pii, audit });
   // T-1853: the notices of sends, payouts, payment requests and claimable invites go to a member through the gate. Security messages, sign-in codes and
   // messages to people without an account use the port.
-  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, optOuts: phoneOptOuts, clock: clock.now });
+  // An email goes to the address of the member's funding details (T-2097).
+  const fundingDetails = new FundingDetailsService({ db: o.db, pii, identity, audit });
+  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, optOuts: phoneOptOuts, emails: fundingDetails, clock: clock.now });
   const recipientInvites = new RecipientInviteService({ db: o.db, pii, identity, kyc, names: displayNames, notify: notifyPort, noticeGate, optOuts: phoneOptOuts, ...(o.invitesPerPhone !== undefined ? { invitesPerPhone: o.invitesPerPhone } : {}) });
   webhooks.bind('kyc', {
     verifier: kyc.webhookVerifier(),
@@ -495,7 +497,6 @@ function buildServices(o: AppOptions) {
   const p2pHolds = new P2pHoldService(o.db, ledger, accounts, transfers);
   const preferences = new PreferenceService(o.db);
   const helpCases = new HelpCases({ db: o.db, port: o.registry.resolve<ConciergePort>('concierge', o.market), provider: o.registry.bindingFor('concierge', o.market)?.provider ?? 'simulator', market: o.market, flags, clock: clock.now, pii });
-  const fundingDetails = new FundingDetailsService({ db: o.db, pii, identity, audit });
   const recipientProfile = new RecipientProfileService({ db: o.db, pii, flags });
   const qualification = new QualificationService({ db: o.db, pii, flags, audit, profiles: recipientProfile, ...(o.qualificationBases ? { bases: o.qualificationBases } : {}) });
   const evidence = new QualificationEvidenceService({

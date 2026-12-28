@@ -82,7 +82,7 @@ export interface PerDiemLegSpec {
   port: () => Promise<MemberAccountPort>;
   /** The transfer's idempotency key, and the key of the port call. */
   key: string;
-  kind: 'p2p' | 'allowance';
+  kind: 'p2p' | 'allowance' | 'topup';
   /** At most 80 characters (see `legMemo`). */
   memo: string;
   note: string;

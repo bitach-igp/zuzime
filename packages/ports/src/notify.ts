@@ -35,12 +35,16 @@ export type NotifyErrorCode = 'UNKNOWN_MESSAGE' | 'UNSUPPORTED_CHANNEL' | 'VALID
 
 export class NotifyError extends Error {
   readonly code: NotifyErrorCode;
+  /** The provider answered that it did not take the message. Without it the message may have gone. */
+  readonly notTaken: true | undefined;
   constructor(
     code: NotifyErrorCode,
     message: string,
+    opts: { notTaken?: true } = {},
   ) {
     super(message);
     this.code = code;
+    this.notTaken = opts.notTaken;
     this.name = 'NotifyError';
   }
 }

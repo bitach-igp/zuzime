@@ -48,6 +48,7 @@ their own flag checks.
 | `ach-release-holds` | `wallet/release-holds` | 5 min |
 | `p2p-expire-requests` | `p2p/expire-requests` | 15 min |
 | `p2p-expire-invites` | `p2p/expire-invites` (recipient invites and request links, T-1135) | 15 min |
+| `join-expire-requests` | `institutions/join-expiry-job` (join requests out of time end and lose their personal data, whatever `phase1.joinPage` says; at most 5,000 a run; T-2092) | 15 min |
 | `auto-reload` | `wallet/auto-reload-job` | 15 min |
 | `agent-expire-intents` | `agent/expire-intents` | 15 min |
 | `agent-notify-intents` | `apps/api` `intents/notices` (tells a member that assistant proposals are waiting: template `agent.intent`, push, else SMS; in quiet hours a push goes at once, while an SMS waits for the end of them, and so does everything for a member whose attempt failed; per member at most one attempt per 10 min, 10 attempts and 3 SMS per 24 h; T-1872) | 1 min |
