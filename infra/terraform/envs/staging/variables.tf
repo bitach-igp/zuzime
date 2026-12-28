@@ -181,3 +181,15 @@ variable "perdiem_test_enrolments" {
     error_message = "perdiem_test_enrolments must be at most 20 distinct lower-case enrolment uuids."
   }
 }
+
+# T-2258: the one institution whose US account is an existing account at the bank. envs/prod has no such variable, and the process refuses the key there.
+variable "us_banking_sandbox_link" {
+  description = "One <institution id>:<account holder id at the bank>: a lower-case uuid, one colon, then 1 to 64 letters, digits, _ or -. The API takes that account as the institution's US account when it links. Not a secret. The default null passes nothing, and every institution links the usual way."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.us_banking_sandbox_link == null || can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[A-Za-z0-9_-]{1,64}$", var.us_banking_sandbox_link))
+    error_message = "us_banking_sandbox_link must be a lower-case institution uuid, one colon, and an account holder id of 1 to 64 letters, digits, _ or -."
+  }
+}

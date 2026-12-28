@@ -5,6 +5,8 @@
 // - `platform`: a sub-account under the platform company's entity, which Zuz ops onboard once (`usBankingPlatformEntityRef`). There
 //   is no form; the unit is approved when it exists. If the provider keeps one pooled account, the institution `sharesPlatformAccount`
 //   and has no balance or number of its own to show.
+// Outside production one named institution (`sandboxLink`, T-2257) banking as `institution` with nothing linked takes an existing account
+// at the bank instead: the account is read, no entity or form is made, and the link is recorded as approved.
 //
 // Provider ids (the entity or sub-account) live only in ops.external_ref. The status is an insert-only event log: the current status
 // is the latest row, and a rejection followed by a new application is a new row. The status follows the provider by the T-0649 webhook
@@ -47,7 +49,18 @@ export interface UsBankingDeps {
   registry: ProviderRegistry;
   /** The platform company's provider entity (approved by ops), for institutions that bank under it. */
   platformEntityRef: () => string | undefined;
+  /** T-2257, outside production (the config refuses it elsewhere): the existing account one institution's link attaches. */
+  sandboxLink?: UsBankingSandboxLink;
 }
+
+export interface UsBankingSandboxLink {
+  institutionId: string;
+  /** The account holder's id at the bank. */
+  accountHolderId: string;
+}
+
+/** A link's stored result: `existingAccount` says it attached one (for the audit entry); it is not part of the answer. */
+type StoredLink = UsBankingLink & { existingAccount?: true };
 
 interface Latest {
   holder: UsBankingHolder;
@@ -103,12 +116,17 @@ export class InstitutionUsBanking {
     const body = parseLink(rawBody);
     const hash = sha256(JSON.stringify(body));
     const ledgerKey = `link:${institutionId}:${key}`;
+    // Read before the claim: a refusal leaves nothing behind.
+    const named = body.holder === 'institution' ? await this.namedAccount(institutionId) : undefined;
     const start = await this.take(institutionId, ledgerKey, hash, body.holder);
     const port = this.d.registry.resolve<InstitutionBankingPort>('institution-banking', start.market);
     let link: UsBankingLink;
+    let existingAccount = false;
     if ('prior' in start) {
       // A replay answers the stored result. The hosted form's link is not kept (it is the applicant's to use): the bank is asked for it again.
-      const { prior, cur } = start;
+      const { cur } = start;
+      const { existingAccount: attached, ...prior } = start.prior;
+      existingAccount = attached === true;
       const ref = await this.refOf(institutionId);
       const open = cur?.holder === 'institution' && (cur.status === 'pending' || cur.status === 'needs_info');
       const form = open && ref && ip ? await port.startApplication({ entityRef: ref.externalId, applicantIp: ip }).catch(asDomain) : undefined;
@@ -119,8 +137,16 @@ export class InstitutionUsBanking {
       const provider = this.d.registry.bindingFor('institution-banking', market)?.provider ?? 'simulator';
       // The provider hears our key scoped to the institution: two institutions sending the same key share nothing.
       const scoped = `${institutionId}:${key}`;
+      // An institution linked since the account was read is left as it is.
+      const attach = cur ? undefined : named;
+      existingAccount = attach !== undefined;
       try {
-        const write = body.holder === 'platform' ? await this.askPlatform(institutionId, scoped, cur, port, provider, now) : await this.askOwn(institutionId, seq, scoped, body.usEntity, market, cur, ip, port, provider, now);
+        const write =
+          body.holder === 'platform'
+            ? await this.askPlatform(institutionId, scoped, cur, port, provider, now)
+            : attach !== undefined
+              ? await this.takeExisting(institutionId, seq, scoped, attach, provider, now)
+              : await this.askOwn(institutionId, seq, scoped, body.usEntity, market, cur, ip, port, provider, now);
         link = await this.d.db.transaction(async (tx) => {
           await this.lockInstitution(tx, institutionId);
           await check?.(tx);
@@ -129,7 +155,7 @@ export class InstitutionUsBanking {
           const read = await this.latest(institutionId, tx);
           sameHolder(read, body.holder);
           const out = await write(tx, read);
-          await tx.query('insert into org.us_banking_key (key, body_hash, result, created_at) values ($1, $2, $3, $4) on conflict (key) do nothing', [ledgerKey, hash, JSON.stringify({ status: out.status, holder: out.holder, sharesPlatformAccount: out.sharesPlatformAccount }), now]);
+          await tx.query('insert into org.us_banking_key (key, body_hash, result, created_at) values ($1, $2, $3, $4) on conflict (key) do nothing', [ledgerKey, hash, JSON.stringify({ status: out.status, holder: out.holder, sharesPlatformAccount: out.sharesPlatformAccount, ...(existingAccount ? { existingAccount } : {}) }), now]);
           await this.endClaim(tx, institutionId, seq);
           return out;
         });
@@ -139,16 +165,33 @@ export class InstitutionUsBanking {
         throw e;
       }
     }
-    await this.d.audit.record({ actorId, actorRole: 'org_admin', action: 'institution.us_banking.link', subject: institutionId, reason: `US banking: ${body.holder}`, payload: { institutionId, holder: body.holder, status: link.status } }, now);
+    await this.d.audit.record({ actorId, actorRole: 'org_admin', action: 'institution.us_banking.link', subject: institutionId, reason: `US banking: ${body.holder}${existingAccount ? ', an existing account attached' : ''}`, payload: { institutionId, holder: body.holder, status: link.status, ...(existingAccount ? { existingAccount } : {}) } }, now);
     return link;
   }
 
+  /**
+   * The account the setting names, for the named institution while it has none linked: the bank answered for it as open and its own, and no
+   * other institution holds it. Reads only. `undefined` for every other institution, and for one already linked.
+   */
+  private async namedAccount(institutionId: string): Promise<string | undefined> {
+    const link = this.d.sandboxLink;
+    if (link?.institutionId !== institutionId || (await this.refOf(institutionId))) return undefined;
+    const inst = (await this.d.db.query<{ market: 'IL' | 'US' }>('select market from org.institution where id = $1', [institutionId])).rows[0];
+    if (!inst) return undefined;
+    const provider = this.d.registry.bindingFor('institution-banking', inst.market)?.provider ?? 'simulator';
+    await this.d.registry.resolve<InstitutionBankingPort>('institution-banking', inst.market).account(link.accountHolderId).catch(asDomain);
+    const linked = await this.linkedTo(this.d.db, provider, link.accountHolderId);
+    const held = await findByClaim(this.d.db, ENTITY_CLAIM, `${provider}:${link.accountHolderId}`);
+    if ((linked && !isOurs(linked, institutionId)) || (held !== undefined && held !== institutionId)) throw otherInstitutions();
+    return link.accountHolderId;
+  }
+
   /** The first transaction of a link, under the institution's lock: a key already answered, or else the institution's claim. */
-  private async take(institutionId: string, ledgerKey: string, hash: string, holder: UsBankingHolder): Promise<{ market: 'IL' | 'US'; cur: Latest | undefined } & ({ prior: UsBankingLink } | { seq: number })> {
+  private async take(institutionId: string, ledgerKey: string, hash: string, holder: UsBankingHolder): Promise<{ market: 'IL' | 'US'; cur: Latest | undefined } & ({ prior: StoredLink } | { seq: number })> {
     return this.d.db.transaction(async (tx) => {
       const market = await this.lockInstitution(tx, institutionId);
       const cur = await this.latest(institutionId, tx);
-      const prior = (await tx.query<{ body_hash: string; result: UsBankingLink }>('select body_hash, result from org.us_banking_key where key = $1', [ledgerKey])).rows[0];
+      const prior = (await tx.query<{ body_hash: string; result: StoredLink }>('select body_hash, result from org.us_banking_key where key = $1', [ledgerKey])).rows[0];
       if (prior) {
         if (prior.body_hash !== hash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That key was used for a different request');
         return { market, cur, prior: prior.result };
@@ -215,6 +258,16 @@ export class InstitutionUsBanking {
     };
   }
 
+  /** An existing account: held for the institution like a new entity, then recorded as approved. Nothing is made at the bank. */
+  private async takeExisting(institutionId: string, seq: number, key: string, externalId: string, provider: string, now: Date): Promise<Write> {
+    await this.holdEntity(institutionId, seq, provider, externalId);
+    return async (tx) => {
+      await this.claimRef(tx, institutionId, provider, externalId);
+      await this.appendIfChanged(tx, institutionId, 'institution', 'approved', 'existing_account', false, key, now);
+      return { status: 'approved', holder: 'institution', sharesPlatformAccount: false };
+    };
+  }
+
   /** The status, polled from the provider while the application is open; the account, once approved. */
   async read(institutionId: string, now: Date): Promise<UsBankingView> {
     await this.requireFlag();
@@ -274,9 +327,17 @@ export class InstitutionUsBanking {
       await tx.query('select 1 from org.institution where id = $1 for update', [institutionId]);
       const cur = await this.latest(institutionId, tx);
       if (!cur || cur.holder !== 'institution' || holder !== 'institution') return cur?.status;
+      // An attached account may have no application at the bank, which reads as pending: that reading says nothing about it.
+      if (status === 'pending' && (await this.isAttached(institutionId, tx))) return cur.status;
       await this.appendIfChanged(tx, institutionId, holder, status, providerStatus, false, null, now);
       return status;
     });
+  }
+
+  /** Whether the latest row is the attaching of an existing account (T-2257). */
+  private async isAttached(institutionId: string, client: SqlClient): Promise<boolean> {
+    const r = await client.query<{ provider_status: string | null }>('select provider_status from org.institution_us_banking_event where institution_id = $1 order by seq desc limit 1', [institutionId]);
+    return r.rows[0]?.provider_status === 'existing_account';
   }
 
   private async latest(institutionId: string, client: SqlClient = this.d.db): Promise<Latest | undefined> {

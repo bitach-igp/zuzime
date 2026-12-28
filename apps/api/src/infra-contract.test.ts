@@ -907,6 +907,27 @@ describe('only staging can name per-diem test enrolments (T-1902)', () => {
   });
 });
 
+// T-2258: the one institution whose US account is an existing account at the bank is a staging setting only.
+describe('TST-INS-022: only staging can name the institution with an existing US account (T-2258)', () => {
+  const staging = read('infra/terraform/envs/staging/main.tf');
+  const moduleBody = (name: string) => staging.slice(staging.indexOf(`module "${name}" {`), staging.indexOf('\nmodule "', staging.indexOf(`module "${name}" {`) + 10));
+
+  it('maps the variable to the key for the api only, and only when set', () => {
+    expect(staging).toMatch(/us_banking_sandbox_env\s*=\s*var\.us_banking_sandbox_link == null \? tomap\(\{\}\) : tomap\(\{ US_BANKING_SANDBOX_LINK = var\.us_banking_sandbox_link \}\)/);
+    expect(moduleBody('api')).toMatch(/environment\s*=\s*merge\([^\n]*local\.us_banking_sandbox_env/);
+    // The definition and the api's merge are the only two uses, so no other service or shared map carries it.
+    expect(staging.match(/us_banking_sandbox_env/g)).toHaveLength(2);
+    expect(staging.match(/US_BANKING_SANDBOX_LINK/g)).toHaveLength(1);
+    expect(read('infra/terraform/envs/staging/variables.tf')).toMatch(/variable "us_banking_sandbox_link" \{[^}]*?default\s*=\s*null/);
+  });
+
+  it('gives the prod and preview roots no such setting', () => {
+    for (const file of ['infra/terraform/envs/prod/main.tf', 'infra/terraform/envs/prod/variables.tf', 'infra/terraform/envs/prod/outputs.tf', 'infra/preview/main.tf', 'infra/preview/variables.tf']) {
+      expect(read(file), file).not.toMatch(/us_banking_sandbox/i);
+    }
+  });
+});
+
 // T-1825: the keys the config asks for with PROVIDER_EVENTS=in-house.
 describe('an environment that can run the in-house events adapter passes its keys (T-1825)', () => {
   /** The keys missing from a Terraform text that gives PROVIDER_EVENTS any value but the literal "sim". */

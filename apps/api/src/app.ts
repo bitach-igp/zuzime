@@ -92,7 +92,7 @@ import { InstitutionTeam, teamHandlers } from './institutions/team.ts';
 import { StaffIdpLinks } from './institutions/staff-idp-link.ts';
 import { SSO_RATE_WINDOW_MS, SSO_STARTS_PER_WINDOW, StaffSso, staffSsoHandlers } from './institutions/staff-sso.ts';
 import { DEPROVISION_PROVIDER, StaffDeprovisioner, directoryInstitutions, directoryResolver } from './institutions/staff-deprovision.ts';
-import { InstitutionUsBanking, usBankingHandlers } from './institutions/us-banking.ts';
+import { InstitutionUsBanking, usBankingHandlers, type UsBankingSandboxLink } from './institutions/us-banking.ts';
 import { UsCollections, usCollectionsHandlers } from './institutions/us-collections.ts';
 import { InstitutionUsFunding, usFundingHandlers } from './institutions/us-funding.ts';
 import { BANK_PROVIDER, bankCreditVerifier, depositHandlers, InstitutionDeposits, paymentReference } from './institutions/deposits.ts';
@@ -246,6 +246,8 @@ export interface AppOptions {
   crowdedMemberChapterId?: string;
   /** The platform company's provider entity for institutions that bank under it (T-0650), set up and approved by ops. */
   usBankingPlatformEntityRef?: string;
+  /** T-2257: outside production, the existing account one institution's US link attaches. main.ts passes the validated US_BANKING_SANDBOX_LINK config. */
+  usBankingSandboxLink?: UsBankingSandboxLink;
   /** The provider's saved counterparty for Zuz's US collection account, for an institution's ACH funding (T-0653); set up by ops. */
   usCollectionCounterpartyRef?: string;
   /** The one web origin that may read the public request-link preview from a browser (T-1109, CORS). Unset: no CORS header. */
@@ -381,7 +383,7 @@ function buildServices(o: AppOptions) {
   const applications = new InstitutionApplications({ db: o.db, identity, flags, audit, kyb: institutionKyb });
   const webLinks = webLinksOf({ ...o.webOrigins, production: o.appEnv === 'prod' });
   const team = new InstitutionTeam({ db: o.db, identity, approvals, audit, notify: notifyPort, webLinks });
-  const usBanking = new InstitutionUsBanking({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, platformEntityRef: () => o.usBankingPlatformEntityRef });
+  const usBanking = new InstitutionUsBanking({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, platformEntityRef: () => o.usBankingPlatformEntityRef, ...(o.usBankingSandboxLink ? { sandboxLink: o.usBankingSandboxLink } : {}) });
   // Crowded sends batches signed over the raw bytes: its own route stores them; the router only replays the unprocessed ones.
   // An application event is re-read through the port and its current status reaches the US-banking link (T-0650).
   const usCollections = new UsCollections({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, usBanking });
