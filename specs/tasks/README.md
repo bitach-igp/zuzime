@@ -1541,4 +1541,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2081](T-2081.md) | ADM | The console adds one beneficiary and copies their link (after T-2075) | REQ-INS-031 | phase 1 |
 | [T-2082](T-2082.md) | ADM | The console lists join requests, and an approval goes on to open the per-diem account (after T-2078, T-2081; reviewer-money) | REQ-INS-031 | phase 1 |
 | [T-2258](T-2258.md) | SETUP | Staging can name the one institution whose US account is an existing account (after T-2257; reviewer-money; draft until plan read) | REQ-INS-022 | BUILT 2026-12-27 (#1678). |
-| [T-2259](T-2259.md) | INS | The worker ends join requests that are out of time, with its stale-job alarm (after T-2074; reviewer-money; draft until plan read) | REQ-INS-031 | phase 1 |
+| [T-2092](T-2092.md) | INS | The worker ends join requests that are out of time, with its stale-job alarm (after T-2074; reviewer-money; draft until plan read) | REQ-INS-031 | phase 1 |
