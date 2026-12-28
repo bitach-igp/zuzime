@@ -23,3 +23,26 @@ a:focus-visible { outline: var(--focus-ring); outline-offset: var(--border-width
 code { overflow-wrap: anywhere; }
 /* One language when the URL asks for it (public/lang.js sets data-lang on <html>); both otherwise. */
 html[data-lang="en"] .block[data-l="he"], html[data-lang="he"] .block[data-l="en"] { display: none; }
+/* The join page (T-2079): one narrow column that fits a 320 pixel screen. The logo's file carries its own white ground, for dark mode. */
+.join { max-width: 30rem; }
+.join [hidden] { display: none; }
+.join h2 { font-size: var(--typography-title2-font-size); line-height: var(--typography-title2-line-height); margin: var(--space-4) 0; }
+.join-logo { display: block; width: 180px; height: auto; border-radius: var(--radius-lg); margin-block-end: var(--space-4); }
+.field { border: 0; margin: 0 0 var(--space-4); padding: 0; min-width: 0; }
+.field label, .field legend { font-weight: var(--font-weight-semibold); padding: 0; }
+.field p { margin: var(--space-1) 0 0; }
+.field > input { display: block; width: 100%; min-width: 0; min-height: var(--space-12); margin-block-start: var(--space-1); padding: var(--space-2) var(--space-3); font: inherit; color: inherit; background: var(--color-bg-surface); border: var(--border-width-input) solid var(--color-border-strong); border-radius: var(--radius-md); }
+.join [dir="rtl"] input[dir="ltr"] { text-align: right; }
+.field > input[aria-invalid="true"] { border: var(--border-width-error) solid var(--color-status-danger); }
+.field-error { color: var(--color-status-danger); }
+.field-error:empty { margin: 0; }
+.choices { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
+.field .choice { position: relative; font-weight: var(--font-weight-regular); }
+.choice input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.choice span { display: flex; align-items: center; min-height: var(--space-12); padding: var(--space-2) var(--space-4); background: var(--color-bg-surface); border: var(--border-width-default) solid var(--color-border-strong); border-radius: var(--radius-full); }
+.choice input:checked + span { color: var(--color-text-on-action); background: var(--color-action-primary); border-color: var(--color-action-primary); }
+.notice { margin-block: var(--space-4); padding: var(--space-1) var(--space-4); background: var(--color-action-primary-subtle); border-radius: var(--radius-card); }
+.submit { width: 100%; min-height: var(--space-12); padding: var(--space-2) var(--space-4); font: inherit; font-weight: var(--font-weight-semibold); color: var(--color-text-on-action); background: var(--color-action-primary); border: 0; border-radius: var(--radius-md); cursor: pointer; }
+.submit:hover { background: var(--color-action-primary-hover); }
+.submit:disabled { opacity: 0.5; cursor: default; }
+.field > input:focus-visible, .choice input:focus-visible + span, .submit:focus-visible { outline: var(--focus-ring); outline-offset: var(--border-width-focus-offset); }

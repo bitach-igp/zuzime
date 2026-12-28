@@ -29,7 +29,7 @@ const REQUEST = uuidv7(NOW);
 const STAFF = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'approveJoinRequest'];
 const PUBLIC = ['openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin'];
 /** Built by a later card: where the page is on, each answers for itself and its own tests hold it. */
-const LIVE = ['openJoinLink', 'startJoinCode', 'verifyJoinCode'];
+const LIVE = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin'];
 
 let db: TestDatabase;
 let signingKey: SigningKey;
