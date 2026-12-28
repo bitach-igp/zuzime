@@ -1530,4 +1530,15 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2256](T-2256.md) | CRD | Ordering and activating a physical card wait out the 24-hour recovery hold (after T-2141; reviewer-money) | REQ-AUTH-003, REQ-CRD-009 | BUILT 2026-12-27 (#1672). |
 | [T-2257](T-2257.md) | WAL | Outside production, an existing bank account can be one institution's US account (after T-1902; reviewer-money) | REQ-INS-022 | BUILT 2026-12-27 (#1677). |
 | [T-2072](T-2072.md) | WAL | The live Crowded sandbox tests get time to finish (test only) | REQ-WAL-002 | phase 1 · CODED 2026-12-27; the review is owed. |
+| [T-2073](T-2073.md) | INS | The join page's contract, flag and routes, all answering off (reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2074](T-2074.md) | INS | A join request is stored sealed, moves one way, and loses its personal data when it ends (reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2075](T-2075.md) | INS | Staff add one beneficiary and get a link, list the requests, and refuse one (after T-2073, T-2074; reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2076](T-2076.md) | AUTH | The join link opens, and a phone is confirmed by a one-time code (after T-2073, T-2074; reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2077](T-2077.md) | AUTH | A beneficiary submits their details once, and someone under 18 is refused (after T-2076; reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2078](T-2078.md) | INS | An approval makes the beneficiary a member of the roster, ready for the per-diem open (after T-2075, T-2077; reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2079](T-2079.md) | INS | The join page in English and Hebrew, with the partner step and the email notice (after T-2073) | REQ-INS-031 | phase 1 |
+| [T-2080](T-2080.md) | INS | The join page's script: link, code, details, partner step, submit (after T-2076, T-2077, T-2079; reviewer-money) | REQ-INS-031 | phase 1 |
+| [T-2081](T-2081.md) | ADM | The console adds one beneficiary and copies their link (after T-2075) | REQ-INS-031 | phase 1 |
+| [T-2082](T-2082.md) | ADM | The console lists join requests, and an approval goes on to open the per-diem account (after T-2078, T-2081; reviewer-money) | REQ-INS-031 | phase 1 |
 | [T-2258](T-2258.md) | SETUP | Staging can name the one institution whose US account is an existing account (after T-2257; reviewer-money; draft until plan read) | REQ-INS-022 | BUILT 2026-12-27 (#1678). |
+| [T-2092](T-2092.md) | INS | The worker ends join requests that are out of time, with its stale-job alarm (after T-2074; reviewer-money; draft until plan read) | REQ-INS-031 | phase 1 |
