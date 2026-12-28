@@ -42,7 +42,7 @@ export function loadRegistry(file = path.resolve(path.dirname(fileURLToPath(impo
 }
 
 /** Flags the client is allowed to see (everything that gates a screen or a button). */
-const CLIENT_VISIBLE = /^(auth\.|billing\.|esim\.|insurance\.|concierge\.|wallet\.|card\.|p2p\.|fx\.|payouts\.|institutions\.|funding\.|mcp\.|notify\.|ui\.|phase1\.(recipientContext|sendWizard)$)/;
+const CLIENT_VISIBLE = /^(auth\.|billing\.|esim\.|insurance\.|concierge\.|wallet\.|card\.|p2p\.|fx\.|payouts\.|institutions\.|funding\.|mcp\.|notify\.|ui\.|phase1\.(joinPage|recipientContext|sendWizard)$)/;
 
 export function capabilitiesHandler(deps: { flags: FeatureFlags; memberships: MembershipService; entitlements: EntitlementService }): Handler {
   return route(async (req) => {

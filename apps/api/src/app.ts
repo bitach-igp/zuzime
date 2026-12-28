@@ -88,6 +88,7 @@ import { cohortHandlers, Cohorts } from './institutions/cohorts.ts';
 import { RosterList, rosterListHandlers } from './institutions/roster-list.ts';
 import { StudentDetail, studentHandlers } from './institutions/student.ts';
 import { statementHandlers } from './institutions/statement.ts';
+import { joinHandlers } from './institutions/join/handlers.ts';
 import { InstitutionTeam, teamHandlers } from './institutions/team.ts';
 import { StaffIdpLinks } from './institutions/staff-idp-link.ts';
 import { SSO_RATE_WINDOW_MS, SSO_STARTS_PER_WINDOW, StaffSso, staffSsoHandlers } from './institutions/staff-sso.ts';
@@ -613,6 +614,14 @@ export function createApp(o: AppOptions): App {
     ...memberAccountHandlers({ db: o.db, service: memberAccounts, stepUp: s.stepUp, staffOf, audit: s.audit }),
     // T-1370: the institution sends the roster's parent one sealed sign-up link (T-1369 accepts it).
     ...funderLinkHandlers(new InstitutionFunderLink({ db: o.db, webLinks: s.webLinks, notify: o.registry.resolve<NotifyPort>('notify', o.market), flags: s.flags, audit: s.audit, staffOf })),
+    // T-2073: the join page. `appEnv` goes as stated, never defaulted: with none the page is off. The web origin is the one its links are built on.
+    ...joinHandlers({
+      db: o.db, flags: s.flags, appEnv: o.appEnv, pii: s.pii, identity: s.identity, otp: s.otp, audit: s.audit, stepUp: s.stepUp, staffOf, webLinks: s.webLinks,
+      webOrigin: () => new URL(s.webLinks.studentInvite('-')).origin,
+      minuteRate: new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: 30, bucketContext: 'org.join_request.minute' }),
+      hourRate: new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: 20, windowMs: 3_600_000, bucketContext: 'org.join_request.hour' }),
+      fundingDetails: s.fundingDetails, recipientProfile: s.recipientProfile,
+    }),
     ...walletHandlers(s.loads, s.stepUp, s.flags, s.autoReload, s.closure),
     ...p2pHandlers(s.p2p, s.stepUp, s.flags, s.requests, s.recipients, o.sendWizardOrganizations, s.lastRecipientContext),
     ...recipientInviteHandlers(s.recipientInvites, s.flags),
