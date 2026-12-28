@@ -1,6 +1,7 @@
 // The links a message carries (T-1803, REQ-INS-002, REQ-INS-020, REQ-INS-030): one builder per link, each on the origin of the site that
 // opens it. The member app serves /invite, /join and /link (apps/mobile), the console serves /staff-invite (apps/console); each reads the
-// token from the query. In production an origin that is unset or not a bare https origin refuses its own links with PROVIDER_UNAVAILABLE:
+// token from the query. The page /welcome on the member app's origin (T-2075, REQ-INS-031) reads it from the fragment, which a browser
+// does not send. In production an origin that is unset or not a bare https origin refuses its own links with PROVIDER_UNAVAILABLE:
 // a sender calls `requireMemberApp` or `requireConsole` before it writes a row, takes a rate slot, mints a token or sends anything.
 // Elsewhere the example hosts stand in, so a test or a local run needs no configuration.
 import { DomainError } from '@zuz/domain';
@@ -20,6 +21,8 @@ export interface WebLinks {
   funderJoin(token: string): string;
   funderLink(token: string): string;
   staffInvite(token: string): string;
+  /** The join page, with its token in the fragment. */
+  joinPage(token: string): string;
 }
 
 const EXAMPLE = { memberApp: 'https://app.zuz.example', console: 'https://console.zuz.example' } as const;
@@ -52,5 +55,6 @@ export function webLinks(o: WebOrigins & { production: boolean }): WebLinks {
     funderJoin: link('memberApp', '/join'),
     funderLink: link('memberApp', '/link'),
     staffInvite: link('console', '/staff-invite'),
+    joinPage: (token) => `${origin('memberApp')}/welcome#${encodeURIComponent(token)}`,
   };
 }

@@ -130,6 +130,21 @@ describe('the static site, built from a fixture legal API', () => {
     for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
   });
 
+  it('the join page (T-2079, TST-INS-031) is static and bilingual, not indexed, sends no referrer, passes the audit, and nothing links to it or opens it in the app', () => {
+    expect(site.files).toContain('welcome.html');
+    expect(site.files).toContain('welcome-logo.png');
+    const html = site.read('welcome.html');
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain('data-api="http://127.0.0.1'); // the build's API base
+    expect(html).toContain('data-notice="partner-email-v1"');
+    expect(html).toContain('name="robots" content="noindex');
+    expect([...html.matchAll(/<meta name="referrer" content="([^"]*)"/g)].map((m) => m[1])).toEqual(['no-referrer']);
+    expect(auditHtml(html, 'welcome.html')).toEqual([]);
+    for (const f of pagesOf(site)) expect(internalPaths(site.read(f)), f).not.toContain('/welcome');
+    for (const f of ['apple-app-site-association', 'assetlinks.json']) expect(site.read(`.well-known/${f}`), f).not.toContain('/welcome');
+  });
+
   it('the delete-account page the store listing links is built, bilingual, and tells how to close the account in the app', () => {
     const html = site.read('delete-account.html');
     expect(html).toContain('<section lang="en" dir="ltr"');

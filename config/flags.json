@@ -350,6 +350,13 @@
     "turnOnTrigger": "p2p.enabled is on; counsel confirms the invite holds no funds (ADR-018); ledger migration 0038 (per-phone cap, opt-out list) is applied on real Postgres and its desktop handoff has passed; INVITES_PER_PHONE is set or its default of 3 accepted; the inbound path that records a STOP reply (a separate card) exists and phase1.phoneOptOut is on, since the staff route is the only way in until then (T-1104 As-built, Before the flag goes on; T-1135)"
   },
   {
+    "key": "phase1.joinPage",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Institution finance or an admin adds one beneficiary with a single-use link, the person gives their details on a web page, and staff approve or refuse; answers off in production whatever this flag says (not a money flag: no step calls the bank or moves money)",
+    "turnOnTrigger": "T-2073 to T-2082 and T-2092 are merged and deployed, so the expiry job runs before the first person submits; staging only"
+  },
+  {
     "key": "phase1.requestLink",
     "defaultProd": false,
     "owner": "Zvi",

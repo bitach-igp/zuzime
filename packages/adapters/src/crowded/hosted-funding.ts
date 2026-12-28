@@ -30,8 +30,8 @@ export class CrowdedHostedFunding implements FundingPort {
   private readonly creating = new Map<string, { f: CrowdedFunding; n: number }>();
 
   constructor(opts: CrowdedHostedFundingOptions) {
-    const { client, hmacKey, achHoldDays, redirectHosts, pageTtlMs, now } = opts;
-    this.base = { client, hmacKey, achHoldDays, redirectHosts, ...(pageTtlMs === undefined ? {} : { pageTtlMs }), ...(now ? { now } : {}) };
+    const { client, hmacKey, achHoldDays, redirectHosts, embedHosts, pageTtlMs, now } = opts;
+    this.base = { client, hmacKey, achHoldDays, redirectHosts, ...(embedHosts ? { embedHosts } : {}), ...(pageTtlMs === undefined ? {} : { pageTtlMs }), ...(now ? { now } : {}) };
     // The options are checked by `CrowdedFunding` itself (a throwaway instance on a placeholder chapter), so a bad config fails at boot.
     new CrowdedFunding({ ...this.base, chapterId: 'placeholder' });
     const shared = opts.ledger ?? new InMemoryKeyLedger();
