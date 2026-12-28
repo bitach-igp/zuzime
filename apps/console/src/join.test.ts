@@ -348,7 +348,9 @@ describe('the words (T-2082)', () => {
   it.each(['en', 'he'] as const)('the open reads as on the per-diem card, and one that was not made as not opened yet, in %s', (locale) => {
     expect(openingLine('eligibility', locale)).toEqual({ text: COPY[locale]['perDiem.eligibility'], error: true });
     expect(openingLine('opened', locale)).toEqual({ text: COPY[locale]['perDiem.opened'], error: false });
-    for (const kind of ['off', 'hidden'] as const) expect(openingLine(kind, locale)).toEqual({ text: COPY[locale]['join.approved.notOpened'], error: false });
+    expect(openingLine('off', locale)).toEqual({ text: COPY[locale]['join.approved.notOpened'], error: false });
+    // FEATURE_OFF is also the API's answer to an account the bank holds in another status, so nothing is said of whether there is one.
+    expect(openingLine('hidden', locale)).toEqual({ text: COPY[locale]['join.approved.seeMember'], error: true });
   });
 
   it('each act has its own line for no answer; a limit is named for a link only', () => {

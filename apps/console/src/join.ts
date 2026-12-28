@@ -169,14 +169,14 @@ export async function pressApprove(d: ApproveDeps, kept: Kept, r: { id: string; 
     (a): PerDiemAnswer['kind'] => (a.ok ? a.value.kind : a.code === 'UNAUTHENTICATED' ? 'signed_out' : a.code === 'FORBIDDEN' ? 'gone' : 'retry'),
     (): PerDiemAnswer['kind'] => 'unknown',
   );
-  // As on the card, and `hidden` too: here it would read as an account that is not opened.
+  // As on the card, and `hidden` too: it does not say what became of the first one.
   if (before === 'unknown' && (opensAgain(o) || o === 'hidden')) return { approval: 'approved', opening: 'unknown' };
   return { approval: 'approved', opening: o };
 }
 
-/** The open's answer in the words of the per-diem card. */
+/** The open's answer in the words of the per-diem card. The card has none for `hidden`, which does not say whether there is an account. */
 export const openingLine = (o: Opening, locale: Locale): { text: string; error: boolean } =>
-  (o === 'off' ? undefined : perDiemLine({ kind: o }, locale)) ?? { text: t('join.approved.notOpened', locale), error: false };
+  o === 'off' ? { text: t('join.approved.notOpened', locale), error: false } : (perDiemLine({ kind: o }, locale) ?? { text: t('join.approved.seeMember', locale), error: true });
 
 export type Act = 'approve' | 'refuse' | 'renew';
 const WHY: Record<Exclude<Why, 'unknown'> | 'cancelled', CopyKey> = {

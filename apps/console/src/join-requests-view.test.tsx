@@ -96,6 +96,15 @@ describe.each(['en', 'he'] as const)('the requests in %s (T-2082)', (locale) => 
     expect(screen.queryByTestId('request-open')).toBeNull();
   });
 
+  it('approved and an open the API hides: neutral words, and a link to the member', async () => {
+    open.mockResolvedValue({ ok: true, value: { kind: 'hidden' } });
+    show([waiting], locale);
+    await click('request-approve');
+    expect(text('request-opening')).toBe(copy['join.approved.seeMember']);
+    expect(screen.getByTestId('request-member').getAttribute('href')).toBe('/roster/m1');
+    expect(screen.queryByTestId('request-open')).toBeNull();
+  });
+
   it('refuse: a reason, a confirmation, then the answer', async () => {
     show([waiting], locale);
     await click('request-refuse');
@@ -225,6 +234,21 @@ describe('refusing, and a new link (T-2082)', () => {
     await click('request-refuse-yes');
     expect(refuse.mock.calls[1]).toEqual(refuse.mock.calls[0]);
     expect(text('request-refused')).toBe(COPY.en['join.refused']);
+  });
+
+  it('an approval and a refusal that end the same way have a line each', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    approve.mockResolvedValue({ ok: false, code: 'UNAUTHENTICATED' });
+    refuse.mockResolvedValue({ ok: false, code: 'UNAUTHENTICATED' });
+    show();
+    await click('request-approve');
+    await click('request-refuse');
+    pick('duplicate');
+    await click('request-refuse-yes');
+    expect(screen.getAllByTestId('request-line').map((l) => l.textContent)).toEqual([COPY.en['error.signedOut'], COPY.en['error.signedOut']]);
+    // React reports two children with one key here.
+    expect(logged).not.toHaveBeenCalled();
+    logged.mockRestore();
   });
 
   it('a replayed link cannot be shown; the next press is a new one', async () => {

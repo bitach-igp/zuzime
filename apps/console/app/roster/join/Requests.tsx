@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { t, type Locale } from '../../../src/i18n.ts';
-import { decide, endOf, inOrder, openingLine, opensAgain, pressApprove, REASONS, wordsOf, type Added, type Approval, type ApproveDeps, type Reason, type Row, type Why } from '../../../src/join.ts';
+import { decide, endOf, inOrder, openingLine, opensAgain, pressApprove, REASONS, wordsOf, type Act, type Added, type Approval, type ApproveDeps, type Reason, type Row, type Why } from '../../../src/join.ts';
 import type { Kept } from '../../../src/keyed.ts';
 import { passkeyStepUp } from '../../step-up-flow.ts';
 import { openPerDiem } from '../[memberId]/actions.ts';
@@ -102,10 +102,10 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
       </div>
     );
   }
-  const lines = [
-    ...(approval ? [wordsOf('approve', approval.approval, locale)] : []),
-    ...(refused ? [wordsOf('refuse', refused, locale)] : []),
-    ...(typeof renewed === 'string' ? [wordsOf('renew', renewed, locale)] : renewed && !renewed.url ? [t('join.renew.replay', locale)] : []),
+  const lines: { act: Act; text: string }[] = [
+    ...(approval ? [{ act: 'approve' as const, text: wordsOf('approve', approval.approval, locale) }] : []),
+    ...(refused ? [{ act: 'refuse' as const, text: wordsOf('refuse', refused, locale) }] : []),
+    ...(typeof renewed === 'string' ? [{ act: 'renew' as const, text: wordsOf('renew', renewed, locale) }] : renewed && !renewed.url ? [{ act: 'renew' as const, text: t('join.renew.replay', locale) }] : []),
   ];
   return (
     <div className="card" data-testid="request">
@@ -149,7 +149,7 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
           <button type="button" disabled={busy} onClick={() => setRefusing(true)} data-testid="request-refuse">{t('join.refuse', locale)}</button>
         </div>
       )}
-      {lines.map((text) => <p key={text} role="alert" className="error" data-testid="request-line">{text}</p>)}
+      {lines.map(({ act, text }) => <p key={act} role="alert" className="error" data-testid="request-line">{text}</p>)}
     </div>
   );
 }
