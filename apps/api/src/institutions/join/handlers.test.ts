@@ -28,6 +28,8 @@ const INSTITUTION = uuidv7(NOW);
 const REQUEST = uuidv7(NOW);
 const STAFF = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'approveJoinRequest'];
 const PUBLIC = ['openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin'];
+/** Built by a later card: where the page is on, each answers for itself and its own tests hold it. */
+const LIVE = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin', 'approveJoinRequest'];
 
 let db: TestDatabase;
 let signingKey: SigningKey;
@@ -59,11 +61,12 @@ afterAll(async () => db.close());
 beforeEach(() => vi.mocked(joinHandlers).mockClear());
 
 describe('the join operations answer off (TST-INS-031)', () => {
-  it.each([[false, 'staging'], [true, 'staging'], [true, undefined]] as const)('flag %s, environment %s: each of the nine is 404 FEATURE_OFF', async (on, appEnv) => {
+  it.each([[false, 'staging'], [true, 'staging'], [true, undefined]] as const)('flag %s, environment %s: each operation not yet built, and every one where the page is off, is 404 FEATURE_OFF', async (on, appEnv) => {
     const app = build(on, appEnv);
+    const off = (op: string) => !(on && appEnv === 'staging' && LIVE.includes(op));
     const staff = await bearer(app);
-    for (const op of STAFF) expect([op, await call(app, op, staff)]).toMatchObject([op, { status: 404, body: { code: 'FEATURE_OFF' } }]);
-    for (const op of PUBLIC) expect([op, await call(app, op)]).toMatchObject([op, { status: 404, body: { code: 'FEATURE_OFF' } }]);
+    for (const op of STAFF.filter(off)) expect([op, await call(app, op, staff)]).toMatchObject([op, { status: 404, body: { code: 'FEATURE_OFF' } }]);
+    for (const op of PUBLIC.filter(off)) expect([op, await call(app, op)]).toMatchObject([op, { status: 404, body: { code: 'FEATURE_OFF' } }]);
   });
 
   it('a staff operation with no bearer is 401, before anything else', async () => {

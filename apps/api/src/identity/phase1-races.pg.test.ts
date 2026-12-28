@@ -380,6 +380,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'institution-credit': ['institutions/kyb.ts'], // one per institution, shared by a KYB decision, a credit limit and a run's start: after an approval request's row, before the audit chain (T-1990)
       'institution-staff': ['admin/institutions.ts'], // per assignment key, then per person, before any grant, staff or audit lock (T-1932)
       'invite-phone': ['p2p/recipient-invite.ts'], // nested: always second, after recipient-invite
+      'join-requests': ['institutions/join/staff.ts'], // one per institution, a creation's only feature lock: first in its transaction, before the request, member and hourly count rows and the audit chain (T-2075)
       legal: ['legal/service.ts'],
       'legal-propose': ['legal/admin.ts'],
       'member-send-key': ['wallet/per-diem-send-store.ts'], // one per key: before member-send-limit; never with a wallet lock (T-1731)
