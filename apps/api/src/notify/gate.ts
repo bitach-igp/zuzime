@@ -26,6 +26,14 @@
 //    as its process lives;
 //  - the send took longer than its wait (five minutes at the first try): another worker claims the row meanwhile, and its process does not know the key.
 //
+// An email of the queue is asked for at most once (T-2097), since a mail provider may have no key to know a repeat by. `asked_at` is written in a
+// statement of its own right before the request, and only by the claim that holds the row:
+//  - an answer that the mail was not taken (`failed`, or an error with `notTaken`) clears it, and the notice is tried again like a text;
+//  - after any other error the mail may have gone, so the notice ends `dropped` and `undelivered`. `release` ends it at once. `send` leaves it for the
+//    next release to end, because a release is what counts it;
+//  - a claim that finds it set ends the notice the same way with no request: the process stopped, or its send outlived its wait.
+// What fails before the request leaves it empty and the notice queued. An email that is not stored (security, emergency) has no such mark.
+//
 // A finished row holds no data and is kept for 90 days, so that its key is still answered; `purge` then deletes it (T-2175). A queued one is never deleted:
 // the database refuses it.
 //
@@ -38,6 +46,7 @@ import { BYPASS_QUIET, judgeNotice, NotifyError, type Category, type Channel, ty
 import type { IdentityRepository } from '../auth/repository.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { Database } from '../db.ts';
+import type { FundingDetailsService } from '../me/funding-details.ts';
 import type { PhoneOptOutService } from '../p2p/opt-out.ts';
 import { noticeAmount } from './amount.ts';
 import { memberLanguage } from './language.ts';
@@ -87,6 +96,8 @@ export interface GateDeps {
   port: NotifyPort;
   /** Asked whatever `phase1.phoneOptOut` says: that flag governs the staff route. */
   optOuts: Pick<PhoneOptOutService, 'isOptedOut'>;
+  /** The email address a member gave as their own. Without it no email has an address. */
+  emails?: Pick<FundingDetailsService, 'emailOf'>;
   /** The present time. A `now` behind it is not used, see `present`. */
   clock: () => Date;
   /** A clock that only runs forward, for the length of a run. */
@@ -111,9 +122,11 @@ interface Row {
   idempotency_key: string;
   attempts: number;
   give_up_at: Date | string;
+  /** When the provider was asked for this email, if it may have taken it. */
+  asked_at: Date | string | null;
 }
 
-const ROW = 'q.id, q.party_id, q.channel, q.template, q.category, q.data, q.amount_minor::text as amount_minor, q.currency::text as currency, q.idempotency_key, q.attempts, q.give_up_at';
+const ROW = 'q.id, q.party_id, q.channel, q.template, q.category, q.data, q.amount_minor::text as amount_minor, q.currency::text as currency, q.idempotency_key, q.attempts, q.give_up_at, q.asked_at';
 
 const refuse = (what: string): never => {
   throw new DomainError('VALIDATION_FAILED', `A notice is refused: ${what}`);
@@ -144,8 +157,8 @@ function check(n: GateNotice, key: string): void {
 
 const TRANSIENT: readonly (string | undefined)[] = ['RATE_LIMITED', 'PROVIDER_UNAVAILABLE'];
 
-/** What the provider's answers for one notice come to. */
-type Delivered = 'sent' | 'dropped' | 'unsubscribed' | 'transient';
+/** What the provider's answers for one notice come to. `unknown`: an email that may have gone. */
+type Delivered = 'sent' | 'dropped' | 'unsubscribed' | 'transient' | 'unknown';
 /** What one claim did with its notice. */
 type Attempted = Pick<Released, 'outcome' | 'undelivered'>;
 
@@ -181,8 +194,9 @@ export class NoticeGate {
     if (verdict?.action === 'suppress') return { action: 'suppressed', reason: verdict.reason };
     if (!stored) {
       const result = await this.deliver(partyId, n, key, 1, account);
-      if (result === 'transient') throw new NotifyError('PROVIDER_UNAVAILABLE', 'The provider did not take the notice');
-      return { action: result === 'unsubscribed' ? 'dropped' : result };
+      if (result === 'sent') return { action: 'sent' };
+      if (result === 'dropped' || result === 'unsubscribed') return { action: 'dropped' };
+      throw new NotifyError('PROVIDER_UNAVAILABLE', 'The provider did not take the notice');
     }
     const waits = verdict?.action === 'wait';
     // A text for now is written as claimed by this call, its first try.
@@ -246,6 +260,7 @@ export class NoticeGate {
    */
   private async attempt(row: Row, now: Date, sending?: AccountRead): Promise<Attempted> {
     try {
+      if (row.asked_at !== null) return await this.giveUp(row, now);
       if (row.attempts > MAX_TRIES || now.getTime() >= new Date(row.give_up_at).getTime()) return await this.giveUp(row, now);
       const account = sending ?? this.account(row.party_id);
       let to: Address[] | undefined;
@@ -261,13 +276,27 @@ export class NoticeGate {
         }
       }
       const notice = { ...row, ...(row.amount_minor !== null && row.currency !== null ? { amount: money(BigInt(row.amount_minor), row.currency) } : {}) };
-      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts, account, to);
+      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts, account, to, row.channel === 'email' ? () => this.mark(row, now) : undefined);
+      if (result === 'overtaken') return { outcome: await this.stands(row) };
       if (result === 'sent') return { outcome: await this.settle(row, 'sent', now) };
       if (result === 'unsubscribed') return { outcome: await this.settle(row, 'dropped', now) };
+      if (result === 'unknown') return sending ? { outcome: 'failed' } : await this.giveUp(row, now);
+      if (result === 'transient' && row.channel === 'email') await this.unmark(row);
       return result === 'dropped' || row.attempts >= MAX_TRIES ? await this.giveUp(row, now) : { outcome: 'failed' };
     } catch {
       return { outcome: 'failed' };
     }
+  }
+
+  /** Writes that the provider is about to be asked for this email: false when a later claim holds the row, or it has ended. */
+  private async mark(row: Row, now: Date): Promise<boolean> {
+    const r = await this.d.db.query(`update notify.queued_notice set asked_at = $3 where id = $1 and state = 'queued' and attempts = $2 and asked_at is null`, [row.id, row.attempts, now]);
+    return r.rowCount > 0;
+  }
+
+  /** The provider did not take the email this claim asked for, so it may be asked again. */
+  private async unmark(row: Row): Promise<void> {
+    await this.d.db.query(`update notify.queued_notice set asked_at = null where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts]);
   }
 
   /** Drops a notice that could not be delivered, and says so only when this claim is the one that ended it. */
@@ -319,13 +348,19 @@ export class NoticeGate {
   }
 
   /**
-   * Where a member is reached now: every device with a token, each with its id and its token's hash for the key, or the phone. No e-mail address is kept for a member.
-   * `send` asks no more than that: a closed member who is not erased still gets a text by day, and a refund after the closure is such a case. A stored text
+   * Where a member is reached now: every device with a token, each with its id and its token's hash for the key, the phone, or the email they gave as their own.
+   * A closed account has no email address, by day either. For a text `send` asks no more than that: a closed member who is not erased still gets a text by day, and a refund after the closure is such a case. A stored text
    * that is released (`released`, its template) goes nowhere when the account is closed or the number is on the list its sender asks.
    */
   private async addresses(partyId: string, channel: Channel, account: AccountRead, released?: string): Promise<Address[]> {
     if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}:${sha256Url(d.pushToken).slice(0, 16)}` }] : []));
-    const user = channel === 'email' ? undefined : await account();
+    if (channel === 'email') {
+      if (!this.d.emails) return [];
+      const holder = await account();
+      const email = holder && holder.status !== 'closed' ? await this.d.emails.emailOf(partyId) : undefined;
+      return email ? [{ to: email, suffix: '' }] : [];
+    }
+    const user = await account();
     if (!user?.phone) return [];
     if (released !== undefined && (user.status === 'closed' || (ASKS_OPT_OUT.has(released) && (await this.d.optOuts.isOptedOut(user.phone))))) return [];
     return [{ to: user.phone, suffix: '' }];
@@ -333,16 +368,19 @@ export class NoticeGate {
 
   /**
    * Asks the provider for every address at the same time, so several devices take one time limit of the provider: `sent` when one took it, `dropped` when
-   * there is none or each refused for good, `unsubscribed` when each was refused because the member turned it off there.
+   * there is none or each refused for good, `unsubscribed` when each was refused because the member turned it off there. `asking` comes last before the
+   * request; when it answers false nobody is asked, and the answer is `overtaken`.
    */
-  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, account: AccountRead, to?: Address[]): Promise<Delivered> {
+  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, account: AccountRead, to?: Address[], asking?: () => Promise<boolean>): Promise<Delivered | 'overtaken'> {
     const addresses = to ?? (await this.addresses(partyId, n.channel, account));
     if (addresses.length === 0) return 'dropped';
     const locale = await memberLanguage(this.d.db, partyId);
     const message = { channel: n.channel, template: n.template, locale, category: n.category };
     const data = { ...n.data, ...(n.amount ? { amount: noticeAmount(n.amount, locale) } : {}) };
+    if (asking && !(await asking())) return 'overtaken';
     const results = await Promise.all(addresses.map((a) => this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries)));
     if (results.includes('sent')) return 'sent';
+    if (results.includes('unknown')) return 'unknown';
     if (results.includes('transient')) return 'transient';
     return results.every((r) => r === 'unsubscribed') ? 'unsubscribed' : 'dropped';
   }
@@ -360,7 +398,8 @@ export class NoticeGate {
       }
       return 'transient';
     } catch (e) {
-      return e instanceof NotifyError && (e.code === 'VALIDATION_FAILED' || e.code === 'UNSUPPORTED_CHANNEL') ? 'dropped' : 'transient';
+      if (e instanceof NotifyError && (e.code === 'VALIDATION_FAILED' || e.code === 'UNSUPPORTED_CHANNEL')) return 'dropped';
+      return message.channel === 'email' && !(e instanceof NotifyError && e.notTaken) ? 'unknown' : 'transient';
     }
   }
 }

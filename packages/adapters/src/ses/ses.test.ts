@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { notifyContract } from '@zuz/ports/contracts';
-import type { Delivery, Notification } from '@zuz/ports';
+import type { Delivery, Notification, NotifyError } from '@zuz/ports';
 import { SesNotifyAdapter, type SesTemplates } from './ses.ts';
 import type { SesClientLike, SesSendInput } from './client.ts';
 import { createSesClient, sesV2Client, wrapSesV2 } from './client.ts';
@@ -167,6 +167,16 @@ describe('SesNotifyAdapter', () => {
     const err = await adapter.send(n(), 'key-err-123456').catch((e: unknown) => e as Error);
     expect(err).toMatchObject({ name: 'NotifyError', code });
     expect((err as Error).message).not.toContain('noa@example.com');
+  });
+
+  it('says `notTaken` for the refusals SES names without sending, and for nothing else (T-2097)', async () => {
+    const saysSo = async (e: Error) => {
+      const adapter = new SesNotifyAdapter({ client: { sendEmail: () => Promise.reject(e) }, from: 'club@zuz.example', templates });
+      return ((await adapter.send(n(), 'key-taken-123').catch((x: unknown) => x)) as NotifyError).notTaken;
+    };
+    for (const name of ['TooManyRequestsException', 'LimitExceededException', 'SendingPausedException', 'AccountSuspendedException', 'MailFromDomainNotVerifiedException']) expect(await saysSo(named(name)), name).toBe(true);
+    // A lost connection, a timeout, a server error and an answer with no id: the mail may have gone.
+    for (const e of [new TypeError('fetch failed'), named('timeout'), named('AbortError'), named('InternalServiceErrorException'), named('NotFoundException'), new Error('no MessageId')]) expect(await saysSo(e), e.name).toBeUndefined();
   });
 
   it('answers getDelivery for an unknown id with UNKNOWN_MESSAGE', async () => {

@@ -929,6 +929,29 @@ describe('notice-release (T-1852)', () => {
     expect(sent.map((n) => n.to)).toEqual([good.phone]);
   });
 
+  it('a waiting email goes to the address the member gave, and one whose answer was lost is counted and never sent again (T-2097)', async () => {
+    const [good, bad] = [await member(), await member()];
+    const address = (m: { phone: string }) => `m${m.phone.slice(1)}@example.test`;
+    for (const m of [good, bad]) {
+      await il.services.fundingDetails.set(m.partyId, { firstName: 'Dana', lastName: 'Levi', email: address(m) }, now);
+      await queue(m.partyId, { channel: 'email' });
+    }
+    const asked: string[] = [];
+    answer = (n) => {
+      asked.push(n.to);
+      if (n.to === address(bad)) throw new Error(`lost ${n.to}`);
+    };
+    const { job, failed } = counted();
+    now = MORNING;
+    expect(await job.run()).toEqual({ ...NONE, sent: 1, dropped: 1 });
+    expect(sent).toMatchObject([{ channel: 'email', to: address(good), data: { amount: '$50.00' } }]);
+    expect(failed()).toMatchObject([{ 'notice.failed': 1 }]);
+    now = later(MORNING, 3_600_000);
+    expect(await workers.IL.run()).toEqual(NONE);
+    expect(asked.sort()).toEqual([address(good), address(bad)].sort());
+    expect(lines.join()).not.toContain('example.test');
+  });
+
   it('a request text whose payer joined the opt-out list, and one whose payer closed the account, are both dropped (T-2007)', async () => {
     const [off, gone] = [await member(), await member()];
     for (const m of [off, gone]) await queue(m.partyId, { template: 'p2p.request_received', data: { requestId: uuidv7() } });
