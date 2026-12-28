@@ -117,17 +117,22 @@ export class FundingDetailsService implements OwnerDetailsReader {
     };
   }
 
+  /** The sealed row on the caller's transaction, with no audit entry: that is the caller's to write (T-2078). */
+  async write(tx: SqlClient, partyId: string, p: ParsedFundingDetails, now: Date): Promise<void> {
+    const seal = (v: string | undefined, col: string) => (v === undefined ? null : this.pii.seal(v, col));
+    await tx.query(
+      `insert into identity.member_funding_details (party_id, first_name, last_name, email, date_of_birth, updated_at) values ($1, $2, $3, $4, $5, $6)
+       on conflict (party_id) do update set first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, date_of_birth = excluded.date_of_birth, updated_at = excluded.updated_at`,
+      [partyId, seal(p.firstName, COL.first), seal(p.lastName, COL.last), this.pii.seal(p.inviteEmail ?? p.email!, COL.email), seal(p.dateOfBirth, COL.dob), now],
+    );
+  }
+
   /** Stores (or replaces) the caller's details. The audit entry names the fields set, never a value. */
   async set(partyId: string, input: Record<string, unknown>, now: Date): Promise<FundingDetails> {
     const p = parseFundingDetails(input, now);
     const fields = p.inviteEmail !== undefined ? ['inviteEmail'] : ['firstName', 'lastName', 'email', ...(p.dateOfBirth ? ['dateOfBirth'] : [])];
-    const seal = (v: string | undefined, col: string) => (v === undefined ? null : this.pii.seal(v, col));
     await this.db.transaction(async (tx) => {
-      await tx.query(
-        `insert into identity.member_funding_details (party_id, first_name, last_name, email, date_of_birth, updated_at) values ($1, $2, $3, $4, $5, $6)
-         on conflict (party_id) do update set first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, date_of_birth = excluded.date_of_birth, updated_at = excluded.updated_at`,
-        [partyId, seal(p.firstName, COL.first), seal(p.lastName, COL.last), this.pii.seal(p.inviteEmail ?? p.email!, COL.email), seal(p.dateOfBirth, COL.dob), now],
-      );
+      await this.write(tx, partyId, p, now);
       await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'member.funding_details.update', subject: partyId, reason: 'member set their funding details', payload: { fields } }, now, inTx(tx));
     });
     return { ...(p.inviteEmail !== undefined ? { inviteEmail: p.inviteEmail } : { firstName: p.firstName!, lastName: p.lastName!, email: p.email!, ...(p.dateOfBirth ? { dateOfBirth: p.dateOfBirth } : {}) }), updatedAt: now.toISOString() };
