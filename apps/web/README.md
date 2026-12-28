@@ -12,6 +12,7 @@ no cookies, no analytics, no third-party scripts, no web fonts. (The parent port
 | `/support` | `mailto:` link; the address is the constant `SUPPORT_EMAIL` in `src/site-config.ts` |
 | `/delete-account` | How to close the account in the app (the store listing links it); the support contact; no statement about data (the slot in `src/copy.ts`) |
 | `/auth/social` | The https return address of a browser sign-in (T-2128), for a phone where the app did not take the link: says to go back to the app and try again. No script of its own beyond `/lang.js`, `no-referrer`, `noindex`, nothing from the address is shown |
+| `/welcome` | The join page (T-2079, REQ-INS-031): a person an organization added confirms a phone and gives five details, with no app. Six steps marked `data-join`, all hidden, under one line that asks for JavaScript; the script is T-2080. `noindex`, `no-referrer`, linked from no page, and not among the paths the app claims. All its copy is `src/join-copy.ts`; the notice in the partner step has a version, and new wording needs a new one. The logo, `public/welcome-logo.png`, is cut from `apps/mobile/assets/splash.png` |
 | `/legal` | Index of the documents published in this build |
 | `/legal/<docKey>` | One page per published kind: `terms` and `privacy` always; `cardholder`, `esim`, `insurance`, `p2p`, `funder` only when published (T-1697) |
 | `/.well-known/apple-app-site-association`, `/.well-known/assetlinks.json` | Rendered from `src/app-ids.ts` |
