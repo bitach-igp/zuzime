@@ -1,7 +1,7 @@
 -- T-2074 join requests (REQ-INS-031): one beneficiary staff added by name, the single-use link they were given and what they then sent.
--- The link's token and the page session are kept only as their SHA-256. The phone, names, email and date of birth are sealed by the PII
--- cipher, each under its own column's name (org.join_request.<column>). They are here only until the request ends: an ended row holds none
--- of them, nor the category. The row stays, so the institution's list can say how a request ended.
+-- The link's token and the page session are kept only as their SHA-256. The phone, names, email, date of birth and category are sealed by
+-- the PII cipher, each under its own column's name (org.join_request.<column>). They are here only until the request ends: an ended row
+-- holds none of them. The row stays, so the institution's list can say how a request ended.
 -- States: open -> submitted, refused or expired; submitted -> approved, refused or expired. An ended row never changes.
 create table org.join_request (
   id                  uuid primary key,
@@ -20,7 +20,7 @@ create table org.join_request (
   last_name           bytea,                        -- sealed
   email               bytea,                        -- sealed
   date_of_birth       bytea,                        -- sealed
-  category            text,
+  category            bytea,                        -- sealed; the store checks it against the closed list first
   notice_version      text,                         -- the notice the page showed before the submission
   created_at          timestamptz not null,
   submitted_at        timestamptz,

@@ -22,7 +22,7 @@ update org.join_request set status = 'approved', submitted_at = now(), decided_a
 -- expect: error 23514 constraint=join_request_personal_data
 update org.join_request set status = 'submitted', submitted_at = now() where id = '00000000-0000-7000-8000-000000207403';
 -- expect: ok 1
-update org.join_request set status = 'submitted', submitted_at = now(), phone = '\x01', first_name = '\x01', last_name = '\x01', email = '\x01', date_of_birth = '\x01', category = 'other', notice_version = 'v1' where id = '00000000-0000-7000-8000-000000207403';
+update org.join_request set status = 'submitted', submitted_at = now(), phone = '\x01', first_name = '\x01', last_name = '\x01', email = '\x01', date_of_birth = '\x01', category = '\x01', notice_version = 'v1' where id = '00000000-0000-7000-8000-000000207403';
 -- expect: error 23514 constraint=join_request_personal_data
 update org.join_request set status = 'refused', decided_at = now(), decided_by = created_by where id = '00000000-0000-7000-8000-000000207403';
 -- expect: ok 1

@@ -1,6 +1,6 @@
 // Join requests (T-2074, REQ-INS-031): the only writer of `org.join_request`. No route and no flag is read here.
-// - A link token and a page session come in as text and are stored as their SHA-256 only. The phone, names, email and date of birth are
-//   sealed under their own column's name. Nothing here logs, and no error carries a value.
+// - A link token and a page session come in as text and are stored as their SHA-256 only. The phone, names, email, date of birth and
+//   category are sealed under their own column's name; the category is checked against the closed list first, as the database cannot. Nothing here logs, and no error carries a value.
 // - Every move is one conditional update on the caller's transaction and answers whether it won, so of two callers one does. The database
 //   refuses any other move (`join_request_guard`) and an ended row with personal data left in it.
 // - A page operation finds its request by the token's hash, so a replaced link matches nothing. A staff operation names the institution too.
@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import type { PiiCipher } from '../../crypto/pii.ts';
 import type { Database, SqlClient } from '../../db.ts';
+import { RECIPIENT_CATEGORIES } from '../../identity/recipient-profile.ts';
 
 export const LINK_DAYS = 7;
 export const DECISION_DAYS = 30;
@@ -24,6 +25,7 @@ export const JOIN_PII = {
   lastName: 'org.join_request.last_name',
   email: 'org.join_request.email',
   dateOfBirth: 'org.join_request.date_of_birth',
+  category: 'org.join_request.category',
 } as const;
 
 export type JoinStatus = 'open' | 'submitted' | 'approved' | 'refused' | 'expired';
@@ -56,7 +58,7 @@ interface DetailsRow {
   last_name: Uint8Array;
   email: Uint8Array;
   date_of_birth: Uint8Array;
-  category: string;
+  category: Uint8Array;
   notice_version: string;
 }
 
@@ -123,7 +125,7 @@ export class JoinRequestStore {
       lastName: this.pii.open(d.last_name, JOIN_PII.lastName),
       email: this.pii.open(d.email, JOIN_PII.email),
       dateOfBirth: this.pii.open(d.date_of_birth, JOIN_PII.dateOfBirth),
-      category: d.category,
+      category: this.pii.open(d.category, JOIN_PII.category),
       noticeVersion: d.notice_version,
     };
   }
@@ -149,12 +151,13 @@ export class JoinRequestStore {
   }
 
   /** `open` to `submitted`, for the holder of the live link and its live page session. Both are used up by it. */
-  submit(tx: SqlClient, token: string, session: string, d: JoinDetails, now: Date): Promise<boolean> {
+  async submit(tx: SqlClient, token: string, session: string, d: JoinDetails, now: Date): Promise<boolean> {
+    if (!(RECIPIENT_CATEGORIES as readonly string[]).includes(d.category)) throw new DomainError('VALIDATION_FAILED', 'category is not one of the listed ones', { field: 'category' });
     return this.won(
       tx,
       `update org.join_request set status = 'submitted', submitted_at = $2, session_hash = null, session_expires_at = null, first_name = $4, last_name = $5, email = $6, date_of_birth = $7, category = $8, notice_version = $9
         where token_hash = $1 and status = 'open' and link_expires_at > $2 and session_hash = $3 and session_expires_at > $2`,
-      [sha256(token), now, sha256(session), this.pii.seal(d.firstName, JOIN_PII.firstName), this.pii.seal(d.lastName, JOIN_PII.lastName), this.pii.seal(d.email, JOIN_PII.email), this.pii.seal(d.dateOfBirth, JOIN_PII.dateOfBirth), d.category, d.noticeVersion],
+      [sha256(token), now, sha256(session), this.pii.seal(d.firstName, JOIN_PII.firstName), this.pii.seal(d.lastName, JOIN_PII.lastName), this.pii.seal(d.email, JOIN_PII.email), this.pii.seal(d.dateOfBirth, JOIN_PII.dateOfBirth), this.pii.seal(d.category, JOIN_PII.category), d.noticeVersion],
     );
   }
 

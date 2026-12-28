@@ -14,8 +14,8 @@ const DECISION_END = after(NOW, DECISION_DAYS * DAY);
 const SESSION_END = after(NOW, SESSION_MINUTES * 60_000);
 const PHONE = '+972500000001';
 const DETAILS: JoinDetails = { firstName: 'Dana', lastName: 'Example', email: 'dana@example.com', dateOfBirth: '2008-02-29', category: 'seminary_student', noticeVersion: 'partner-email-v1' };
-const SEALED = ['phone', 'first_name', 'last_name', 'email', 'date_of_birth'] as const;
-const PLAIN = { phone: PHONE, first_name: 'Dana', last_name: 'Example', email: 'dana@example.com', date_of_birth: '2008-02-29' };
+const SEALED = ['phone', 'first_name', 'last_name', 'email', 'date_of_birth', 'category'] as const;
+const PLAIN = { phone: PHONE, first_name: 'Dana', last_name: 'Example', email: 'dana@example.com', date_of_birth: '2008-02-29', category: 'seminary_student' };
 const staff = uuidv7(NOW);
 const secret = () => randomBytes(32).toString('base64url');
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
@@ -34,7 +34,7 @@ afterAll(() => db.close());
 type Row = Record<string, unknown> & { status: string };
 const row = async (id: string) => (await db.query<Row>('select * from org.join_request where id = $1', [id])).rows[0]!;
 const member = async (id: string) => (await db.query<{ status: string; member_name: string }>('select status, member_name from org.member where id = $1', [id])).rows[0]!;
-const personal = (r: Row) => [...SEALED, 'category', 'notice_version', 'session_hash', 'session_expires_at'].filter((c) => r[c] !== null);
+const personal = (r: Row) => [...SEALED, 'notice_version', 'session_hash', 'session_expires_at'].filter((c) => r[c] !== null);
 
 async function opened(now = NOW) {
   const token = secret();
@@ -78,7 +78,7 @@ describe('what is stored', () => {
     }
     expect(Object.values(JOIN_PII).sort()).toEqual(SEALED.map((c) => `org.join_request.${c}`).sort());
     const text = JSON.stringify(Object.values(stored).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : v)));
-    for (const s of [r.token, r.session, PHONE, 'Dana', 'dana@example.com', '2008-02-29']) expect(text).not.toContain(s);
+    for (const s of [r.token, r.session, PHONE, 'Dana', 'dana@example.com', '2008-02-29', 'seminary_student']) expect(text).not.toContain(s);
     expect(await store.details(db, inst, r.id)).toEqual({ ...DETAILS, phone: PHONE });
     expect(await store.details(db, uuidv7(NOW), r.id)).toBeUndefined();
   });
@@ -159,6 +159,15 @@ describe('the moves', () => {
     expect(await store.submit(db, r.token, second, DETAILS, after(SESSION_END, -1))).toBe(true);
   });
 
+  it('refuses a category outside the closed list before anything is stored, without repeating it', async () => {
+    const r = await confirmed();
+    const before = await row(r.id);
+    const refused = await store.submit(db, r.token, r.session, { ...DETAILS, category: 'prince' }, NOW).catch((e: unknown) => e as Error);
+    expect(refused).toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'category' } });
+    expect((refused as Error).message).not.toContain('prince');
+    expect(await row(r.id)).toEqual(before);
+  });
+
   it('an ended session submits nothing, and the next sweep clears its phone', async () => {
     const r = await confirmed();
     await store.endSession(db, r.token, r.session, NOW);
@@ -210,7 +219,7 @@ describe('what the database refuses', () => {
   });
 
   it('an end that keeps any personal column, a submission that lacks one, and details while open', async () => {
-    const columns = [...SEALED, 'category', 'notice_version'];
+    const columns = [...SEALED, 'notice_version'];
     for (const kept of columns) {
       const r = await submitted();
       const cleared = columns.filter((c) => c !== kept).map((c) => `${c} = null`).join(', ');
@@ -218,7 +227,7 @@ describe('what the database refuses', () => {
       await expect(asApp(`update org.join_request set ${kept} = null where id = $1`, [r.id])).rejects.toThrow('join_request_personal_data');
     }
     const o = await confirmed();
-    await expect(asApp(`update org.join_request set category = 'other' where id = $1`, [o.id])).rejects.toThrow('join_request_personal_data');
+    await expect(asApp(`update org.join_request set category = '\\x01' where id = $1`, [o.id])).rejects.toThrow('join_request_personal_data');
     await expect(asApp('update org.join_request set session_hash = null, session_expires_at = null where id = $1', [o.id])).rejects.toThrow('join_request_personal_data');
   });
 
