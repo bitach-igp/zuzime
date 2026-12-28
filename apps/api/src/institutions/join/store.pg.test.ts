@@ -15,6 +15,7 @@ import type { Database, SqlClient } from '../../db.ts';
 import { createPgDatabase, type PgDatabase } from '../../pg.ts';
 import { dispatch } from '../../server.ts';
 import { signedUp } from '../../test-accounts.ts';
+import { freshSimulatorIds } from '../../test-sim-ids.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../../test-pg-wait.ts';
 import { MAX_LIVE } from './staff.ts';
 import { DECISION_DAYS, JoinRequestStore, type JoinDetails } from './store.ts';
@@ -144,7 +145,9 @@ run('a join request has one winner on real Postgres', { timeout: 60_000 }, () =>
     const identity = new PostgresIdentityRepository(app, pii);
     /** An API process whose transactions are the named side's; two staff members, so that the hourly count is not what they wait for. */
     const api = async (db: Database) => {
-      const api = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'phase1.joinPage': true }), pii, identity, appEnv: 'staging' });
+      const host = new SimulatorHost();
+      freshSimulatorIds([host]); // the database outlives the run
+      const api = createApp({ db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'phase1.joinPage': true }), pii, identity, appEnv: 'staging' });
       const partyId = uuidv7();
       const roles = ['org_admin'];
       await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [partyId, inst]);
