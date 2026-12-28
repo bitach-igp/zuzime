@@ -1,20 +1,40 @@
-// Add one beneficiary by name and copy their link (T-2081, REQ-INS-031), for finance and admins while phase1.joinPage is on.
+// Add one beneficiary by name and copy their link (T-2081, REQ-INS-031), for finance and admins while phase1.joinPage is on. Below the form,
+// the join requests that are open or wait for a decision (T-2082).
 import { redirect } from 'next/navigation';
-import { memberApi } from '../../../src/api.ts';
+import { institutionApi, memberApi } from '../../../src/api.ts';
 import { getConfig } from '../../../src/config.ts';
 import { t } from '../../../src/i18n.ts';
-import { offered } from '../../../src/join.ts';
+import { offered, rowsOf, type Row } from '../../../src/join.ts';
+import { FLAG as PER_DIEM } from '../../../src/per-diem.ts';
 import { requestContext } from '../../../src/request.ts';
 import { AddBeneficiary } from './AddBeneficiary.tsx';
+import { Requests } from './Requests.tsx';
 
 export default async function JoinPage() {
   const { landing, access, locale } = await requestContext();
-  if (landing.kind !== 'dashboard' || !access || !(await offered(landing.role, (signal) => memberApi(getConfig().CONSOLE_API_URL, access).capabilities(signal)))) redirect('/roster');
+  let features: Readonly<Record<string, boolean>> = {};
+  const capabilities = async (signal: AbortSignal) => {
+    const c = await memberApi(getConfig().CONSOLE_API_URL, access ?? '').capabilities(signal);
+    features = c.features;
+    return c;
+  };
+  if (landing.kind !== 'dashboard' || !access || !(await offered(landing.role, capabilities))) redirect('/roster');
+  let rows: Row[] | undefined;
+  try {
+    const api = institutionApi(getConfig().CONSOLE_API_URL, access);
+    // In this order, so that a request sent between the two reads is in one of them. The API keeps at most a page of the two together.
+    const open = await api.joinRequests(landing.institution.id, { status: 'open' });
+    const submitted = await api.joinRequests(landing.institution.id, { status: 'submitted' });
+    rows = rowsOf(open.items, submitted.items, locale);
+  } catch {
+    // The form still works without the list, which says that it cannot be read.
+  }
   return (
     <>
       <h1>{t('join.title', locale)}</h1>
       <p className="muted">{t('join.intro', locale)}</p>
       <AddBeneficiary locale={locale} />
+      <Requests rows={rows} locale={locale} perDiem={features[PER_DIEM] === true} />
     </>
   );
 }
