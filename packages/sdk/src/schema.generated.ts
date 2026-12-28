@@ -3499,6 +3499,90 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/institutions/{id}/join-requests": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The institution's join requests, newest first, 50 a page
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution 404. What the person gave is present only while the request is `submitted`: the names, the last four digits of the phone and the category. The full phone number, the email address and the date of birth are never in the answer. Every name is untrusted text.
+         */
+        readonly get: operations["listJoinRequests"];
+        readonly put?: never;
+        /**
+         * Add one beneficiary by name and get a single-use join link
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution 404. Adds an `invited` roster row and an `open` request whose link is live for 7 days and one submission. The API sends no message: staff copy `url`, which is in this answer only. Requires an Idempotency-Key; a replay answers the same request with no `url`. 429 RATE_LIMITED past the institution's open requests or the staff member's hourly creations and renewals.
+         */
+        readonly post: operations["createJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve a submitted join request, which makes the person a roster member with an account
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). Makes the account and a `verified` roster member, and clears the personal data from the request. Makes no call to the bank: the per-diem is opened by openMemberPerDiem for `memberId`. 409 IDEMPOTENCY_CONFLICT with `reason: account_exists` when the phone already has an account, which is neither read out nor changed; 409 for a refused or expired request. A repeat of an approved request answers the same.
+         */
+        readonly post: operations["approveJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/link": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Replace the link of an open join request
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. The new link is live for 7 days and the earlier one stops working at once. Requires an Idempotency-Key; a replay answers the same request with no `url`. 409 when the request is not `open`; 429 RATE_LIMITED past the staff member's hourly creations and renewals.
+         */
+        readonly post: operations["renewJoinLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/refuse": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Refuse a join request and clear what the person gave
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. Ends an `open` or `submitted` request, clears its personal data and removes its roster row. Requires an Idempotency-Key. A repeat answers the same; an approved request is 409.
+         */
+        readonly post: operations["refuseJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/institutions/{id}/members": {
         readonly parameters: {
             readonly query?: never;
@@ -4148,6 +4232,86 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/join/code": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Send a one-time code to the person's phone
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A link has five starts, then 429 RATE_LIMITED; the limits of startOtp apply too. The answer is the same whether or not the number has an account. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["startJoinCode"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/code/verify": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Confirm the phone and start a page session
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A right code answers a page session of 30 minutes, which submitJoin takes and which signs nobody in; a later confirmation replaces it. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["verifyJoinCode"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/open": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Read which institution a join link is for
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public: the person has no account; the link's token is the credential and travels in the body, never in the path or the query. The answer has nothing about the person. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["openJoinLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/submit": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Submit the person's details, once
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["submitJoin"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/kyc/sessions": {
         readonly parameters: {
             readonly query?: never;
@@ -4219,7 +4383,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key answers the page of the same load while it is pending, and its address can differ from one answer to the next, so open the latest. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -5146,6 +5310,26 @@ export interface paths {
          * @description REQ-PAY-004 (T-1109). Bearer, a caller with T1 approved, `p2p.enabled` and `phase1.requestLink`. The token travels in the body so it is never in a URL or a log. The link and the new payment request change in one transaction: of two claims at once exactly one wins. The request appears in the caller's inbox (GET /requests) and is paid with POST /requests/{id}/pay, the ordinary send (limits, new-pair hold, idempotency unchanged); it has its own 14 days from the claim. Moves no money. A link that is unknown, malformed, expired, used by someone else, cancelled or the caller's own answers one identical plain 404 NOT_FOUND with no detail. The same claimer claiming again gets the same request.
          */
         readonly post: operations["claimRequestLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/pay/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payment page of a hosted load, on our own address (public)
+         * @description REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+         */
+        readonly get: operations["viewPaymentPage"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -7639,6 +7823,120 @@ export interface components {
             /** @enum {string} */
             readonly status: "open" | "expired" | "accepted";
         };
+        readonly JoinCodeRequest: {
+            /**
+             * @default en
+             * @enum {string}
+             */
+            readonly locale: "en" | "he";
+            /** @description E.164 */
+            readonly phone: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinCodeVerify: {
+            readonly attemptsLeft: number;
+            /** @description The page session; present only when verified */
+            readonly session?: string;
+            readonly verified: boolean;
+        };
+        readonly JoinCodeVerifyRequest: {
+            readonly code: string;
+            readonly otpId: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinDecision: {
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            /** @enum {string} */
+            readonly status: "approved" | "refused";
+        };
+        readonly JoinLink: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            readonly status: components["schemas"]["JoinRequestStatus"];
+            /**
+             * Format: uri
+             * @description The link to copy, with its token in the fragment; absent from a replay
+             */
+            readonly url?: string;
+        };
+        readonly JoinOpen: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly institutionName: string;
+        };
+        readonly JoinOpenRequest: {
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinReceived: {
+            /** @enum {string} */
+            readonly status: "received";
+        };
+        /** @description One join request for staff (T-2073). It has no full phone number, email address or date of birth. */
+        readonly JoinRequest: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly decidedAt?: string;
+            /**
+             * Format: date-time
+             * @description When the link ends
+             */
+            readonly expiresAt: string;
+            /** @description What the person gave; present only while the status is `submitted` */
+            readonly given?: {
+                readonly category: components["schemas"]["RecipientCategory"];
+                /** @description Untrusted text */
+                readonly firstName: string;
+                /** @description Untrusted text */
+                readonly lastName: string;
+                readonly phoneLast4: string;
+            };
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            /** @description What staff typed; untrusted text */
+            readonly name: string;
+            readonly status: components["schemas"]["JoinRequestStatus"];
+            /** Format: date-time */
+            readonly submittedAt?: string;
+        };
+        /** @enum {string} */
+        readonly JoinRequestStatus: "open" | "submitted" | "approved" | "refused" | "expired";
+        readonly JoinSubmitRequest: {
+            readonly category: components["schemas"]["RecipientCategory"];
+            /** Format: date */
+            readonly dateOfBirth: string;
+            readonly email: string;
+            readonly firstName: string;
+            readonly lastName: string;
+            /**
+             * @description The notice the page showed before the submission
+             * @enum {string}
+             */
+            readonly noticeVersion: "partner-email-v1";
+            /** @description From verifyJoinCode */
+            readonly session: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        /** @description The join link's token: 43 base64url characters. Anything else answers as an unknown link does (404). */
+        readonly JoinToken: string;
         readonly KybCheck: {
             /** Format: date-time */
             readonly checkedAt: string;
@@ -15131,6 +15429,177 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listJoinRequests: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly status?: components["schemas"]["JoinRequestStatus"];
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of join requests */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["JoinRequest"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly createJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description How staff know the person; no control characters */
+                    readonly name: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, with its link the first time */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinLink"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The person is a roster member */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinDecision"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly renewJoinLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The request, with its new link the first time */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinLink"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly refuseJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly reason: "not_known" | "wrong_details" | "duplicate";
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request is refused */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinDecision"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly listInstitutionMembers: {
         readonly parameters: {
             readonly query?: {
@@ -16164,6 +16633,118 @@ export interface operations {
                     readonly "application/json": unknown;
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly startJoinCode: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinCodeRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Code sent */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["OtpStart"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly verifyJoinCode: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinCodeVerifyRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Whether the code was right */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinCodeVerify"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly openJoinLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinOpenRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The link is live */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinOpen"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly submitJoin: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinSubmitRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Received */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinReceived"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -17671,6 +18252,37 @@ export interface operations {
                 };
             };
             readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly viewPaymentPage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The page */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
+            /** @description A page that says the payment page cannot be shown */
+            readonly default: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
         };
     };
     readonly listPayouts: {

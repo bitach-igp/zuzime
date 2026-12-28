@@ -158,7 +158,7 @@ describe('TST-PAY-008: the inbox when names cannot be read (T-2168)', () => {
 });
 
 describe('GET /me/capabilities', () => {
-  it('reports phase1.sendWizard (off by default in the registry, on with the override) and no other phase1 key besides recipientContext', async () => {
+  it('reports phase1.sendWizard (off by default in the registry, on with the override) and no other phase1 key besides recipientContext and joinPage', async () => {
     setFlags(true, false);
     const off = (await get('/v1/me/capabilities')).body as { features: Record<string, boolean> };
     expect(off.features[SEND_WIZARD_FLAG]).toBe(false);
@@ -166,7 +166,7 @@ describe('GET /me/capabilities', () => {
     setFlags(true, true);
     const on = (await get('/v1/me/capabilities')).body as { features: Record<string, boolean> };
     expect(on.features[SEND_WIZARD_FLAG]).toBe(true);
-    expect(Object.keys(on.features).filter((k) => k.startsWith('phase1.')).sort()).toEqual([RECIPIENT_CONTEXT_FLAG, SEND_WIZARD_FLAG].sort());
+    expect(Object.keys(on.features).filter((k) => k.startsWith('phase1.')).sort()).toEqual(['phase1.joinPage', RECIPIENT_CONTEXT_FLAG, SEND_WIZARD_FLAG].sort());
   });
 
   it('the shipped registry default for phase1.sendWizard is off', () => {
