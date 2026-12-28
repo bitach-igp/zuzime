@@ -21,6 +21,7 @@ const MONEY_FLAGS: readonly string[] = [
   'wallet.enabled',
   'wallet.subAccounts',
   'wallet.perDiem',
+  'wallet.perDiemLoads',
   'wallet.funderLink',
   'wallet.pass',
   'card.virtual',
