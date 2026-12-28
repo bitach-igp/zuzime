@@ -291,7 +291,7 @@ Documented as sandbox-only; production returns 404.
 
 ### 4.16 Browser SDKs and embedded payment UI (read 2026-11-18 from developer.crowdedfinance.com; not run)
 
-Not part of the REST API: scripts and iframes served by Crowded, loaded in a browser page. Nothing here is built; questions 65 to 72.
+Not part of the REST API: scripts and iframes served by Crowded, loaded in a browser page. Built from it: our own payment page frames `paymentUrl` in its `/embedded` form (T-2083), checked against the fake only. The rest is not built; questions 65 to 72.
 
 - **Three SDKs** (`https://sdk.bankingcrowded.com/...min.js`, one unversioned file each, no integrity hash published): Crowded Collect (a Donate button that opens the collection form in a popup, an inline iframe of the collection, a WordPress plugin; takes a Collection ID, no per-payer intent), Crowded Components (web components) and the Crowded Payment Iframe.
 - **Components** (web components that each render a sandboxed iframe, no build step): `<crowded-card>` (card details; attributes `id`, `access-token`), `<crowded-card-form>` (card capture and charge; the token stays in the iframe and the page only gets `last4` and `scheme`; driven by `CrowdedSDK.cardForm.pay({ collectId, intentId })`; handlers `onready`, `onprocessing`, `onsuccess`, `onerror`; attributes `billing`, `style` (JSON, not CSS), `hide-placeholders`, `disable-redirect`, `width`, `height`) and `<crowded-digital-wallet-buttons>` (Apple Pay and Google Pay; `CrowdedSDK.digitalWalletButtons.enable({ collectId, intentId })` arms the buttons, the user must tap one; `onavailability` reports which wallets are usable). One form per page. The SDK intro page still lists `<crowded-card>` only.

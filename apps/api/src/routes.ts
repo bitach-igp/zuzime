@@ -105,6 +105,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/accounts/{id}/auto-reload', operationId: 'setAutoReload' },
   { method: 'POST', path: '/loads', operationId: 'createLoad' },
   { method: 'GET', path: '/loads/{id}', operationId: 'getLoad' },
+  { method: 'GET', path: '/pay/{token}', operationId: 'viewPaymentPage', public: true },
   { method: 'POST', path: '/transfers', operationId: 'createTransfer' },
   { method: 'POST', path: '/transfers/preview', operationId: 'previewTransfer' },
   { method: 'POST', path: '/p2p/recipients/resolve', operationId: 'resolveRecipient' },
