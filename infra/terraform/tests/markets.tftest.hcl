@@ -1973,3 +1973,100 @@ run "staging_refuses_a_us_banking_sandbox_link_with_text_before_the_institution"
 
   expect_failures = [var.us_banking_sandbox_link]
 }
+
+# T-2093: the member app's web origin is passed to the api and the worker only when it is set. The default is empty and passes no key at all.
+run "staging_passes_no_member_app_url_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets = ["il", "us"]
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for k, m in svc : !contains(keys(m.environment), "MEMBER_APP_URL")])])
+    error_message = "T-2093: with no member app origin set no service is given the key"
+  }
+}
+
+run "staging_passes_the_member_app_url_to_api_and_worker" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets        = ["il", "us"]
+    member_app_url = "https://app.staging.zuz.example"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : toset(keys(svc)) == toset(["il", "us"]) && alltrue([for k, m in svc : m.environment["MEMBER_APP_URL"] == "https://app.staging.zuz.example"])])
+    error_message = "T-2093: every staging api and worker container gets the origin as it is written"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : !contains(keys(m.environment), "MEMBER_APP_URL")])
+    error_message = "T-2093: the authorisation service is not given the key"
+  }
+}
+
+run "staging_refuses_a_member_app_url_over_http" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    member_app_url = "http://app.staging.zuz.example"
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+run "staging_refuses_a_member_app_url_with_a_path" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    member_app_url = "https://app.staging.zuz.example/welcome"
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+run "staging_refuses_a_member_app_url_with_a_trailing_slash" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    member_app_url = "https://app.staging.zuz.example/"
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+run "staging_refuses_a_member_app_url_with_a_wildcard" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    member_app_url = "https://*.staging.zuz.example"
+  }
+
+  expect_failures = [var.member_app_url]
+}
