@@ -9,6 +9,7 @@ export const JOIN_NOTICE_VERSION = 'partner-email-v1';
 const en = {
   title: 'Join Zuz',
   noScript: 'To continue, open this link in a browser with JavaScript on.',
+  opening: 'Opening your link…',
   invitedBy: 'You were invited by',
   institution: 'Your organization',
 
@@ -23,6 +24,10 @@ const en = {
   codeHint: 'The 6 digits we sent to your phone.',
   codeError: 'That code is not right. Check it and try again.',
   codeButton: 'Confirm',
+  codeSentTo: 'Sent to',
+  codeResend: 'Send a new code',
+  codeResent: 'We sent a new code. Only the newest one works.',
+  codeChange: 'Change the number',
 
   detailsTitle: 'Your details',
   firstName: 'First name',
@@ -49,9 +54,17 @@ const en = {
 
   goneTitle: 'This link is not valid',
   goneBody: 'Ask your organization for a new link.',
+  goneReopen: 'To continue, open the link from your organization again. If it still does not open, ask for a new one.',
   goneUnsure: 'Your details may have been received. Ask your organization before you try again.',
 
+  // A 429 has a line for each call. Only `busy` is a limit that a minute ends: a link has five codes and a phone three in ten minutes, and
+  // a code that was tried too often stays spent.
   busy: 'Too many attempts. Wait a minute and try again.',
+  busyCode: 'Too many codes were asked for. Wait 10 minutes and try again. If that does not help, ask your organization for a new link.',
+  busyVerify: 'Too many attempts. Send a new code, or wait a minute and try again.',
+  spent: 'This code can no longer be used. Send a new one.',
+  unsupported: 'We cannot send a code to this number. Try another number.',
+  server: 'Something went wrong on our side. Try again in a few minutes.',
   offline: 'We got no answer. Check your connection and try again.',
   ended: 'Your phone needs to be confirmed again. What you typed is still here.',
   adult: 'You must be 18 or older to join.',
@@ -76,6 +89,7 @@ export type JoinCopy = typeof en;
 const he: JoinCopy = {
   title: 'הצטרפות ל־Zuz',
   noScript: 'כדי להמשיך, פתחו את הקישור בדפדפן שבו JavaScript פועל.',
+  opening: 'הקישור נפתח…',
   invitedBy: 'ההזמנה נשלחה מאת',
   institution: 'הארגון שלכם',
 
@@ -90,6 +104,10 @@ const he: JoinCopy = {
   codeHint: '6 הספרות ששלחנו לטלפון שלכם.',
   codeError: 'הקוד לא נכון. בדקו אותו ונסו שוב.',
   codeButton: 'אישור',
+  codeSentTo: 'נשלח אל',
+  codeResend: 'שליחת קוד חדש',
+  codeResent: 'שלחנו קוד חדש. רק הקוד האחרון תקף.',
+  codeChange: 'שינוי המספר',
 
   detailsTitle: 'הפרטים שלכם',
   firstName: 'שם פרטי',
@@ -116,9 +134,15 @@ const he: JoinCopy = {
 
   goneTitle: 'הקישור הזה לא תקף',
   goneBody: 'בקשו מהארגון שלכם קישור חדש.',
+  goneReopen: 'פתחו שוב את הקישור שקיבלתם. אם הוא עדיין לא נפתח, בקשו מהארגון שלכם קישור חדש.',
   goneUnsure: 'ייתכן שהפרטים שלכם התקבלו. שאלו את הארגון שלכם לפני ניסיון נוסף.',
 
   busy: 'יותר מדי ניסיונות. המתינו דקה ונסו שוב.',
+  busyCode: 'התבקשו יותר מדי קודים. המתינו 10 דקות ונסו שוב. אם זה לא עוזר, בקשו מהארגון שלכם קישור חדש.',
+  busyVerify: 'יותר מדי ניסיונות. שלחו קוד חדש, או המתינו דקה ונסו שוב.',
+  spent: 'אי אפשר להשתמש יותר בקוד הזה. שלחו קוד חדש.',
+  unsupported: 'אי אפשר לשלוח קוד למספר הזה. נסו מספר אחר.',
+  server: 'משהו השתבש אצלנו. נסו שוב בעוד כמה דקות.',
   offline: 'לא התקבלה תשובה. בדקו את החיבור ונסו שוב.',
   ended: 'צריך לאמת שוב את הטלפון. מה שהקלדתם נשמר בעמוד.',
   adult: 'ההצטרפות היא מגיל 18 ומעלה.',
