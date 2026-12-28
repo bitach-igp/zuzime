@@ -1544,3 +1544,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2258](T-2258.md) | SETUP | Staging can name the one institution whose US account is an existing account (after T-2257; reviewer-money; draft until plan read) | REQ-INS-022 | BUILT 2026-12-27 (#1678). |
 | [T-2092](T-2092.md) | INS | The worker ends join requests that are out of time, with its stale-job alarm (after T-2074; reviewer-money; draft until plan read) | REQ-INS-031 | phase 1 |
 | [T-2094](T-2094.md) | WAL | The lost-answer, outage and other-failure cases of a closure refund are three tests, each with its own time budget (after T-2011; reviewer-money) | REQ-WAL-005 | fix · CODED 2026-12-28 (#1689); the review is owed. Was: SLICED 2026-12-28. |
+| [T-2095](T-2095.md) | WAL | Two pages on our own site for the end of a hosted payment, in English and Hebrew (reviewer) | REQ-WAL-002 | phase 1 · CODED 2026-12-28 (PR pending); the review is owed. Was: SLICED 2026-12-28. |
