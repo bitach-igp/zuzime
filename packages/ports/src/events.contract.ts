@@ -84,6 +84,18 @@ export function eventsContract(name: string, make: () => EventsPort, opts: Event
       expect(await port.rotateSecret(ep.endpointId, 'rot-1')).toEqual(again);
     });
 
+    it('a repeated creation answers the same endpoint and secret, with `rotatedAt` once a rotation made the secret (TST-NOT-002)', async () => {
+      const port = make();
+      const create = () => port.createEndpoint({ institutionId: 'org_1', url: opts.goodUrl, eventTypes: ['collection.paid'] }, 'ep-9');
+      const first = await create();
+      const repeat = await create();
+      expect(repeat).toMatchObject({ endpointId: first.endpointId, secret: first.secret });
+      expect(first.rotatedAt).toBeUndefined();
+      expect(repeat.rotatedAt).toBeUndefined();
+      const rotated = await port.rotateSecret(first.endpointId, 'rot-9');
+      expect(await create()).toMatchObject({ endpointId: first.endpointId, secret: rotated.secret, rotatedAt: rotated.rotatedAt });
+    });
+
     it('a deleted endpoint is no longer sent to, replayed or rotated, and delete is idempotent', async () => {
       const port = make();
       const gone = await port.createEndpoint({ institutionId: 'org_1', url: opts.goodUrl, eventTypes: ['collection.paid'] }, 'ep-6');
@@ -93,6 +105,7 @@ export function eventsContract(name: string, make: () => EventsPort, opts: Event
       await port.rotateSecret(gone.endpointId, 'rot-before');
       await port.deleteEndpoint(gone.endpointId, 'del-1');
       await port.deleteEndpoint(gone.endpointId, 'del-1');
+      await expect(port.createEndpoint({ institutionId: 'org_1', url: opts.goodUrl, eventTypes: ['collection.paid'] }, 'ep-6')).rejects.toMatchObject({ code: 'UNKNOWN_ENDPOINT' });
       const after = await port.send(event, 'send-7');
       await opts.settle(port);
       expect((await port.listAttempts(after.messageId)).map((a) => a.endpointId)).toEqual([kept.endpointId]);
