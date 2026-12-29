@@ -4,6 +4,7 @@
 // shipment or the PIN: the address goes to the processor once, tracking and the activation stamp are
 // read back from it, and the PIN is set inside the processor's SDK so it never reaches this API.
 // A card ordered after the last one was closed has that card's controls and funder locks (T-2241); card limits count its spend (jit.ts).
+// A first physical card has the controls and funder locks of the member's virtual card issued last, open or closed (T-2260).
 import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, DEFAULT_SHIP_TO_COUNTRIES, type Card, type CardIssuingPort, type CardShipTo } from '@zuz/ports';
@@ -26,6 +27,14 @@ export type CloseReason = 'lost' | 'stolen' | 'damaged' | 'other';
 export const physicalWorkflowId = (partyId: string, place: number | string): string => `card-physical:${partyId}:${place}`;
 /** The workflow marker that keeps which place a request's key ordered (subject: the member). It holds a hash of the key and the place. */
 const keyMarker = (idempotencyKey: string): string => `card_physical_key:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
+
+/** The workflow marker that keeps what a first order copies (subject: the member, seq: the place), so every try for the place sends the same. */
+const SEED_MARKER = 'card_physical_seed';
+/** What a new physical card starts with. */
+interface Seed {
+  controls: WireControls;
+  locked: string[];
+}
 
 export type ShipTo = CardShipTo;
 
@@ -127,9 +136,11 @@ export class PhysicalCardService {
     const cardholderId = cardholder.rows[0]?.cardholder_id ?? (await this.provider(() => this.port.createCardholder({ partyId, kycSessionId: approved.rows[0]!.session_id }, `${issueWorkflowId(partyId)}:cardholder`))).cardholderId;
     await putMarker(this.db, { kind: keyMarker(idempotencyKey), subjectId: partyId, value: String(place) });
     // No physical card is open here, so the one ordered last is closed and this order replaces it: the new card takes its controls and the
-    // funder's locks. A closed card's controls do not change, so every request for this place sends the issuer the same.
+    // funder's locks. A closed card's controls do not change, so every request for this place sends the issuer the same. A first order
+    // copies the virtual card as the first try for the place found it.
     const closed = had[0];
-    const controls = closed ? controlsFromWire(closed.controls) : DEFAULT_VIRTUAL_CONTROLS;
+    const from: Seed = closed ? { controls: closed.controls, locked: closed.locked_by_funder } : await this.firstSeed(partyId, place);
+    const controls = controlsFromWire(from.controls);
     // The address goes to the issuing port and nowhere else.
     const card = await this.provider(() => this.port.issueCard({ cardholderId, type: 'physical', controls, shipTo }, `${wf}:card`));
     await provisionPendingAccounts(this.db, partyId); // T-0413: the authorisation path only reads accounts
@@ -137,12 +148,23 @@ export class PhysicalCardService {
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
        values ($1, $2, $3, $4, $5, 'physical', $6, $7, $8, $9, $12, $10, $11, $11)
        on conflict do nothing`,
-      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.status, card.last4, card.currency, JSON.stringify(closed?.controls ?? controlsToWire(card.controls)), wf, now, closed?.locked_by_funder ?? []],
+      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.status, card.last4, card.currency, JSON.stringify(from.controls), wf, now, from.locked],
     );
     // The row of this place: ours, or the one a request running beside this one wrote.
     const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [wf]);
     if (!r.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The card order could not be recorded; check your cards');
     return this.view(r.rows[0].id, partyId, card);
+  }
+
+  /**
+   * The controls and locks of the virtual card issued last, or the defaults with no lock when there is none. The first call for a
+   * place records them; every call for it answers what is recorded.
+   */
+  private async firstSeed(partyId: string, place: number): Promise<Seed> {
+    const virtual = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'virtual' order by issued_at desc, id desc limit 1`, [partyId])).rows[0];
+    const found: Seed = virtual ? { controls: virtual.controls, locked: virtual.locked_by_funder } : { controls: controlsToWire(DEFAULT_VIRTUAL_CONTROLS), locked: [] };
+    await putMarker(this.db, { kind: SEED_MARKER, subjectId: partyId, seq: place, value: JSON.stringify(found) });
+    return JSON.parse((await getMarker(this.db, SEED_MARKER, partyId, place))!) as Seed;
   }
 
   /**
