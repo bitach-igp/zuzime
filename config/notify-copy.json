@@ -6,6 +6,18 @@
     "zuz_staff.suspended"
   ],
   "templates": {
+    "account.per_diem_opened": {
+      "email": {
+        "en": {
+          "subject": "Your per-diem account is open",
+          "html": "Your organization opened it for you. To see it, sign in to the Zuz app with your phone number."
+        },
+        "he": {
+          "subject": "חשבון דמי הכלכלה שלכם נפתח",
+          "html": "<div dir=\"rtl\">הארגון שלכם פתח אותו עבורכם. כדי לראות אותו, היכנסו לאפליקציית זוז עם מספר הטלפון שלכם.</div>"
+        }
+      }
+    },
     "agent.intent": {
       "push": {
         "title": {
@@ -92,11 +104,11 @@
       "email": {
         "en": {
           "subject": "Zuz help desk: new case {{caseId}}",
-          "html": "<p>A member opened a case.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+          "html": "<p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>Message:</p><p dir=\"auto\">{{summary}}</p>"
         },
         "he": {
           "subject": "זוז, תמיכה: פנייה חדשה \u2066{{caseId}}\u2069",
-          "html": "<div dir=\"rtl\"><p>נפתחה פנייה חדשה.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+          "html": "<div dir=\"rtl\"><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן:</p><p dir=\"auto\">{{summary}}</p></div>"
         }
       }
     },
@@ -104,11 +116,11 @@
       "email": {
         "en": {
           "subject": "Urgent, Zuz help desk: case {{caseId}}",
-          "html": "<p>A member asked for urgent help. Handle this case right away.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+          "html": "<p>A member asked for urgent help. Handle it right away.<br>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>Message:</p><p dir=\"auto\">{{summary}}</p>"
         },
         "he": {
           "subject": "דחוף, תמיכה של זוז: פנייה \u2066{{caseId}}\u2069",
-          "html": "<div dir=\"rtl\"><p>התקבלה בקשה לעזרה דחופה. טפלו בפנייה מיד.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+          "html": "<div dir=\"rtl\"><p>בקשה לעזרה דחופה. טפלו בה מיד.<br>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן:</p><p dir=\"auto\">{{summary}}</p></div>"
         }
       }
     },
@@ -120,7 +132,7 @@
         },
         "he": {
           "subject": "זוז, תמיכה: הודעה חדשה בפנייה \u2066{{caseId}}\u2069",
-          "html": "<div dir=\"rtl\"><p>התקבלה הודעה חדשה בפנייה <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p></div>"
+          "html": "<div dir=\"rtl\"><p>הודעה חדשה בפנייה <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p></div>"
         }
       }
     },
@@ -152,11 +164,11 @@
       "email": {
         "en": {
           "subject": "An offer to pay for your Zuz membership",
-          "html": "<p>Someone has offered to pay for your Zuz membership.</p><p><a href=\"{{inviteUrl}}\">See the offer and decide</a></p><p>If you do not accept, nothing happens.</p>"
+          "html": "<p>Someone has offered to pay for your Zuz membership.<br><a href=\"{{inviteUrl}}\">See the offer</a><br>If you do not accept, nothing happens.</p>"
         },
         "he": {
           "subject": "הצעה לשלם עבורכם על החברות בזוז",
-          "html": "<div dir=\"rtl\"><p>הציעו לשלם עבורכם על החברות בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+          "html": "<div dir=\"rtl\"><p>הציעו לשלם עבורכם על החברות בזוז.<br><a href=\"{{inviteUrl}}\">לצפייה בהצעה</a><br>אם לא תאשרו, לא יקרה דבר.</p></div>"
         }
       },
       "sms": {
@@ -168,11 +180,11 @@
       "email": {
         "en": {
           "subject": "An offer of support on Zuz",
-          "html": "<p>Someone would like to support you on Zuz. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p><p>If you do not accept, nothing happens.</p>"
+          "html": "<p>Someone wants to support you on Zuz. Accepting moves no money.<br><a href=\"{{inviteUrl}}\">See the invite</a><br>If you do not accept, nothing happens.</p>"
         },
         "he": {
           "subject": "הצעת תמיכה בזוז",
-          "html": "<div dir=\"rtl\"><p>קיבלתם הצעת תמיכה בזוז. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+          "html": "<div dir=\"rtl\"><p>הצעת תמיכה בזוז. האישור לא מעביר כסף.<br><a href=\"{{inviteUrl}}\">לצפייה בהצעה</a><br>אם לא תאשרו, לא יקרה דבר.</p></div>"
         }
       },
       "sms": {
@@ -184,11 +196,11 @@
       "email": {
         "en": {
           "subject": "An invite to support a student on Zuz",
-          "html": "<p>You are invited by <bdi>{{institutionName}}</bdi> to join Zuz as a supporter of <bdi>{{memberName}}</bdi>. You need to verify your identity before you accept. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p>"
+          "html": "<p>You are invited by <bdi>{{institutionName}}</bdi> to support <bdi>{{memberName}}</bdi> on Zuz. Verify your identity before you accept. Accepting moves no money.<br><a href=\"{{inviteUrl}}\">See the invite</a></p>"
         },
         "he": {
           "subject": "הזמנה להצטרף לזוז כתומכים",
-          "html": "<div dir=\"rtl\"><p>קיבלתם הזמנה מאת <bdi>{{institutionName}}</bdi> להצטרף לזוז כתומכים של <bdi>{{memberName}}</bdi>. לפני האישור צריך לאמת את זהותכם. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה ולהחלטה</a></p></div>"
+          "html": "<div dir=\"rtl\"><p>הזמנה מאת <bdi>{{institutionName}}</bdi> להצטרף לזוז כתומכים של <bdi>{{memberName}}</bdi>. אמתו את זהותכם לפני האישור. האישור לא מעביר כסף.<br><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
         }
       }
     },
@@ -196,11 +208,11 @@
       "email": {
         "en": {
           "subject": "Zuz staff: an institution has no active admin",
-          "html": "<p>The institution <span dir=\"ltr\">{{institutionId}}</span> was left with no active admin: a change in its staff directory removed the last one. The audit log has the event.</p>"
+          "html": "Institution <span dir=\"ltr\">{{institutionId}}</span> has no active admin: a staff directory change removed the last one. See the audit log."
         },
         "he": {
           "subject": "צוות זוז: מוסד בלי מנהל פעיל",
-          "html": "<div dir=\"rtl\"><p>במוסד <span dir=\"ltr\">{{institutionId}}</span> לא נשאר מנהל פעיל: שינוי בספריית הצוות של המוסד הסיר את האחרון. האירוע רשום ביומן הביקורת.</p></div>"
+          "html": "<div dir=\"rtl\">במוסד <span dir=\"ltr\">{{institutionId}}</span> לא נשאר מנהל פעיל: שינוי בספריית הצוות הסיר את האחרון. ראו ביומן הביקורת.</div>"
         }
       }
     },
@@ -208,11 +220,11 @@
       "email": {
         "en": {
           "subject": "A Zuz invite for the student you support",
-          "html": "<p>An institution has invited <bdi>{{memberName}}</bdi> to join Zuz. Please forward this email to them: the link is for the student, not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+          "html": "<p>An institution has invited <bdi>{{memberName}}</bdi> to join Zuz. Forward this email to them: the link is not for you.<br><a href=\"{{inviteUrl}}\">See the invite</a></p>"
         },
         "he": {
           "subject": "הזמנה לזוז למי שאתם תומכים בו",
-          "html": "<div dir=\"rtl\"><p>התקבלה ממוסד הזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi>. העבירו את ההודעה הזו הלאה: הקישור מיועד למי שאתם תומכים בו, ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+          "html": "<div dir=\"rtl\"><p>הזמנה ממוסד להצטרף לזוז עבור <bdi>{{memberName}}</bdi>. העבירו את ההודעה למי שאתם תומכים בו: הקישור לא מיועד לכם.<br><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
         }
       },
       "sms": {
@@ -224,11 +236,11 @@
       "email": {
         "en": {
           "subject": "Reminder: a Zuz invite for the student you support",
-          "html": "<p>The invite for <bdi>{{memberName}}</bdi> to join Zuz is still open. Please forward this email to them: it has a new link, for the student and not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+          "html": "<p>The invite for <bdi>{{memberName}}</bdi> to join Zuz is still open. Forward this email to them: it has a new link, not for you.<br><a href=\"{{inviteUrl}}\">See the invite</a></p>"
         },
         "he": {
           "subject": "תזכורת: הזמנה לזוז למי שאתם תומכים בו",
-          "html": "<div dir=\"rtl\"><p>ההזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi> עדיין פתוחה. העבירו את ההודעה הזו הלאה: יש בה קישור חדש, למי שאתם תומכים בו ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+          "html": "<div dir=\"rtl\"><p>ההזמנה לזוז עבור <bdi>{{memberName}}</bdi> עדיין פתוחה. העבירו את ההודעה למי שאתם תומכים בו: יש בה קישור חדש, שלא מיועד לכם.<br><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
         }
       },
       "sms": {
@@ -240,11 +252,11 @@
       "email": {
         "en": {
           "subject": "An invite to join an institution's team on Zuz",
-          "html": "<p>You are invited to join the team of <bdi>{{institutionName}}</bdi> on Zuz.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p><p>Did not expect it? Ignore this email.</p>"
+          "html": "<p>You are invited to join the team of <bdi>{{institutionName}}</bdi> on Zuz.<br><a href=\"{{inviteUrl}}\">See the invite</a><br>Did not expect it? Ignore it.</p>"
         },
         "he": {
           "subject": "הזמנה להצטרף לצוות של מוסד בזוז",
-          "html": "<div dir=\"rtl\"><p>הוזמנתם להצטרף לצוות של <bdi>{{institutionName}}</bdi> בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p><p>לא ציפיתם להזמנה? התעלמו מההודעה.</p></div>"
+          "html": "<div dir=\"rtl\"><p>הוזמנתם להצטרף לצוות של <bdi>{{institutionName}}</bdi> בזוז.<br><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a><br>לא ציפיתם לה? התעלמו.</p></div>"
         }
       },
       "sms": {
@@ -410,6 +422,18 @@
       "sms": {
         "en": "Zuz: your payment of {{amount}} to the wallet did not go through. If money left your bank, contact support in the app.",
         "he": "זוז: התשלום שלכם לארנק על סך {{amount}} לא עבר. אם ירד כסף מחשבון הבנק שלכם, פנו לתמיכה באפליקציה."
+      }
+    },
+    "wallet.load.receipt": {
+      "email": {
+        "en": {
+          "subject": "We received your payment",
+          "html": "We received <span dir=\"ltr\">{{amount}}</span>. The Zuz app shows when it is ready to use.<br>Reference: <span dir=\"ltr\">{{transferId}}</span>"
+        },
+        "he": {
+          "subject": "קיבלנו את התשלום שלכם",
+          "html": "<div dir=\"rtl\">קיבלנו <span dir=\"ltr\">{{amount}}</span>. באפליקציית זוז אפשר לראות מתי הכסף זמין לשימוש.<br>אסמכתה: <span dir=\"ltr\">{{transferId}}</span></div>"
+        }
       }
     },
     "wallet.load.released": {

@@ -46,11 +46,11 @@ const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string
   return isRtl(locale) ? `\u2066${text}\u2069` : text;
 };
 /** The activity rows' icon (T-1947) for what the row says it is: one of our legs, or else a kind nothing is known of. */
-const LEG_KIND = { p2p_out: 'p2p', p2p_in: 'p2p', allowance: 'allowance', reversal: 'reversal' } as const;
+const LEG_KIND = { p2p_out: 'p2p', p2p_in: 'p2p', allowance: 'allowance', topup: 'load', reversal: 'reversal' } as const;
 const legIcon = (r: PerDiemRow): RowIcon =>
   rowIcon({ kind: (r.leg && (LEG_KIND as Partial<Record<string, string>>)[r.leg]) || 'unknown', direction: r.kind === 'credit' ? 'in' : 'out' } as Transaction);
 /** T-1686: a row that is one of our legs shows our own copy (existing keys), never the bank's text; any other row shows its memo as written. */
-const LEG_COPY = { p2p_out: 'member.tx.p2p.out', p2p_in: 'member.tx.p2p.in', allowance: 'member.tx.allowance', reversal: 'member.tx.reversal' } as const;
+const LEG_COPY = { p2p_out: 'member.tx.p2p.out', p2p_in: 'member.tx.p2p.in', allowance: 'member.tx.allowance', topup: 'pay.perDiem.report.topup', reversal: 'member.tx.reversal' } as const;
 /** T-1739: the same rows with the other person in them. */
 const NAMED_COPY = { p2p_out: 'pay.perDiem.report.sentTo', p2p_in: 'pay.perDiem.report.receivedFrom', reversal: 'pay.perDiem.report.reversalOf' } as const;
 /** Member text as one line, without direction controls, in its own run: plain text, never a link. */

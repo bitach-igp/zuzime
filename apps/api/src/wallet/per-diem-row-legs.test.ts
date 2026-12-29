@@ -3,11 +3,17 @@
 // used only to find the booking. Over PGlite, with the real TransferService.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
+import { fixedClock, MemberAccountSimulator } from '@zuz/ports';
+import { StaticFlags } from '../billing/capabilities.ts';
+import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
+import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { legMemo } from './per-diem-leg.ts';
+import { PerDiemReportService } from './per-diem-report.ts';
 import { legOf, looksLikeKey, ownMemos, ownSends } from './per-diem-row-legs.ts';
 import { insertSend, mintSendIds } from './per-diem-send-store.ts';
+import { topUpKey } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-08T09:00:00Z');
 const usd = (minor: bigint) => money(minor, 'USD');
@@ -116,7 +122,7 @@ describe('ownMemos and legOf (T-1686)', () => {
 // hidden, with no leg. A text that is not key-shaped stays the bank's untrusted text.
 describe('key-shaped text that matches no booking (T-1686)', () => {
   const uuid = '01a24fbb-3a80-7765-b306-337c1e7e2d17';
-  const keys = [`p2p-${uuid}:out`, `wf-move-7:in`, `wf-move-7:undo`, `allowance:${uuid}:2026-11-25:${uuid}`, `allowance:${uuid}`, `load-credit:intent-9:a1`];
+  const keys = [`p2p-${uuid}:out`, `wf-move-7:in`, `wf-move-7:undo`, `allowance:${uuid}:2026-11-25:${uuid}`, `allowance:${uuid}`, `load-credit:intent-9:a1`, `topup:${uuid}:1`];
   const variants = (k: string): [string, string][] => [
     ['padded', `  ${k}  `],
     ['trailing NUL and tab', `${k}\u0000\t`],
@@ -156,6 +162,51 @@ describe('key-shaped text that matches no booking (T-1686)', () => {
     const key = `wf-nul-${uuidv7(NOW)}:out\u0000`;
     const found = await ownMemos(db, me, ['Books\u0000', key]);
     expect([...found.keys()]).toEqual([key]);
+  });
+});
+
+// T-2091 (REQ-WAL-016, REQ-WAL-013): the bank's text of a top-up is its key, `topup:{load}:{n}`; the member reads that the money is theirs.
+describe('TST-WAL-016, TST-WAL-013 a top-up row (T-2091)', () => {
+  const topUp = async (to: string) => {
+    const key = topUpKey(uuidv7(NOW), 1);
+    await transfers.create({ idempotencyKey: key, kind: 'topup', toPartyId: to, amount: usd(2_500n), note: 'x' }, NOW);
+    return key;
+  };
+
+  it('is the leg `topup` for its owner, as a credit only, and no leg for another member', async () => {
+    const [me, other] = [uuidv7(NOW), uuidv7(NOW)];
+    const key = await topUp(me);
+    expect(legMemo(key)).toBe(key); // short enough to be its own memo
+    const mine = (await ownMemos(db, me, [key])).get(key)!;
+    expect(legOf(mine, 'credit')).toBe('topup');
+    expect(legOf(mine, 'debit')).toBeUndefined();
+    expect(mine.key).toBeUndefined(); // no send is looked up for it
+    const theirs = await ownMemos(db, other, [key]);
+    expect(theirs.has(key)).toBe(true); // hidden
+    expect(legOf(theirs.get(key)!, 'credit')).toBeUndefined();
+  });
+
+  it('a key cut before its first hyphen is still hidden', () => {
+    expect(looksLikeKey('topup:01a24f')).toBe(true);
+    expect(looksLikeKey('Topup at the kiosk')).toBe(false);
+  });
+
+  it('in the report: `leg` and no memo for the member, neither for the funder', async () => {
+    const [member, funder, enrolment, institution] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institution]);
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, funder_party_id, status) values ($1, $2, 'Noa Example', $3, $4, 'active')`, [enrolment, institution, member, funder]);
+    const bank = new MemberAccountSimulator(fixedClock(NOW.toISOString()));
+    const opened = await bank.openAccount({ subjectId: enrolment, homeRef: 'h:topup', owner: { firstName: 'Test', lastName: 'Owner', email: 'owner@example.test', mobile: '+14155560100' } }, `open-${enrolment}`);
+    if (!('accountRef' in opened)) throw new Error('no account');
+    await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: 'simulator', externalId: opened.accountRef });
+    bank.fundHome('h:topup', usd(10_000n));
+    const [mine, notMine] = [await topUp(member), await topUp(funder)];
+    for (const key of [mine, notMine]) await bank.move({ fromRef: 'h:topup', toRef: opened.accountRef, amount: usd(2_500n), memo: legMemo(key) }, key);
+    const report = new PerDiemReportService({ db, flags: new StaticFlags(undefined, { 'wallet.perDiem': true }), port: bank, provider: 'simulator', now: () => NOW });
+    const row = { kind: 'credit', amount: usd(2_500n), postedAt: NOW.toISOString() };
+    // Newest first: the other person's key, which names no leg, then the member's own.
+    expect((await report.monthly(member, enrolment, '2026-12')).rows).toEqual([row, { ...row, leg: 'topup' }]);
+    expect((await report.monthly(funder, enrolment, '2026-12')).rows).toEqual([row, row]);
   });
 });
 
