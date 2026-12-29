@@ -221,7 +221,7 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
 1. Create a Play Console **organization** account for ZuZ LLC and complete identity verification. A new account may have to run a
    closed test with a minimum number of testers for a minimum number of days before production access (**verify** the current
    numbers). Two people get access.
-2. Create the app: name Zuz, package `com.zuzime.app` (entered at the first upload; the package cannot be changed afterwards).
+2. Create the app (done, see Store records below): name ZuZ, package `com.zuzime.app` (entered at the first upload; the package cannot be changed afterwards).
 3. Turn on **Play App Signing** at the first upload and read the **App signing key certificate** SHA-256 (section 2). Put it into
    `apps/web/src/app-ids.ts`.
 4. Create a **service account** for EAS to upload (Setup, API access) with release permissions, and keep its JSON key out of the
