@@ -765,7 +765,10 @@ export const STAFF_MAIL_TEMPLATES = ['zuz_staff.sign_in_failures', 'zuz_staff.su
  * T-2174: the notice templates a provider's map may leave out, each beside the flag that is off while no process can send it (`{ template: flag }`).
  * A closed list: a name is left out here and nowhere else. `config.test.ts` fails for a name the copy no longer has and for a flag that is not off.
  */
-export const TEMPLATES_LEFT_OUT: Readonly<Record<string, string>> = {};
+export const TEMPLATES_LEFT_OUT: Readonly<Record<string, string>> = {
+  'account.per_diem_opened': 'notify.memberMail',
+  'wallet.load.receipt': 'notify.memberMail',
+};
 
 /** The names of the copy that a provider's map has to hold and does not. The one-time code has its own rule, beside the leg that sends it. */
 export const absentTemplates = (names: readonly string[], map: object, leftOut = TEMPLATES_LEFT_OUT): string[] =>

@@ -126,6 +126,7 @@ Snapshot of Tab 3 §2-3. Full Given/When/Then acceptance lives in the live spec;
 | REQ-AGT-011 | P3 | 10-minute access tokens; rotating refresh tokens, and a replayed one revokes the grant |
 | REQ-NOT-001 | P1 | Channel preferences and opt-outs; quiet hours hold back texts and e-mail, a push is sent at any hour |
 | REQ-NOT-002 | P1 | Standard Webhooks outbound with retries |
+| REQ-NOT-003 | P1 | A member gets one email from Zuz when their per-diem account is open, and one when an add-money payment of theirs on a hosted page is collected |
 | REQ-ADM-001 | P1 | Hash-chained admin audit |
 | REQ-ADM-002 | P1 | Two-person money flag flips |
 | REQ-ADM-003 | P2 | Finance publishes club rates through the admin API; manual rates need two finance approvers and an audit entry |
@@ -245,3 +246,11 @@ Written with `club-requirements` from REQ-WAL-002 and REQ-WAL-003 (hosted loads 
 | ID | P | Requirement | Acceptance | Flag |
 |---|---|---|---|---|
 | REQ-WAL-016 | P2 | While `wallet.perDiemLoads`, `wallet.perDiem` and `wallet.enabled` are on, a hosted USD load admitted through a per-diem enrolment MUST reach that enrolment's per-diem account as ONE book payment from the institution's home account, sent only after the payment was collected and its hold days have passed. Zuz MUST NOT post a ledger journal for the load or the top-up, MUST NOT credit a Zuz purse for it, and MUST NOT send the top-up twice. A payment that comes back before the top-up is sent MUST NOT be topped up; one that comes back after it was sent MUST open one case and move nothing. The load MUST read `settled` only once the bank answered the top-up `sent`. A load begun before the flag was on MUST stay on the purse rail, and one begun on the per-diem rail MUST stay on it. | Given the three flags on and a member with one `active` enrolment whose per-diem account holds USD 0.00, when their hosted load of USD 25.00 is collected with 3 hold days, then on day 2 no book payment was sent and the load does not read `settled`; when the hold days have passed and the bank answers the top-up `sent`, then the per-diem account holds USD 25.00, the load reads `settled`, exactly one book payment was sent, no ledger journal exists for the load or the top-up and the member's Zuz purse is unchanged; when the same load is run again, then no second payment is sent; given the payment comes back on day 2, then no top-up is ever sent; given it comes back after the top-up was sent, then one case is open and nothing moves; and given a load begun with `wallet.perDiemLoads` off, when the flag is turned on before it settles, then it credits the Zuz purse and no top-up is sent. | `wallet.perDiemLoads`, `wallet.perDiem`, `wallet.enabled` |
+
+## REQ-NOT-003 acceptance and flags (2026-12-29)
+
+Written for the card T-2098. REQ-NOT-001 (opt-outs, allowed channels, quiet hours) applies to both emails as it stands. If the live spec (Tab 3) differs, Tab 3 wins and this section is updated to match. Tests: `TST-NOT-003` (T-2098).
+
+| ID | P | Requirement | Acceptance | Flag |
+|---|---|---|---|---|
+| REQ-NOT-003 | P1 | While `notify.memberMail` is on, a member MUST get one email from Zuz when their per-diem account is open, and one when an add-money payment of theirs on a hosted page is collected. Neither may be sent twice. Each MUST follow REQ-NOT-001. Neither may carry a name, a balance, an account or card number, or a provider's name. | Given member M whose per-diem account was opened an hour ago, when the job runs twice, then M has one email that says so; given M paid USD 25.00 by bank on a hosted page, when the payment is collected, then M gets one receipt with that amount and a reference, and when its hold is released, then no other email goes; given M turned money notices off, then no receipt goes; and given the flag is off, then no email goes. | `notify.memberMail` |
