@@ -92,8 +92,8 @@ const seedBindings = (): ProviderBinding[] =>
 
 const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [] }));
 
-/** `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
-export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[] } = {}): AdminData {
+/** `checklistEnforced: false` (T-2273): a flip to on does not wait on the release gates. `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
+export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[]; checklistEnforced?: boolean } = {}): AdminData {
   const customers = seedCustomers();
   const alerts = seedAlerts(customers);
   const pendingQualifications = [{ partyId: customers[0]!.partyId, revision: 1, requestedAt: T0, category: 'yeshiva_student', program: 'Mir', israelConnection: 'My brother serves in the army and I study in Jerusalem.' }];
@@ -379,7 +379,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const f = flag(key);
       if (f.pendingFlip) throw new AdminDataError('CONFLICT', 'A flip is already pending');
       if (to) {
-        const v = evaluateFlip(key, f.gatesTicked, []);
+        const v = evaluateFlip(key, f.gatesTicked, [], true, seed.checklistEnforced);
         if (!v.gatesComplete) throw new AdminDataError('GATES_INCOMPLETE', `Release gates not ticked: ${v.missing.join(', ')}`);
       }
       f.pendingFlip = { requestId: `flip-${key}-${now.getTime()}`, to, requestedBy: by.subject, approvals: [by.subject], requestedAt: now.toISOString() };
@@ -392,7 +392,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (!p) throw new AdminDataError('NOT_FOUND', 'No pending flip');
       if (p.approvals.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'The second approval must come from a different admin');
       p.approvals.push(by.subject);
-      const v = evaluateFlip(key, f.gatesTicked, p.approvals);
+      const v = evaluateFlip(key, f.gatesTicked, p.approvals, true, seed.checklistEnforced);
       if (p.to && !v.ready) throw new AdminDataError('GATES_INCOMPLETE', `Release gates not ticked: ${v.missing.join(', ')}`);
       Object.assign(f, { on: p.to, pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: `${p.requestedBy}+${by.subject}` });
       log(by, 'flag.flip.applied', key, now, String(p.to));

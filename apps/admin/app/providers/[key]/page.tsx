@@ -1,9 +1,10 @@
-// One flag: the switch-on checklist (release gates), the two-person flip, and the kill switch.
+// One flag: the switch-on checklist (release gates; information only outside production, T-2273), the two-person flip, and the kill switch.
 import { notFound } from 'next/navigation';
+import { getConfig } from '../../../src/config.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { flagErrorWords } from '../../../src/providers/flag-errors.ts';
 import { isMoneyFlag } from '../../../src/providers/money-flags.ts';
-import { APPROVALS_REQUIRED, evaluateFlip, gatesFor } from '../../../src/providers/release-gates.ts';
+import { APPROVALS_REQUIRED, CHECKLIST_INFO_COPY, checklistEnforced, evaluateFlip, gatesFor } from '../../../src/providers/release-gates.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 
 export default async function FlagPage({ params, searchParams }: { params: Promise<{ key: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -14,7 +15,8 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
   const actor = await currentActor();
   const gates = gatesFor(key);
   const pending = flag.pendingFlip;
-  const evaluation = evaluateFlip(key, flag.gatesTicked, pending?.approvals ?? [], pending?.to ?? true);
+  const enforced = checklistEnforced(getConfig().ADMIN_ENVIRONMENT);
+  const evaluation = evaluateFlip(key, flag.gatesTicked, pending?.approvals ?? [], pending?.to ?? true, enforced);
   const error = flagErrorWords(typeof sp['error'] === 'string' ? sp['error'] : undefined);
   const base = `/providers/${encodeURIComponent(key)}`;
   return (
@@ -31,9 +33,18 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
       <div className="grid">
         <div className="card">
           <h2>
-            Switch-on checklist · {flag.gatesTicked.length}/{gates.length}
+            Switch-on checklist{enforced ? ` · ${flag.gatesTicked.length}/${gates.length}` : ''}
           </h2>
+          {enforced ? null : <p>{CHECKLIST_INFO_COPY}</p>}
           {gates.map((g) => {
+            const words = (
+              <span>
+                {g.label}
+                <br />
+                <span className="muted">{g.evidence}</span>
+              </span>
+            );
+            if (!enforced) return <p key={g.id}>{words}</p>;
             const ticked = flag.gatesTicked.includes(g.id);
             return (
               <form key={g.id} method="post" action={`${base}/gate`} style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginBottom: 6 }}>
@@ -42,11 +53,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
                 <button type="submit" aria-pressed={ticked} aria-label={`${ticked ? 'Untick' : 'Tick'}: ${g.label}`}>
                   {ticked ? '☑' : '☐'}
                 </button>
-                <span>
-                  {g.label}
-                  <br />
-                  <span className="muted">{g.evidence}</span>
-                </span>
+                {words}
               </form>
             );
           })}

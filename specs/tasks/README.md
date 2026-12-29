@@ -1570,3 +1570,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2272](T-2272.md) | CRD | The later-months allowance test has time for the release it runs (after T-2261) | none | later · CODED 2026-12-29 (PR #1716); the review is owed. |
 | [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR #1714); the review is owed. |
 | [T-2186](T-2186.md) | NOT | An environment can run the in-house events adapter: its settings and its rights to the signing secrets (infra; reviewer-money) | REQ-NOT-002 | READY 2026-12-25 (build-ready). |
+| [T-2273](T-2273.md) | ADM | The flag page's switch-on checklist is informational outside production (after T-1642; reviewer-money) | REQ-ADM-002 | phase 1 · CODED 2026-12-29 (PR #1717); the review is owed. |

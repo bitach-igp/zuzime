@@ -1,8 +1,10 @@
 // A07 Providers & Flags (T-0902): every port with its binding in each market (T-0913), the flags that
 // gate it (club-wide), release gate progress, pending two-person flips, and the kill switch.
+import { getConfig } from '../../src/config.ts';
 import { getAdminData } from '../../src/data/index.ts';
 import { providerRows } from '../../src/providers/bindings.ts';
 import { FLAG_AUDIT_EMPTY_COPY, FLAG_AUDIT_RESTRICTED_COPY, FLAG_AUDIT_UNAVAILABLE_COPY, loadFlagAudit } from '../../src/providers/audit-view.ts';
+import { CHECKLIST_INFO_COPY, checklistEnforced } from '../../src/providers/release-gates.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 
 export default async function ProvidersPage() {
@@ -12,7 +14,7 @@ export default async function ProvidersPage() {
   return (
     <>
       <h1>Providers and flags</h1>
-      <p className="muted">A flag goes to 100% only when every release gate is ticked and two admins approve. The kill switch turns a flag off at once, by one admin, audited.</p>
+      <p className="muted">{checklistEnforced(getConfig().ADMIN_ENVIRONMENT) ? 'A flag goes to 100% only when every release gate is ticked and two admins approve.' : `A flag goes to 100% when two admins approve. ${CHECKLIST_INFO_COPY}`} The kill switch turns a flag off at once, by one admin, audited.</p>
       {audit.kind === 'ok' && audit.restricted ? <p className="muted">{FLAG_AUDIT_RESTRICTED_COPY}</p> : null}
       <table>
         <thead>
