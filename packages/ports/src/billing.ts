@@ -52,6 +52,8 @@ export interface BillingPort {
   /**
    * The customer's subscriptions that carry `requestKey` in their metadata, the key `createSubscription` was called with and writes
    * on each subscription it makes, and the live ones that carry no key (T-2162). A failure to read the whole list throws.
+   * UNKNOWN_CUSTOMER says the provider does not know this customer, so it has no subscription of theirs; no other failure says
+   * what it holds (T-2259).
    */
   subscriptionsByKey(customerId: string, requestKey: string): Promise<SubscriptionsByKey>;
   pause(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;
