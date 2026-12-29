@@ -152,5 +152,6 @@ describe('build configuration (T-0048)', () => {
 
   it('refuses a malformed support address', () => {
     expect(() => loadBuildConfig({ WEB_ENV: 'staging', LEGAL_API_URL: 'https://x.test/v1' }, { ...ok, supportEmail: 'not-an-address' })).toThrow(/SUPPORT_EMAIL/);
+    expect(() => loadBuildConfig({ WEB_ENV: 'staging', LEGAL_API_URL: 'https://x.test/v1' }, { ...ok, supportEmail: 'support@PLACEHOLDER.invalid' })).toThrow(/SUPPORT_EMAIL/);
   });
 });
