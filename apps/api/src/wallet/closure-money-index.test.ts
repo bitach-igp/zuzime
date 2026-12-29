@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { UNRESOLVED_PER_DIEM_SQL, unresolvedPerDiemMoney } from './closure.ts';
+import { UNRESOLVED_PER_DIEM_SQL, UNRESOLVED_TOP_UP_SQL, unresolvedPerDiemMoney } from './closure.ts';
 import { legKey, NOTE_PREFIX } from './per-diem-move.ts';
 
 let db: TestDatabase;
@@ -128,6 +128,16 @@ describe('unresolvedPerDiemMoney reads the same rows through the constant (TST-W
     // Sent by the member, naming its own enrolment as recipient (not a real move): the sender arm reads split_part 2, the recipient arm excludes it.
     await outLeg(party, e, 'created');
     expect(await unresolvedPerDiemMoney(db, party, [e])).toBe(false);
+  });
+});
+
+describe('UNRESOLVED_TOP_UP_SQL (T-2089, TST-WAL-011)', () => {
+  it('both of its arms find the member by the to_party_id index, with sequential scans off', async () => {
+    const plan = await planOf(UNRESOLVED_TOP_UP_SQL, [uuidv7(NOW)]);
+    expect(plan.match(/on transfer t(_\d)?\b/g)).toHaveLength(2);
+    expect(plan.match(/transfer_to_party_id_created_at_idx/g)).toHaveLength(2);
+    expect(plan.match(/Index Cond: \(to_party_id = /g)).toHaveLength(2);
+    expect(plan).not.toContain('Seq Scan');
   });
 });
 
