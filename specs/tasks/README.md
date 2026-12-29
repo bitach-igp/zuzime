@@ -1564,3 +1564,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2263](T-2263.md) | TEST | The add-on order test looks for a cost that a random id does not contain (reviewer) | REQ-MKT-001 | BUILT 2026-12-29 (#1707). |
 | [T-2270](T-2270.md) | WAL | Once a rail load's payment is known to have come back, no bank call for its top-up starts (after T-2087; reviewer-money) | REQ-WAL-016 | later · CODED 2026-12-29 (PR #1711); the review is owed. Was: SLICED 2026-12-29. |
 | [T-2272](T-2272.md) | CRD | The later-months allowance test has time for the release it runs (after T-2261) | none | later · CODED 2026-12-29 (PR #1716); the review is owed. |
+| [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR #1714); the review is owed. |
