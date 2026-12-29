@@ -1,10 +1,10 @@
 // TST-WAL-016 (T-2087) on real Postgres, two connections as `club_app`: a payment that comes back and the release of the same load (the send turn of its
-// top-up), at once and in both orders. Whichever takes the load's row first decides: the load fails and nothing is sent, or the attempt is seen, one case
-// opens and the load ends as the attempt does. CI's `postgres` job sets both URLs.
+// top-up), at once and in each order. A return stored before the bank call stops that call (T-2270); one that comes during the call waits for its end, and the
+// load ends as the payment does. CI's `postgres` job sets both URLs.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { BillingSimulator, MemberAccountSimulator, type FundingPort, type Load } from '@zuz/ports';
+import { BillingSimulator, MemberAccountError, MemberAccountSimulator, type FundingPort, type Load, type MoveInput, type MoveResult } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { MembershipService } from '../billing/memberships.ts';
 import { PlanService } from '../billing/plans.ts';
@@ -33,26 +33,41 @@ const stop = () => {
   const open = new Promise<void>((r) => (go = r));
   return { at: () => (reach(), open), reached, go: () => go() };
 };
-/** Names every transaction of this side; `beforeCommit` runs in its first one. */
-const side = (base: Database, name: string, beforeCommit: () => Promise<void> = async () => undefined): Database => {
+/** Names every transaction of this side; `beforeCommit` runs in the first one that goes through, `afterCommit` once that one is committed. */
+const side = (base: Database, name: string, beforeCommit: () => Promise<void> = async () => undefined, afterCommit: () => Promise<void> = async () => undefined): Database => {
   let first = true;
   return {
     query: (t, p) => base.query(t, p),
-    transaction: (fn) => base.transaction(async (tx) => {
-      await tagTransaction(tx, name);
-      const r = await fn(tx);
-      if (first) {
+    transaction: async (fn) => {
+      let mine = false;
+      const r = await base.transaction(async (tx) => {
+        await tagTransaction(tx, name);
+        const out = await fn(tx);
+        mine = first;
         first = false;
-        await beforeCommit();
-      }
+        if (mine) await beforeCommit();
+        return out;
+      });
+      if (mine) await afterCommit();
       return r;
-    }),
+    },
   };
 };
 
 (ownerUrl && appUrl ? describe : describe.skip)('a returned payment and the release of a rail load on real Postgres (T-2087)', { timeout: 60_000 }, () => {
   let [owner, one, two] = [] as unknown as [PooledPgDatabase, PooledPgDatabase, PooledPgDatabase];
-  class Bank extends MemberAccountSimulator {}
+  class Bank extends MemberAccountSimulator {
+    moves: string[] = [];
+    /** Runs inside the next bank call, before the bank pays. */
+    during: (() => Promise<void>) | undefined;
+    override async move(input: MoveInput, key: string): Promise<MoveResult> {
+      this.moves.push(key);
+      const f = this.during;
+      this.during = undefined;
+      await f?.();
+      return super.move(input, key);
+    }
+  }
   const bank = new Bank();
   freshSimulatorIds([bank]);
   beforeAll(() => void ([owner, one, two] = [createPgDatabase(ownerUrl!, { max: 2 }), createPgDatabase(appUrl!, { max: 5 }), createPgDatabase(appUrl!, { max: 5 })]));
@@ -90,7 +105,7 @@ const side = (base: Database, name: string, beforeCommit: () => Promise<void> = 
     const facts = async () => {
       const cases = (await owner.query<{ stage: string }>(`select payload->>'stage' as stage from ops.case where dedupe_key = $1 or payload->>'loadId' = $2`, [returnedCaseKey(id), id])).rows.map((c) => c.stage);
       const journals = (await owner.query('select 1 from ledger.journal where transfer_id = $1', [id])).rows.length;
-      return { state: (await transfers.get(id))!.state, inPerDiem: (await bank.account(opened.accountRef)).balance.minor, cases, journals };
+      return { state: (await transfers.get(id))!.state, inPerDiem: (await bank.account(opened.accountRef)).balance.minor, cases, journals, moves: bank.moves.filter((k) => k.includes(id)).length };
     };
     return { release, comesBack, facts, names: roundNames('t2087', 'first', 'second') };
   }
@@ -103,28 +118,58 @@ const side = (base: Database, name: string, beforeCommit: () => Promise<void> = 
     const released = w.release(side(two, w.names.second));
     await waitForLockWait(owner, { like: 'select state from ops.transfer%for update', waiter: w.names.second, holder: w.names.first });
     gate.go();
-    expect([await back, await released, await w.facts()]).toEqual(['failed', 'failed', { state: 'failed', inPerDiem: 0n, cases: [], journals: 0 }]);
+    expect([await back, await released, await w.facts()]).toEqual(['failed', 'failed', { state: 'failed', inPerDiem: 0n, cases: [], journals: 0, moves: 0 }]);
   });
 
-  it('the send turn first: the return waits for the load’s row, sees the attempt, opens one case, and the load settles', async () => {
+  it('the return after the send turn and before the bank call: the attempt is ended, the load fails and the release sends nothing (T-2270)', async () => {
     const w = await world();
     const gate = stop();
-    const released = w.release(side(one, w.names.first, gate.at));
+    const released = w.release(side(one, w.names.first, undefined, gate.at));
+    await gate.reached;
+    const back = await w.comesBack(two);
+    gate.go();
+    expect([back, await released, await w.facts()]).toEqual(['failed', 'failed', { state: 'failed', inPerDiem: 0n, cases: [], journals: 0, moves: 0 }]);
+  });
+
+  it('the bank call first: the return waits for its end, asks for nothing more, and the load settles with one case (T-2270)', async () => {
+    const w = await world();
+    const gate = stop();
+    bank.during = gate.at;
+    const released = w.release(side(one, w.names.first));
     await gate.reached;
     const back = w.comesBack(side(two, w.names.second));
     await waitForLockWait(owner, { like: '%ops.transfer%for update', waiter: w.names.second, holder: w.names.first });
     gate.go();
-    expect([await released, await back, await w.facts()]).toEqual(['settled', 'settled', { state: 'settled', inPerDiem: 2_500n, cases: ['after_topup'], journals: 0 }]);
+    expect([await released, await back]).toEqual(['settled', 'settled']);
+    const f = await w.facts();
+    expect(f).toMatchObject({ state: 'settled', inPerDiem: 2_500n, journals: 0, moves: 1 });
+    // Read before the release settled the load, or after it.
+    expect(['after_topup', 'after_release']).toContain(f.cases.join());
   });
 
-  it('left to run at once, each load ends failed with nothing paid, or settled and paid once', async () => {
-    for (let i = 0; i < 15; i++) {
+  it('a return being stored while an unanswered top-up is run again: the run waits for it and asks for no payment (T-2270)', async () => {
+    const w = await world();
+    bank.during = async () => { throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer'); };
+    expect(await w.release(one)).toBe('pending');
+    const gate = stop();
+    const back = w.comesBack(side(one, w.names.first, gate.at));
+    await gate.reached;
+    const again = w.release(side(two, w.names.second));
+    await waitForLockWait(owner, { like: '%ops.transfer%for share', waiter: w.names.second, holder: w.names.first });
+    gate.go();
+    expect([await back, await again, await w.facts()]).toEqual(['pending', 'pending', { state: 'pending', inPerDiem: 0n, cases: ['after_topup'], journals: 0, moves: 1 }]);
+  });
+
+  it('left to run at once, a load ends failed or stays pending with nothing paid, or it settles paid once', async () => {
+    for (let i = 0; i < 25; i++) {
       const w = await world();
       const sides = [w.release(one), w.comesBack(two), w.release(two)];
       await Promise.all(i % 2 ? sides.reverse() : sides);
       const f = await w.facts();
-      expect([f.state, f.inPerDiem, f.journals]).toEqual(f.state === 'failed' ? ['failed', 0n, 0] : ['settled', 2_500n, 0]);
-      expect(f.cases.length).toBeLessThanOrEqual(f.state === 'failed' ? 0 : 1);
+      const paid = f.state === 'settled';
+      expect(['failed', 'pending', 'settled']).toContain(f.state);
+      expect([f.inPerDiem, f.moves, f.journals], f.state).toEqual(paid ? [2_500n, 1, 0] : [0n, 0, 0]);
+      if (!paid) expect(f.cases, f.state).toEqual(f.state === 'failed' ? [] : ['after_topup']);
     }
   });
 });

@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
-import { FundingError, FundingSimulator, fixedClock, InstitutionBankingSimulator, MemberAccountError, MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type Load, type MoveInput, type MoveResult } from '@zuz/ports';
+import { FundingError, FundingSimulator, fixedClock, InstitutionBankingSimulator, MemberAccountError, MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type Load, type MoveInput, type MoveResult, type MoveStatusView } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
@@ -21,7 +21,7 @@ import { returnedCaseKey } from './load-cases.ts';
 import { applyVendorState, HELD_RECHECK_MS } from './loads.ts';
 import { PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF } from './member-accounts.ts';
 import { arrived, FEE_CASE_AFTER_MS, RAIL_RECHECK_MS } from './per-diem-load.ts';
-import { ENROLMENT_MARKER, isPerDiemRail, RETRY_AFTER_MS, topUpCaseKey, topUpKey } from './per-diem-topup.ts';
+import { ENROLMENT_MARKER, isPerDiemRail, mayHaveToppedUp, RETRY_AFTER_MS, RETURNED_MARKER, SEND_MARKER, topUpCaseKey, topUpKey } from './per-diem-topup.ts';
 
 const T = new Date('2026-12-28T10:00:00Z');
 const MIN = 60_000;
@@ -47,18 +47,32 @@ class Bank extends MemberAccountSimulator {
   moves: string[] = [];
   /** Runs before the bank answers the next payment; a throw is an outage. */
   during: (() => Promise<void>) | undefined;
+  /** The next payment is made and its answer never arrives. */
+  answerLost = false;
+  /** What a payment pending at the bank turns out to be, instead of `sent`. */
+  ends: MoveStatusView | undefined;
+  override async moveStatus(paymentRef: string): Promise<MoveStatusView> {
+    return this.ends ?? super.moveStatus(paymentRef);
+  }
   override async move(input: MoveInput, key: string): Promise<MoveResult> {
     this.moves.push(key);
     const f = this.during;
     this.during = undefined;
     await f?.();
-    return super.move(input, key);
+    const r = await super.move(input, key);
+    if (this.answerLost) {
+      this.answerLost = false;
+      throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer');
+    }
+    return r;
   }
 }
 /** Stops the process at the k-th statement or commit from `arm`. */
 class Crash extends Error {}
 class Stoppable implements Database {
   private left = 0;
+  /** Stops once the transaction that ran such a statement has committed. */
+  after: ((sql: string, p?: readonly unknown[]) => boolean) | undefined;
   readonly base: Database;
   constructor(base: Database) {
     this.base = base;
@@ -74,7 +88,12 @@ class Stoppable implements Database {
   }
   query: Database['query'] = async (t, p) => (this.tick(), this.base.query(t, p));
   transaction: Database['transaction'] = async (fn) => {
-    const r = await this.base.transaction((tx) => fn(this.wrap(tx)));
+    let last = false;
+    const r = await this.base.transaction((tx) => fn(this.wrap({ query: (t, p) => ((last ||= this.after?.(t, p) ?? false), tx.query(t, p)) })));
+    if (last) {
+      this.after = undefined;
+      throw new Crash('stopped');
+    }
     this.tick();
     return r;
   };
@@ -191,6 +210,13 @@ const rows = async <R>(sql: string, args: unknown[] = []) => (await db.query<R>(
 const load = async (w: { id: string }) => (await app.services.transfers.get(w.id))!;
 const state = async (w: { id: string }) => (await load(w)).state;
 const moves = (w: World) => bank.moves.filter((k) => k.startsWith(`topup:${w.id}:`)).length;
+const attempt = (w: World) => app.services.transfers.byKey(topUpKey(w.id, 1));
+/** Runs the paid load up to the stored `topup_send` marker of its first attempt, and stops there. */
+async function beginOnly(w: World): Promise<void> {
+  stops.after = (sql, p) => sql.startsWith('insert into ops.workflow_marker') && p?.[0] === SEND_MARKER;
+  await expect(read(w)).rejects.toBeInstanceOf(Crash);
+  expect([await getMarker(db, SEND_MARKER, w.id, 1), await attempt(w)]).toEqual([expect.any(String), undefined]);
+}
 const inPerDiem = async (w: World) => (await bank.account(w.account)).balance.minor;
 const caseOf = async (key: string) => (await rows<{ kind: string; status: string; payload: Record<string, unknown> }>('select kind, status, payload from ops.case where dedupe_key = $1', [key]))[0];
 const cases = async (w: World) => (await rows<{ kind: string }>(`select kind from ops.case where payload->>'transferId' = $1 or payload->>'loadId' in ($1, $2) order by kind`, [w.id, w.loadId])).map((c) => c.kind);
@@ -285,37 +311,95 @@ describe('a hosted load on the per-diem rail (T-2087, TST-WAL-016, TST-WAL-003)'
     expect([await state(w), moves(w)]).toEqual(['failed', 0]);
   });
 
-  it('L4: a payment that comes back while the top-up is unanswered opens one case, and the load ends as the attempt ends', async () => {
-    const outage = async () => { throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer'); };
-    const unanswered = async () => {
+  it('L4: a payment that comes back while the top-up is unanswered opens one case, and the bank is not asked for it again (T-2270)', async () => {
+    // No answer, whether the bank paid it or not: Zuz cannot tell, so it sends nothing more and does not call it unsent.
+    for (const paidAtBank of [false, true]) {
       const w = await world();
       funding.payHosted(w.loadId, 'card');
-      bank.during = outage;
+      if (paidAtBank) bank.answerLost = true;
+      else bank.during = async () => { throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer'); };
+      await read(w);
+      const got = await inPerDiem(w);
+      expect([await state(w), moves(w), got]).toEqual(['pending', 1, paidAtBank ? 2_500n : 0n]);
+      returned(w);
+      await read(w);
+      expect([await state(w), await caseOf(returnedCaseKey(w.id))]).toMatchObject(['pending', { kind: 'load_returned_after_release', status: 'open', payload: { stage: 'after_topup', failureCode: 'RETURNED', loadId: w.loadId, transferId: w.id } }]);
+      // Decided by staff, read again days later, and read as good again: no call, no second case, and that decision stands.
+      await db.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [returnedCaseKey(w.id)]);
+      await read(w, later(2 * DAY));
+      set(w, { status: 'succeeded' });
+      for (const at of [T, later(3 * DAY)]) await read(w, at);
+      expect([await state(w), moves(w), await inPerDiem(w), await cases(w), (await caseOf(returnedCaseKey(w.id)))!.status, await booked(w)]).toEqual(['pending', 1, got, ['load_returned_after_release'], 'resolved', NOTHING]);
+      expect([(await attempt(w))!.state, await mayHaveToppedUp(db, w.id)]).toEqual(['submitted', true]);
+    }
+  });
+
+  it('L4: a payment that comes back while the top-up is pending at the bank opens one case, and the load ends as that payment ends (T-2270)', async () => {
+    const slow = async () => {
+      const w = await world();
+      funding.payHosted(w.loadId, 'card');
+      bank.pendingPayment(topUpKey(w.id, 1));
       await read(w);
       expect([await state(w), moves(w)]).toEqual(['pending', 1]);
       returned(w);
-      bank.during = outage;
-      await read(w);
-      expect([await state(w), await caseOf(returnedCaseKey(w.id))]).toMatchObject(['pending', { kind: 'load_returned_after_release', status: 'open', payload: { stage: 'after_topup', failureCode: 'RETURNED', loadId: w.loadId, transferId: w.id } }]);
       return w;
     };
-    const paid = await unanswered();
-    // Decided by staff while the attempt still runs: the next reads leave that decision alone.
-    await db.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [returnedCaseKey(paid.id)]);
+    const paid = await slow();
     railOff();
     await read(paid);
-    expect([await state(paid), await inPerDiem(paid), await cases(paid), (await caseOf(returnedCaseKey(paid.id)))!.status, await booked(paid)]).toEqual(['settled', 2_500n, ['load_returned_after_release'], 'resolved', NOTHING]);
-
+    expect([await state(paid), moves(paid), await inPerDiem(paid), await cases(paid), await booked(paid)]).toEqual(['settled', 1, 2_500n, ['load_returned_after_release'], NOTHING]);
     for (const f of RAIL_FLAGS) on.add(f);
-    const refused = await unanswered();
-    bank.setStatus(refused.account, 'frozen');
+    const refused = await slow();
+    bank.ends = { status: 'rejected', reason: 'ACCOUNT_FROZEN' };
     await read(refused);
-    expect(await load(refused)).toMatchObject({ state: 'failed', failureCode: 'RETURNED' });
-    bank.setStatus(refused.account, 'open');
+    bank.ends = undefined;
     set(refused, { status: 'succeeded' });
     await read(refused, later(2 * RETRY_AFTER_MS));
-    expect([await state(refused), moves(refused), await inPerDiem(refused), await cases(refused), await booked(refused)]).toEqual(['failed', 3, 0n, ['load_returned_after_release'], NOTHING]);
+    expect([await load(refused), moves(refused), await cases(refused), await mayHaveToppedUp(db, refused.id)]).toMatchObject([{ state: 'failed', failureCode: 'RETURNED' }, 1, ['load_returned_after_release'], false]);
   });
+
+  it('L11: stopped at any step from the payment on, then the payment comes back: no payment is asked for that was not asked for before (T-2270)', async () => {
+    const ends = new Set<string>();
+    for (let k = 1, stopped = true; stopped; k++) {
+      const w = await world();
+      funding.payHosted(w.loadId, 'card');
+      stops.arm(k);
+      stopped = await read(w).then(() => false, (e: unknown) => { if (!(e instanceof Crash)) throw e; return true; });
+      stops.arm(0);
+      const before = [moves(w), await inPerDiem(w)];
+      const marked = (await getMarker(db, SEND_MARKER, w.id, 1)) !== undefined;
+      const was = (await attempt(w))?.state ?? (marked ? 'marked' : 'none');
+      returned(w);
+      for (const at of [T, later(DAY)]) await read(w, at);
+      expect([moves(w), await inPerDiem(w)], `step ${k}`).toEqual(before);
+      const [end, may, seen] = [await state(w), await mayHaveToppedUp(db, w.id), await cases(w)];
+      // The load fails only when no payment was asked for, and an attempt that may have been is never called unsent.
+      expect(end === 'failed', `step ${k}`).toBe(!may);
+      if (before[0] === 1) expect(may, `step ${k}`).toBe(true);
+      expect(seen, `step ${k}`).toEqual(end === 'failed' ? [] : ['load_returned_after_release']);
+      ends.add(`${was}: ${end}`);
+    }
+    expect([...ends].sort()).toEqual(['created: failed', 'marked: failed', 'none: failed', 'settled: settled', 'submitted: pending', 'submitted: settled']);
+  }, 120_000);
+
+  it('L11: the return itself stopped at any step, and the payment then read as good: the load still fails and nothing is sent (T-2270)', async () => {
+    const seen = new Set<string>();
+    for (let k = 1, stopped = true; stopped; k++) {
+      const w = await world();
+      funding.payHosted(w.loadId, 'card');
+      await beginOnly(w);
+      returned(w);
+      stops.arm(k);
+      stopped = await read(w).then(() => false, (e: unknown) => { if (!(e instanceof Crash)) throw e; return true; });
+      stops.arm(0);
+      const known = (await getMarker(db, RETURNED_MARKER, w.id)) !== undefined;
+      seen.add(`${known ? 'known' : 'not known'}, ${await state(w)}`);
+      if (known) set(w, { status: 'succeeded' });
+      await read(w, later(DAY));
+      expect([await load(w), moves(w), await inPerDiem(w), await cases(w), await mayHaveToppedUp(db, w.id)], `step ${k}`).toMatchObject([{ state: 'failed', failureCode: 'RETURNED' }, 0, 0n, [], false]);
+    }
+    expect([...seen].sort()).toEqual(['known, failed', 'known, pending', 'not known, pending']);
+  }, 120_000);
 
   it('L4: a payment that comes back after an attempt was refused, with the next one not due, fails the load', async () => {
     const w = await world();
