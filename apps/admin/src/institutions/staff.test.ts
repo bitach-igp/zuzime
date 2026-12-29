@@ -259,6 +259,23 @@ describe('the staff page and its actions (T-1801)', () => {
     expect(to(await send({ action: 'approve', grantId: grant().id }))).toBe(`${back}?error=RATE`);
   });
 
+  it('answers too many tries to end a sign-in link in place, so the same press stays reachable (T-2212)', async () => {
+    data.unlinkInstitutionStaffSso = async () => {
+      throw new errors.AdminDataError('CONFLICT', 'Slow down', 'rate');
+    };
+    const fields = { action: 'unlink', partyId: NOA, reason: '<b>Left</b>' };
+    const res = await send(fields);
+    expect([res.status, to(res)]).toEqual([429, null]);
+    const html = await res.text();
+    expect(html).toContain(staffErrorWords('RATE'));
+    expect(html).toContain('<button type="submit">End the link</button>');
+    expect(html).toContain(`value="${NOA}"`);
+    expect(html).toContain('value="&lt;b&gt;Left&lt;/b&gt;"');
+    const prompted = await send(fields, true);
+    expect(prompted.status).toBe(429);
+    expect(await prompted.json()).toMatchObject({ detail: staffErrorWords('RATE') });
+  });
+
   it('keeps the key and the typed text in the body after a refused or unclear add, and nothing in an address', async () => {
     data.assignInstitutionStaff = async () => {
       throw new errors.StaffOutcomeUnknownError('timeout');
@@ -464,15 +481,11 @@ describe('the staff page and its actions (T-1801)', () => {
     expect(calls).toBe(1);
   });
 
-  it('answers a refusal to end a link with its closed code: not an admin, no link here, too many tries (T-1817)', async () => {
+  it('answers a refusal to end a link with its closed code: not an admin, no link here (T-1817)', async () => {
     await send({ ...add, role: 'staff' });
     expect(to(await send(unlink))).toBe(`${back}?error=NOT_FOUND`);
     actor = FERN;
     expect(to(await send(unlink))).toBe(`${back}?error=FORBIDDEN`);
-    data.unlinkInstitutionStaffSso = async () => {
-      throw new errors.AdminDataError('CONFLICT', 'Slow down', 'rate');
-    };
-    expect(to(await send(unlink))).toBe(`${back}?error=RATE`);
   });
 
   it('after no clear answer to ending a link, keeps the press in the body so it can be made again (T-1817)', async () => {

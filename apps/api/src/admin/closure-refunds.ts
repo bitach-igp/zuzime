@@ -6,17 +6,20 @@
 // step of the member's account runs; a repeat of the approval finishes one that did not run, and posts nothing.
 // No account number is taken: a reference or a reason that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent.
 // Lock order: the Idempotency-Key, the refund's row, the request's row, the case's row, the balance rows, then the audit chain.
-import { DomainError, isUuidShape } from '@zuz/domain';
+// The routes are /admin/closure-refunds (T-2134): any staff member reads a refund, finance proposes and decides.
+import { DomainError, isUuidShape, toWire } from '@zuz/domain';
 import { ibanChecksumOk, type Market } from '@zuz/ports';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { iso } from '../dates.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { maskCards } from '../help/cases.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import type { ClosureService } from '../wallet/closure.ts';
-import { byHandCaseKey, CLOSURE_REFUND_PREFIX } from '../wallet/load-refunds.ts';
+import { byHandCaseKey, CLOSURE_REFUND_PREFIX, loadOfRefund, paidByHand } from '../wallet/load-refunds.ts';
+import { requireStaff } from './staff-token.ts';
 
 export const CLOSURE_REFUND_KIND = 'closure_refund';
 const MAX_REFERENCE = 64;
@@ -48,6 +51,24 @@ export interface HandSettlement {
   requestedBy: string;
   expiresAt: string;
   refundState: TransferState;
+}
+
+/** A refund as any staff member reads it: ids, amounts and states, with no phone and no name. */
+export interface ClosureRefundDetail {
+  id: string;
+  partyId: string;
+  loadTransferId: string;
+  /** In the member's purse. */
+  amount: ReturnType<typeof toWire>;
+  /** In the currency the load was paid in: what goes to the member's bank. */
+  sourceAmount: ReturnType<typeof toWire>;
+  state: TransferState;
+  /** Marked to be paid by hand, and not ended. */
+  waitsByHand: boolean;
+  createdAt: string;
+  failureCode?: string;
+  /** The proposal that waits for its second finance member. */
+  proposal?: HandSettlement;
 }
 
 export interface FinanceActor extends Approver {
@@ -115,6 +136,30 @@ export class ClosureRefunds {
     this.closure = d.closure;
     this.transfers = d.transfers;
     this.market = d.market;
+  }
+
+  /** This market's refund, with its open proposal if it has one. */
+  async read(refundId: string, now: Date): Promise<ClosureRefundDetail> {
+    const refund = await this.refundOf(refundId);
+    const open = (
+      await this.db.query<{ id: string }>(
+        `select id::text as id from ops.approval_request where kind = $1 and payload->>'transferId' = $2 and status in ('pending','awaiting_second_approval') and expires_at > $3`,
+        [CLOSURE_REFUND_KIND, refund.id, now],
+      )
+    ).rows[0];
+    const proposal = open ? await this.view((await this.approvals.get(open.id))!) : undefined;
+    return {
+      id: refund.id,
+      partyId: refund.fromPartyId!,
+      loadTransferId: loadOfRefund(refund.idempotencyKey),
+      amount: toWire(refund.amount),
+      sourceAmount: toWire(refund.conversion?.received ?? refund.amount),
+      state: refund.state,
+      waitsByHand: refund.state === 'submitted' && (await paidByHand(this.db, refund.id)),
+      createdAt: iso(refund.createdAt),
+      ...(refund.failureCode ? { failureCode: refund.failureCode } : {}),
+      ...(proposal ? { proposal } : {}),
+    };
   }
 
   /** Finance proposes an outcome. Idempotent per key: a replay returns the same request and writes nothing. */
@@ -241,4 +286,43 @@ export class ClosureRefunds {
     const { transferId, outcome, reference, paidOn } = q.payload as unknown as Stored;
     return { id: q.id, refundId: transferId, outcome, ...(reference ? { reference } : {}), ...(paidOn ? { paidOn } : {}), status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: iso(q.expiresAt), refundState: (await this.transfers.get(transferId))!.state };
   }
+}
+
+const financeActor = (req: HttpRequest): FinanceActor => {
+  const p = requireStaff(req, 'finance');
+  return { partyId: p.partyId, role: 'finance', subject: p.subject ?? p.partyId };
+};
+
+/** A decision's body with its own fields alone; the refusal quotes nothing that was sent. */
+function decision(body: unknown, fields: readonly string[]): Record<string, unknown> {
+  const b = (typeof body === 'object' && body !== null ? body : {}) as Record<string, unknown>;
+  if (Object.keys(b).some((k) => !fields.includes(k))) invalid(`This decision takes ${fields.join(' and ')} alone`);
+  return b;
+}
+
+/** /admin/closure-refunds/{id} (T-2134). The staff step-up is asked by `STAFF_STEP_UP_OPS`. */
+export function adminClosureRefundHandlers(refunds: ClosureRefunds): Record<string, Handler> {
+  return {
+    getAdminClosureRefund: route(async (req) => {
+      requireStaff(req);
+      return ok(await refunds.read(req.params['id'] ?? '', req.now));
+    }),
+    proposeAdminClosureRefundResolution: route(async (req) => {
+      const by = financeActor(req);
+      const key = requireIdempotencyKey(req);
+      return created(await refunds.propose(req.params['id'] ?? '', req.body, key, by, req.now));
+    }),
+    approveAdminClosureRefundResolution: route(async (req) => {
+      const by = financeActor(req);
+      requireIdempotencyKey(req);
+      const { proposalId } = decision(req.body, ['proposalId']);
+      return ok(await refunds.approve(req.params['id'] ?? '', proposalId, by, req.now));
+    }),
+    rejectAdminClosureRefundResolution: route(async (req) => {
+      const by = financeActor(req);
+      requireIdempotencyKey(req);
+      const { proposalId, reason } = decision(req.body, ['proposalId', 'reason']);
+      return ok(await refunds.reject(req.params['id'] ?? '', proposalId, reason, by, req.now));
+    }),
+  };
 }

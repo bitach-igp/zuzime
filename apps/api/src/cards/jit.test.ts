@@ -11,11 +11,15 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
+import { CARD_SPEND_ENTITLEMENT, closedPhysicalCards, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
 import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
-import { endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
+import { CardSettlementService, endKey, HOLD_RELEASE_MS, lateKey, RELEASE_JOURNAL_KIND } from './settlement.ts';
+import { LedgerCorrections } from '../approvals/ledger-correction.ts';
+import { ApprovalService } from '../approvals/service.ts';
+import { PostgresLedger } from '../ledger/post.ts';
+import { parseShipTo, PhysicalCardService } from './physical.ts';
 import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 let db: TestDatabase;
@@ -1063,5 +1067,561 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     expect((await m.spend(1n, at(5_000))).answer).toBe(LIM);
     await correct(authIds[1]!, lateKey(authIds[1]!));
     expect((await m.spend(1n, at(6_000))).answer).toBe('APPROVED');
+  });
+});
+
+describe('a physical card keeps the spend of the closed physical cards (T-2241, TST-CRD-003, TST-CRD-005, TST-CRD-009)', () => {
+  const N = new Date('2026-11-15T12:00:00Z');
+  const at = (ms: number) => new Date(N.getTime() + ms);
+  const DAY = 86_400_000;
+  const LIM = 'LIMIT_EXCEEDED';
+  const SHIP = parseShipTo({ name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' });
+
+  /** A T2 member with money, an open virtual card, and an active physical card under the same limits. */
+  async function member(limits: { daily?: bigint; monthly?: bigint }) {
+    const party = uuidv7(NOW);
+    const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${party}`, sessionId: s.sessionId, status: 'approved' }), now: NOW });
+    const purse = await app.services.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `load:${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: purse, currency: 'ILS', amountMinor: -100_000n }] });
+    const physical = new PhysicalCardService(db, sim, app.services.kyc, app.services.cards, new StaticFlags(undefined, { 'card.physical': true }));
+    const wire = controlsToWire({ ...DEFAULT_VIRTUAL_CONTROLS, ...(limits.daily ? { dailyLimit: money(limits.daily, 'ILS') } : {}), ...(limits.monthly ? { monthlyLimit: money(limits.monthly, 'ILS') } : {}) });
+    const limit = (id: string) => db.query(`update cards.card set controls = $2 where id = $1`, [id, JSON.stringify(wire)]);
+    const row = async (id: string) => (await db.query<{ id: string; processor_card_id: string; last4: string }>(`select id, processor_card_id, last4 from cards.card where id = $1`, [id])).rows[0]!;
+    const virtual = await row((await db.query<{ id: string }>(`select id from cards.card where party_id = $1 and type = 'virtual'`, [party])).rows[0]!.id);
+    await limit(virtual.id);
+
+    let n = 0;
+    let live = '';
+    /** Orders a physical card and activates it. */
+    const order = async (now: Date) => {
+      const card = await physical.order(party, SHIP, `phys-order-${++n}`, now, {});
+      await physical.activate(party, card.id, (await row(card.id)).last4, `phys-activate-${party}-${n}`, now, {});
+      live = card.id;
+    };
+    await order(new Date('2026-08-01T12:00:00Z'));
+    await limit(live);
+    const close = (now: Date) => physical.close(party, live, 'lost', `phys-close-${party}-${n}`, now);
+    const replace = async (now: Date) => {
+      await close(now);
+      await order(now);
+    };
+    const spendOn = async (id: string, amount: bigint, now: Date, jit: JitService = app.services.jit) => {
+      const authId = uuidv7(now);
+      const { decision } = await jit.decide({ authId, cardId: (await row(id)).processor_card_id, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', receivedAt: now.toISOString() }, now);
+      return { authId, answer: decision.approve ? 'APPROVED' : decision.reason };
+    };
+    const spend = (amount: bigint, now: Date) => spendOn(live, amount, now);
+    return { party, virtual, live: () => live, replace, spend, spendOn };
+  }
+
+  it('daily: the closed card\'s spend brings the new one to its limit, and the next day counts afresh', async () => {
+    const m = await member({ daily: 1_000n });
+    expect((await m.spend(900n, N)).answer).toBe('APPROVED');
+    await m.replace(at(60_000));
+    expect((await m.spend(101n, at(120_000))).answer).toBe(LIM);
+    expect((await m.spend(100n, at(130_000))).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(140_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, at(DAY))).answer).toBe('APPROVED');
+  });
+
+  it('monthly: across two closed cards and three days, and the next month counts afresh', async () => {
+    const m = await member({ monthly: 1_000n });
+    expect((await m.spend(400n, at(-2 * DAY))).answer).toBe('APPROVED');
+    await m.replace(at(-DAY));
+    expect((await m.spend(500n, at(-86_000_000))).answer).toBe('APPROVED');
+    await m.replace(at(-60_000));
+    expect((await m.spend(101n, N)).answer).toBe(LIM);
+    expect((await m.spend(100n, N)).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(1_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, new Date('2026-12-01T00:00:00Z'))).answer).toBe('APPROVED');
+  });
+
+  it('a reversed hold of the closed card does not count', async () => {
+    const m = await member({ daily: 1_000n });
+    const first = await m.spend(1_000n, N);
+    expect(first.answer).toBe('APPROVED');
+    await m.replace(at(60_000));
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe(LIM);
+    const hold = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [holdKey(first.authId)])).rows[0]!;
+    await app.services.ledger.reverse(hold.id, `fix:${hold.id}`);
+    expect((await m.spend(1_000n, at(130_000))).answer).toBe('APPROVED');
+  });
+
+  it('physical and virtual cards are counted apart, and another member\'s closed cards count nothing here', async () => {
+    const other = await member({ daily: 1_000n });
+    expect((await other.spend(1_000n, N)).answer).toBe('APPROVED');
+    await other.replace(at(60_000));
+    const m = await member({ daily: 1_000n });
+    expect((await m.spendOn(m.virtual.id, 1_000n, N)).answer).toBe('APPROVED');
+    await db.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [m.virtual.id, at(30_000)]);
+    await m.replace(at(60_000));
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe('APPROVED');
+    // And a closed physical card takes nothing from the virtual one.
+    const n = await member({ daily: 1_000n });
+    expect((await n.spend(1_000n, N)).answer).toBe('APPROVED');
+    await n.replace(at(60_000));
+    expect((await n.spendOn(n.virtual.id, 1_000n, at(120_000))).answer).toBe('APPROVED');
+  });
+
+  it('the per-minute rule counts the approvals of the closed cards', async () => {
+    const m = await member({});
+    const times = async (n: number, from: number) => {
+      for (let i = 0; i < n; i++) expect((await m.spend(1n, at(from + i))).answer).toBe('APPROVED');
+    };
+    await times(4, 0);
+    await m.replace(at(5_000));
+    await times(3, 10_000);
+    await m.replace(at(15_000));
+    await times(VELOCITY_LIMIT_PER_MINUTE - 7, 20_000);
+    expect((await m.spend(1n, at(30_000))).answer).toBe(LIM);
+    expect((await m.spend(1n, at(60_010))).answer).toBe('APPROVED');
+  });
+
+  it('at the start of a month, an approval written after the close was stamped counts', async () => {
+    const edge = Date.UTC(2026, 10, 1);
+    const near = (ms: number) => new Date(edge + ms);
+    const m = await member({ monthly: 1_000n });
+    expect((await m.spend(900n, near(1_000))).answer).toBe('APPROVED');
+    await m.replace(near(-1_000));
+    expect((await m.spend(101n, near(5_000))).answer).toBe(LIM);
+    expect((await m.spend(100n, near(6_000))).answer).toBe('APPROVED');
+  });
+
+  it('the closed physical cards are read back to those closed around the start of the month, and not further', async () => {
+    const m = await member({});
+    const ids: string[] = [];
+    for (const day of ['2026-08-10', '2026-09-10', '2026-10-31', '2026-11-05', '2026-11-10']) {
+      ids.push(m.live());
+      await m.replace(new Date(`${day}T12:00:00Z`));
+    }
+    expect((await closedPhysicalCards(db, m.party, N)).sort()).toEqual(ids.slice(2).sort());
+    expect(await closedPhysicalCards(db, m.party, new Date('2027-01-15T12:00:00Z'))).toEqual([]);
+  });
+
+  it('a card that replaced none costs no query more, and a physical card one', async () => {
+    const m = await member({ daily: 10_000n, monthly: 20_000n });
+    const log: string[] = [];
+    const spy = { query: ((text: string, params?: readonly unknown[]) => (log.push(text), db.query(text, params))) as Database['query'], transaction: db.transaction.bind(db) } as Database;
+    const jit = new JitService({ db: spy, port: sim, ledger: app.services.ledger, accounts: app.services.accounts, memberships: app.services.memberships, entitlements: app.services.entitlements, plans: app.services.plans, flags: app.services.flags, intents: app.services.intents });
+    const reads = async (id: string) => {
+      log.length = 0;
+      expect((await m.spendOn(id, 100n, N, jit)).answer).toBe('APPROVED');
+      return { all: log.length, cards: log.filter((t) => /\b(from|join) cards\.card\b(?!_)/.test(t)).length };
+    };
+    const virtual = await reads(m.virtual.id);
+    expect(virtual.cards).toBe(1);
+    expect(await reads(m.live())).toEqual({ all: virtual.all + 1, cards: 2 });
+    await m.replace(at(60_000));
+    expect(await reads(m.live())).toEqual({ all: virtual.all + 1, cards: 2 });
+  });
+});
+
+describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-003, TST-BIL-003)', () => {
+  const NOVEMBER = '2026-11-01';
+  const CAP = 1_000n;
+  const day = (iso: string) => new Date(`${iso}T09:00:00Z`);
+  const after = (from: Date) => new Date(from.getTime() + HOLD_RELEASE_MS + 60_000);
+  /** Every test has its own member, so only its own holds move its counter; the release takes whatever else is due. */
+  const release = (at: Date) => app.services.settlement.releaseExpired(at, 10_000);
+
+  interface Spender { party: string; card: string; membership: string }
+  async function spender(planCode = 'allowance'): Promise<Spender> {
+    const party = uuidv7(NOW);
+    const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${party}`, sessionId: s.sessionId, status: 'approved' }), now: NOW });
+    const card = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where party_id = $1`, [party])).rows[0]!.processor_card_id;
+    const account = await app.services.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `load:${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: account, currency: 'ILS', amountMinor: -100_000n }] });
+    const m = await app.services.memberships.create({ idempotencyKey: `m:${party}`, memberPartyId: party, funderPartyId: uuidv7(NOW), funderEmail: 'f@example.com', planCode }, NOW);
+    await app.services.memberships.setStatus(m.id, 'active', NOW);
+    return { party, card, membership: m.id };
+  }
+  const spend = async (who: Spender, amount: bigint, now = NOW) => {
+    const r = await authorize({ amount, card: who.card, now });
+    expect(r.body).toMatchObject({ result: 'APPROVED' });
+    return r.authId;
+  };
+  /** Month → what the counter says is used. */
+  const used = async (who: Spender) =>
+    Object.fromEntries((await db.query<{ period: string; used: string }>(`select period_start::text as period, used::text as used from billing.entitlement_usage where membership_id = $1 and key = $2`, [who.membership, CARD_SPEND_ENTITLEMENT])).rows.map((r) => [r.period, BigInt(r.used)]));
+  const clear = (authId: string, amount: bigint, now: Date, eventId = `clr_${authId}`) =>
+    app.services.settlement.applyClearing({ provider: 'card-issuing', eventId, receivedAt: now.toISOString(), signatureOk: true, payload: { eventId, type: 'authorization.cleared', authId, amount: { minor: amount.toString(), currency: 'ILS' } } }, now);
+  const journalId = async (key: string) => (await db.query<{ id: string }>('select id::text as id from ledger.journal where idempotency_key = $1', [key])).rows[0]?.id;
+
+  const FINANCE = [uuidv7(), uuidv7(), uuidv7()] as const;
+  const finance = (i: 0 | 1 | 2) => ({ partyId: FINANCE[i], role: 'finance' });
+  const corrections = (over: Database = db) => new LedgerCorrections(over, new ApprovalService(over), new PostgresLedger(over), app.services.audit);
+  /** Proposed and given its first approval: the second approval executes it. */
+  const propose = async (journal: string) => {
+    const c = await corrections().propose({ journalId: journal, reason: 'posted in error', idempotencyKey: `allowance:${journal}` }, finance(0), NOW);
+    await corrections().approve(c.id, finance(1), NOW);
+    return c.id;
+  };
+  /** Corrects one journal and answers the reversing journal's id. */
+  const correct = async (journal: string) => (await corrections().approve(await propose(journal), finance(2), NOW)).reversal!.journalId;
+
+  beforeAll(async () => {
+    for (const [code, entitlements] of [['allowance', { [CARD_SPEND_ENTITLEMENT]: { limit: CAP.toString(), unit: 'minor' as const, period: 'month' as const } }], ['uncapped', {}]] as const) {
+      await app.services.plans.ensurePlan(code, code);
+      await app.services.plans.createVersion({ planCode: code, price: money(4_900n, 'USD'), termMonths: 10, entitlements, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    }
+  });
+
+  it('a released hold is taken off once, however often the release runs, and can be spent again', async () => {
+    const who = await spender();
+    await spend(who, 700n);
+    await spend(who, 300n, new Date(NOW.getTime() + 5 * 86_400_000));
+    await release(after(NOW));
+    await release(after(NOW));
+    expect(await used(who)).toEqual({ [NOVEMBER]: 300n });
+    await spend(who, 700n, day('2026-11-09'));
+    expect(await used(who)).toEqual({ [NOVEMBER]: 1_000n });
+  });
+
+  it('a corrected hold is taken off once, and a later claim counts the claimed amount once', async () => {
+    const who = await spender();
+    const authId = await spend(who, 600n);
+    await spend(who, 100n);
+    const id = await propose((await journalId(holdKey(authId)))!);
+    await corrections().approve(id, finance(2), NOW);
+    await corrections().approve(id, finance(2), NOW);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 100n });
+
+    expect(await clear(authId, 450n, NOW)).toMatchObject({ late: true });
+    await clear(authId, 450n, NOW);
+    await clear(authId, 450n, NOW, `clr_${authId}_again`);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 550n });
+  });
+
+  it('a claim after a release counts although the month is full and the membership has ended', async () => {
+    const who = await spender();
+    const authId = await spend(who, 600n);
+    await release(after(NOW));
+    await spend(who, 1_000n, day('2026-11-09'));
+    await db.query(`update billing.membership set status = 'cancelled' where id = $1`, [who.membership]);
+    expect(await clear(authId, 800n, day('2026-11-10'))).toMatchObject({ late: true });
+    await clear(authId, 800n, day('2026-11-10'), `clr_${authId}_again`);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 1_800n });
+  });
+
+  // The release at a later date takes every hold the tests above left open, so this test's time grows with them (T-2272).
+  it('a release and a claim in later months move the month the hold was counted in', async () => {
+    const who = await spender();
+    const authId = await spend(who, 600n, day('2026-11-28'));
+    await spend(who, 50n, day('2026-12-02'));
+    await release(day('2026-12-06'));
+    expect(await used(who)).toEqual({ [NOVEMBER]: 0n, '2026-12-01': 50n });
+    await clear(authId, 650n, day('2027-01-03'));
+    expect(await used(who)).toEqual({ [NOVEMBER]: 650n, '2026-12-01': 50n });
+  }, 30_000);
+
+  it('a hold that was never counted changes nothing when released, corrected or claimed late', async () => {
+    const who = await spender('uncapped');
+    const released = await spend(who, 600n);
+    const corrected = await spend(who, 500n);
+    await correct((await journalId(holdKey(corrected)))!);
+    await release(after(NOW));
+    await clear(released, 600n, after(NOW));
+    await clear(corrected, 500n, after(NOW));
+    expect(await used(who)).toEqual({});
+    expect((await db.query('select 1 from billing.entitlement_consumption where membership_id = $1', [who.membership])).rowCount).toBe(0);
+  });
+
+  it('a cleared hold is counted as before, and its correction with the hold\'s takes the hold off once', async () => {
+    const who = await spender();
+    const authId = await spend(who, 600n);
+    await clear(authId, 750n, NOW);
+    await release(after(NOW));
+    expect(await used(who)).toEqual({ [NOVEMBER]: 600n });
+    await correct((await journalId(endKey(authId)))!);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 600n });
+    await correct((await journalId(holdKey(authId)))!);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 0n });
+  });
+
+  it('a corrected release counts the hold again, and putting the release back takes it off again', async () => {
+    const who = await spender();
+    const authId = await spend(who, 600n);
+    await spend(who, 100n, new Date(NOW.getTime() + 5 * 86_400_000));
+    await release(after(NOW));
+    let tip = (await journalId(endKey(authId)))!;
+    for (const expected of [700n, 100n, 700n, 100n, 700n]) {
+      tip = await correct(tip);
+      expect(await used(who)).toEqual({ [NOVEMBER]: expected });
+    }
+    // The release is out of force: the hold counts, a claim counts too, and the hold's correction takes off the hold alone.
+    await clear(authId, 250n, NOW);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 950n });
+    await correct((await journalId(holdKey(authId)))!);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 350n });
+  });
+
+  it('a release that left the hold counted adds nothing when corrected or claimed late', async () => {
+    const who = await spender();
+    const one = await spend(who, 300n);
+    const two = await spend(who, 200n);
+    // A release journal alone, with the counter left as it was.
+    for (const [authId, amount] of [[one, 300n], [two, 200n]] as const) {
+      const account = await app.services.accounts.memberAccount(who.party, 'wallet', 'ILS');
+      const held = await app.services.accounts.memberAccount(who.party, 'pending', 'ILS');
+      await app.services.ledger.post({ idempotencyKey: endKey(authId), kind: RELEASE_JOURNAL_KIND, effectiveAt: NOW, postings: [{ accountId: held, currency: 'ILS', amountMinor: amount }, { accountId: account, currency: 'ILS', amountMinor: -amount }] });
+    }
+    let tip = await correct((await journalId(endKey(one)))!);
+    await clear(two, 200n, NOW);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 500n });
+    // Put back, the release is in force and the hold comes off; corrected again, it counts again.
+    tip = await correct(tip);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 200n });
+    await correct(tip);
+    expect(await used(who)).toEqual({ [NOVEMBER]: 500n });
+  });
+
+  it('the journal and the counter are written together: when the counter cannot be written, no journal is', async () => {
+    const who = await spender();
+    const released = await spend(who, 300n);
+    const corrected = await spend(who, 200n, new Date(NOW.getTime() + 5 * 86_400_000));
+    let broken = true;
+    const failing: Database = {
+      query: (t, p) => db.query(t, p),
+      transaction: (fn) =>
+        db.transaction((tx) =>
+          fn({
+            query: <R,>(t: string, p?: readonly unknown[]) => {
+              if (broken && t.startsWith('update billing.entitlement_usage')) return Promise.reject(new Error('counter unavailable'));
+              return tx.query<R>(t, p);
+            },
+          }),
+        ),
+    };
+    const settlement = new CardSettlementService(failing, new PostgresLedger(failing), app.services.accounts);
+    const r = await settlement.releaseExpired(after(NOW), 10_000);
+    expect(r.errors).toContainEqual({ authId: released, error: 'counter unavailable' });
+    expect(await journalId(endKey(released))).toBeUndefined();
+
+    const id = await propose((await journalId(holdKey(corrected)))!);
+    await expect(corrections(failing).approve(id, finance(2), NOW)).rejects.toThrow('counter unavailable');
+    expect((await db.query('select 1 from ledger.journal where reverses_id = $1', [await journalId(holdKey(corrected))])).rowCount).toBe(0);
+
+    broken = false;
+    await release(after(NOW));
+    broken = true;
+    const event = { provider: 'card-issuing', eventId: `clr_${released}`, receivedAt: NOW.toISOString(), signatureOk: true, payload: { eventId: `clr_${released}`, type: 'authorization.cleared', authId: released, amount: { minor: '300', currency: 'ILS' } } };
+    await expect(settlement.applyClearing(event, after(NOW))).rejects.toThrow('counter unavailable');
+    expect(await journalId(lateKey(released))).toBeUndefined();
+    expect(await used(who)).toEqual({ [NOVEMBER]: 200n });
+  });
+
+  describe('a declined card authorisation leaves no hold (T-2264)', () => {
+    /** A member under the capped plan whose assistant has an approved purchase of `amount` waiting. */
+    async function approvedAssistant(amount: bigint) {
+      const who = await spender();
+      await db.query(`update cards.card set controls = $2 where processor_card_id = $1`, [who.card, JSON.stringify(controlsToWire({ ...DEFAULT_VIRTUAL_CONTROLS, agentPurchases: 'with_approval' }))]);
+      const tokenId = `tok:${who.party}`;
+      expect((await authorize({ amount, card: who.card, agentic: true, tokenId })).body).toEqual({ result: 'DECLINED', reason: 'AGENT_NOT_ALLOWED' });
+      const intent = (await app.services.intents.listPending(who.party, NOW))[0]!.id;
+      await db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3 where id = $1`, [intent, NOW, who.party]);
+      const request: JitAuthorizationRequest = { authId: uuidv7(NOW), cardId: who.card, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', tokenId, agentic: true, receivedAt: NOW.toISOString() };
+      const heldBy = async () => (await app.services.intents.get(intent))?.payload['consumedAuthId'];
+      const purses = async () => {
+        const of = async (type: 'wallet' | 'pending') => app.services.ledger.balance(await app.services.accounts.memberAccount(who.party, type, 'ILS'), 'ILS');
+        return { wallet: await of('wallet'), pending: await of('pending') };
+      };
+      return { who, request, heldBy, purses };
+    }
+    const jitWith = (over: { db?: Database; ledger?: PostgresLedger; budgetMs?: number } = {}) =>
+      new JitService({ db, port: sim, ledger: app.services.ledger, accounts: app.services.accounts, memberships: app.services.memberships, entitlements: app.services.entitlements, plans: app.services.plans, flags: app.services.flags, intents: app.services.intents, budgetMs: 20_000, ...over });
+    const holds = async (authId: string) => (await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [holdKey(authId)])).rows.length;
+    const counted = async (authId: string) => (await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [holdKey(authId)])).rows.length;
+    /** A ledger whose posting transaction is watched: `query` sees each statement, `beforeCommit` runs after the whole body. */
+    const watched = (seen: { query?: (text: string) => void; beforeCommit?: () => Promise<void> }) =>
+      new PostgresLedger({
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) =>
+          db.transaction(async (tx) => {
+            const out = await fn({ query: <R,>(t: string, p?: readonly unknown[]) => (seen.query?.(t), tx.query<R>(t, p)) });
+            await seen.beforeCommit?.();
+            return out;
+          }),
+      });
+
+    it('an allowance used up between the early check and the posting is LIMIT_EXCEEDED: nothing is held or counted, and the approval is usable', async () => {
+      const a = await approvedAssistant(400n);
+      const membership = (await app.services.memberships.forMember(a.who.party))!;
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce(async (...args) => {
+        await app.services.entitlements.consume(membership, CARD_SPEND_ENTITLEMENT, CAP, `other:${a.who.party}`, NOW);
+        return real(...args);
+      });
+      const out = await jitWith().decide(a.request, NOW);
+      spy.mockRestore();
+      expect(out.decision).toEqual({ approve: false, reason: 'LIMIT_EXCEEDED' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: CAP });
+      expect(await a.heldBy()).toBeUndefined();
+      await app.services.entitlements.giveBack(`other:${a.who.party}`, `back:${a.who.party}`);
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+    });
+
+    it('a decision answered TIMEOUT posts and counts nothing, gives the approval back, and the same authorisation is then decided afresh', async () => {
+      const a = await approvedAssistant(400n);
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      let resume!: () => void;
+      const answered = new Promise<void>((resolve) => (resume = resolve));
+      let posting: Promise<unknown> | undefined;
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce((...args) => {
+        const slow = answered.then(() => real(...args));
+        posting = slow.catch(() => undefined);
+        return slow;
+      });
+      const out = await jitWith({ budgetMs: 40 }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      resume();
+      await vi.waitFor(() => expect(posting).toBeDefined());
+      await posting;
+      spy.mockRestore();
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await used(a.who)).toEqual({});
+      await vi.waitFor(async () => expect(await a.heldBy()).toBeUndefined());
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+    });
+
+    it('a budget that runs out while a finished posting commits does not answer TIMEOUT: the answer is the hold that was posted', async () => {
+      const a = await approvedAssistant(400n);
+      const ledger = watched({ beforeCommit: () => new Promise((resolve) => setTimeout(resolve, 1_500)) });
+      const out = await jitWith({ ledger, budgetMs: 1_000 }).decide(a.request, NOW);
+      expect(out.decision).toMatchObject({ approve: true });
+      expect(out.journalId).toBeDefined();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('a repeat sent while a TIMEOUT attempt still runs is approved with the approval spent, when that attempt then gives up', async () => {
+      const a = await approvedAssistant(400n);
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const release = app.services.intents.releaseAgentPurchase.bind(app.services.intents);
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => (resume = resolve));
+      let gaveUp!: () => void;
+      const given = new Promise<void>((resolve) => (gaveUp = resolve));
+      const releasing = vi.spyOn(app.services.intents, 'releaseAgentPurchase').mockImplementationOnce((...args) => release(...args).finally(gaveUp));
+      const posting = vi
+        .spyOn(app.services.ledger, 'postNoOverdraft')
+        .mockImplementationOnce((...args) => resumed.then(() => real(...args)))
+        // The repeat has taken the approval; the first attempt ends and gives it back before the repeat posts.
+        .mockImplementationOnce(async (...args) => {
+          resume();
+          await given;
+          return real(...args);
+        });
+      expect((await jitWith({ budgetMs: 40 }).decide(a.request, NOW)).decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      posting.mockRestore();
+      releasing.mockRestore();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await a.heldBy()).toBe(a.request.authId);
+      expect((await jitWith().decide({ ...a.request, authId: uuidv7(NOW) }, NOW)).decision).toEqual({ approve: false, reason: 'AGENT_NOT_ALLOWED' });
+    });
+
+    it('an approval another authorisation took before the posting is AGENT_NOT_ALLOWED: nothing is held or counted', async () => {
+      const a = await approvedAssistant(400n);
+      const intent = (await app.services.intents.approvedAgentPurchase(a.who.party, { tokenId: a.request.tokenId!, cardId: (await db.query<{ id: string }>(`select id from cards.card where processor_card_id = $1`, [a.who.card])).rows[0]!.id, authId: a.request.authId, mcc: MERCHANT.mcc, merchantName: MERCHANT.name, country: MERCHANT.country, amount: a.request.amount }, NOW))!.id;
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce(async (...args) => {
+        await app.services.intents.releaseAgentPurchase(intent, a.request.authId);
+        expect(await app.services.intents.consumeAgentPurchase(intent, 'another')).toBe(true);
+        return real(...args);
+      });
+      const out = await jitWith().decide(a.request, NOW);
+      spy.mockRestore();
+      expect(out.decision).toEqual({ approve: false, reason: 'AGENT_NOT_ALLOWED' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await used(a.who)).toEqual({});
+      expect(await a.heldBy()).toBe('another');
+    });
+
+    it('a release keeps the approval of an authorisation whose hold is posted', async () => {
+      const a = await approvedAssistant(400n);
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      const [row] = (await db.query<{ id: string }>(`select id from agent.pending_intent where payload->>'consumedAuthId' = $1`, [a.request.authId])).rows;
+      await app.services.intents.releaseAgentPurchase(row!.id, a.request.authId);
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    /** A ledger whose posting fails once its last step has run: the commit itself, the commit's answer, or every read after it. */
+    function failing(how: 'commit' | 'answer' | 'read') {
+      const state = { failed: false };
+      const lost = () => new Error('connection lost');
+      const ledger = new PostgresLedger({
+        query: (t, p) => (state.failed && how === 'read' ? Promise.reject(lost()) : db.query(t, p)),
+        transaction: async (fn) => {
+          const out = await db.transaction(async (tx) => {
+            const done = await fn(tx);
+            state.failed = true;
+            if (how === 'commit') throw lost();
+            return done;
+          });
+          if (how === 'answer') throw lost();
+          return out;
+        },
+      });
+      return { ledger, state };
+    }
+
+    it.each([['the answer of its commit is lost', 'answer'], ['the journal cannot be read back', 'read']] as const)('a hold that committed is answered approved when %s', async (_name, how) => {
+      const a = await approvedAssistant(400n);
+      const out = await jitWith({ ledger: failing(how).ledger }).decide(a.request, NOW);
+      expect(out.decision).toMatchObject({ approve: true });
+      expect(out.journalId).toBeDefined();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('a commit that did not take is TIMEOUT: nothing is held or counted and the approval is given back', async () => {
+      const a = await approvedAssistant(400n);
+      const out = await jitWith({ ledger: failing('commit').ledger }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await a.heldBy()).toBeUndefined();
+    });
+
+    it.each(['commit', 'answer'] as const)('an outcome that cannot be read is TIMEOUT and the approval stays claimed (failure at the %s)', async (how) => {
+      const a = await approvedAssistant(400n);
+      const { ledger, state } = failing(how);
+      const unreadable: Database = { query: (t, p) => (state.failed ? Promise.reject(new Error('connection lost')) : db.query(t, p)), transaction: db.transaction.bind(db) };
+      const out = await jitWith({ db: unreadable, ledger }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('an approved hold counts once, after the balances are written, and a replay counts nothing more', async () => {
+      const a = await approvedAssistant(400n);
+      const log: string[] = [];
+      const jit = jitWith({ ledger: watched({ query: (t) => log.push(t) }) });
+      expect((await jit.decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      const balances = log.findLastIndex((t) => t.includes('insert into ops.account_balance'));
+      const counter = log.findIndex((t) => t.includes('insert into billing.entitlement_usage'));
+      expect(balances).toBeGreaterThan(-1);
+      expect(counter).toBeGreaterThan(balances);
+      expect((await jit.decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await counted(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+    });
   });
 });

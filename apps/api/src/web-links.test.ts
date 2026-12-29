@@ -1,4 +1,4 @@
-// T-1803 (REQ-INS-002, REQ-INS-020, REQ-INS-030): the links a message carries are built from the configured member app and console
+// T-1803 (REQ-INS-002, REQ-INS-020, REQ-INS-030) and T-2075 (REQ-INS-031): the links a message carries are built from the configured member app and console
 // origins, one builder per link. In production an origin that is not a bare https origin refuses; elsewhere the example hosts stand in.
 import { DomainError } from '@zuz/domain';
 import { describe, expect, it } from 'vitest';
@@ -38,6 +38,14 @@ describe('web links (T-1803)', () => {
       expect(url.endsWith('?token=a%26b%3Dc%23d%20e%2F%2B')).toBe(true);
       expect([...new URL(url).searchParams]).toEqual([['token', 'a&b=c#d e/+']]);
     }
+  });
+
+  it('the join page link has its token in the fragment and none in the query (T-2075, TST-INS-031)', () => {
+    for (const slash of ['', '/']) expect(webLinks({ memberApp: `${APP}${slash}`, production: true }).joinPage('tok_1-A')).toBe('https://app.example.com/welcome#tok_1-A');
+    const url = new URL(webLinks({ memberApp: APP, production: true }).joinPage('a&b=c#d?e/+'));
+    expect([url.origin, url.pathname, url.search, url.hash]).toEqual([APP, '/welcome', '', '#a%26b%3Dc%23d%3Fe%2F%2B']);
+    expect(webLinks({ production: false }).joinPage('t')).toBe('https://app.zuz.example/welcome#t');
+    for (const bad of [undefined, ...NOT_BARE]) expect(refusal(() => webLinks({ memberApp: bad, console: CONSOLE, production: true }).joinPage('t')).code, String(bad)).toBe('PROVIDER_UNAVAILABLE');
   });
 
   it('in production an origin that is unset or not a bare https origin refuses its own links and no others', () => {

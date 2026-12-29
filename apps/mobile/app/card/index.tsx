@@ -75,7 +75,9 @@ export function CardHomeView({ model }: { model: CardModel }) {
     [model],
   );
   const closed = late !== undefined && (!late.failed || s.cards.some((c) => c.id === late.cardId && c.status === 'closed'));
-  const replacing = closed && late.physical && s.physicalOn && !holdsPhysical(s.cards);
+  // With no card open the order is this screen's own button (T-2244), which the late report's line does not repeat.
+  const replacement = s.mode === 'none' && orderRowShown(s);
+  const replacing = closed && late.physical && s.physicalOn && !holdsPhysical(s.cards) && !replacement;
   const lateBanner = late ? (
     <Banner
       tone={closed ? 'success' : 'danger'}
@@ -94,6 +96,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
     </>
   );
   const offered = newCardOffered(s);
+  const replaceButton = replacement ? <Button label={t('card.lost.replace', locale)} {...(offered ? { variant: 'secondary' as const } : {})} onPress={() => router.push('/card/physical')} testID="card-replace" /> : null;
   const card = model.selected();
   const banner = card ? statusBanner(card) : undefined;
   const shipping = card ? shippingView(card) : undefined;
@@ -117,15 +120,15 @@ export function CardHomeView({ model }: { model: CardModel }) {
   // Cards that are all closed, with no new one on offer, are not a member who never had one (T-1972).
   if (s.mode === 'none' && !offered && s.cards.length > 0) {
     return (
-      <Screen title={t('card.title', locale)} testID="screen-card-none">
+      <Screen title={t('card.title', locale)} testID="screen-card-none" {...(replaceButton ? { footer: replaceButton } : {})}>
         {said}
-        <EmptyState title={t('card.onlyClosed.title', locale)} body={t('card.onlyClosed.body', locale)} />
+        <EmptyState title={t('card.onlyClosed.title', locale)} body={t(replacement ? 'card.onlyClosed.replace.body' : 'card.onlyClosed.body', locale)} />
       </Screen>
     );
   }
   if (s.mode === 'none' || !card) {
     return (
-      <Screen title={t('card.title', locale)} testID="screen-card-none" footer={offered ? <NewCardOffer model={model} /> : <Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>
+      <Screen title={t('card.title', locale)} testID="screen-card-none" footer={offered ? <><NewCardOffer model={model} />{replaceButton}</> : <Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>
         {said}
         <EmptyState title={t(offered ? 'card.new.title' : 'card.none.title', locale)} body={t(offered ? 'card.new.body' : 'card.none.body', locale)} />
       </Screen>

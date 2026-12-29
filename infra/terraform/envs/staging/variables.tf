@@ -181,3 +181,28 @@ variable "perdiem_test_enrolments" {
     error_message = "perdiem_test_enrolments must be at most 20 distinct lower-case enrolment uuids."
   }
 }
+
+# T-2258: the one institution whose US account is an existing account at the bank. envs/prod has no such variable, and the process refuses the key there.
+variable "us_banking_sandbox_link" {
+  description = "One <institution id>:<account holder id at the bank>: a lower-case uuid, one colon, then 1 to 64 letters, digits, _ or -. The API takes that account as the institution's US account when it links. Not a secret. The default null passes nothing, and every institution links the usual way."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.us_banking_sandbox_link == null || can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[A-Za-z0-9_-]{1,64}$", var.us_banking_sandbox_link))
+    error_message = "us_banking_sandbox_link must be a lower-case institution uuid, one colon, and an account holder id of 1 to 64 letters, digits, _ or -."
+  }
+}
+
+# T-2093: the origin the static site (module.web) is served on. One label rule per part, so a scheme other than https, a port, a path, a
+# trailing slash, a wildcard and an address are all refused; the API's cross-origin answer needs the origin exactly as a browser sends it.
+variable "member_app_url" {
+  description = "The https origin staging's static site is served on, lower case, with nothing after the host. The api and worker build the join page's link, the app's invite links and the assistants' consent address on it. Not a secret. The default \"\" passes nothing."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.member_app_url == "" || can(regex("^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", var.member_app_url))
+    error_message = "member_app_url must be one bare https origin: https://, a lower-case host name, and no port, path, trailing slash or wildcard."
+  }
+}

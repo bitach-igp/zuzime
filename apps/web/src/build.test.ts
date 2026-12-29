@@ -17,6 +17,9 @@ const PRODUCT_ORIGIN = new URL(String(LISTING.marketingUrl)).origin;
 /** The pages of a build: the html files, as the paths a browser asks for. */
 const pagesOf = (site: FixtureBuild) => site.files.filter((f) => f.endsWith('.html') && !f.startsWith('server/') && !f.startsWith('cache/'));
 
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+delete process.env.JOIN_NOTICE; // the fixture build inherits the environment, and these tests set their own
+
 const HOSTILE = 'Intro\n<script>alert(1)</script> <img src=x onerror=alert(2)> **bold** [link](https://evil.test) &amp; "quoted"';
 const builds: FixtureBuild[] = [];
 const track = (b: FixtureBuild) => (builds.push(b), b);
@@ -130,6 +133,46 @@ describe('the static site, built from a fixture legal API', () => {
     for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
   });
 
+  it.each([
+    ['done', 'It shows your payment once it is confirmed.', 'התשלום יופיע בה אחרי שיאושר.'],
+    ['not-completed', 'check the payment there before you try again.', 'ובדקו שם את התשלום לפני ניסיון נוסף.'],
+  ])('the page for the end of a hosted payment, /payment/%s (T-2095, TST-WAL-002), is static and bilingual, runs no script of its own, passes the audit, and nothing links to it or opens it in the app', (name, en, he) => {
+    const file = `payment/${name}.html`;
+    expect(site.files).toContain(file);
+    const html = site.read(file);
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain(en);
+    expect(html).toContain(he);
+    expect([...html.matchAll(/<meta name="referrer" content="([^"]*)"/g)].map((m) => m[1])).toEqual(['no-referrer']);
+    expect(html).toContain('name="robots" content="noindex');
+    expect(html).not.toMatch(/http-equiv="refresh"|<form\b/i);
+    expect(auditHtml(html, file)).toEqual([]);
+    // As for /auth/social: the shared language script, and the same framework files as a page with no client code.
+    const sources = (page: string) => [...page.matchAll(/<script\b[^>]*\ssrc="([^"]*)"/g)].map((m) => m[1]!);
+    expect(sources(html).filter((s) => !s.startsWith('/_next/static/'))).toEqual(['/lang.js']);
+    expect(sources(html).sort()).toEqual(sources(site.read('delete-account.html')).sort());
+    const inline = [...html.matchAll(/<script\b(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+    for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
+    for (const f of pagesOf(site)) expect(internalPaths(site.read(f)), f).not.toContain(`/payment/${name}`);
+    for (const f of ['apple-app-site-association', 'assetlinks.json']) expect(site.read(`.well-known/${f}`), f).not.toContain('/payment');
+  });
+
+  it('the join page (T-2079, TST-INS-031) is static and bilingual, not indexed, sends no referrer, passes the audit, and nothing links to it or opens it in the app', () => {
+    expect(site.files).toContain('welcome.html');
+    expect(site.files).toContain('welcome-logo.png');
+    const html = site.read('welcome.html');
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain('data-api="http://127.0.0.1'); // the build's API base
+    expect(html).toContain('data-notice="partner-email-v1"');
+    expect(html).toContain('name="robots" content="noindex');
+    expect([...html.matchAll(/<meta name="referrer" content="([^"]*)"/g)].map((m) => m[1])).toEqual(['no-referrer']);
+    expect(auditHtml(html, 'welcome.html')).toEqual([]);
+    for (const f of pagesOf(site)) expect(internalPaths(site.read(f)), f).not.toContain('/welcome');
+    for (const f of ['apple-app-site-association', 'assetlinks.json']) expect(site.read(`.well-known/${f}`), f).not.toContain('/welcome');
+  });
+
   it('the delete-account page the store listing links is built, bilingual, and tells how to close the account in the app', () => {
     const html = site.read('delete-account.html');
     expect(html).toContain('<section lang="en" dir="ltr"');
@@ -184,6 +227,39 @@ describe('the phase 1 site: only terms and privacy are published (T-1697)', () =
       for (const k of OPTIONAL_DOC_KEYS) expect(html, `${f} links /legal/${k}`).not.toContain(`/legal/${k}`);
     }
     expect(unresolvedPaths(webOriginPaths(LISTING, PRODUCT_ORIGIN), site.files)).toEqual([]);
+  });
+});
+
+describe('the join page notice, JOIN_NOTICE (T-2099, TST-INS-031)', () => {
+  const EMAIL_LINE = /email from our banking partner|מייל מהשותף הבנקאי/;
+
+  it('account-funding-v1 builds a page with that version and no line about an email; unset builds the page with it', async () => {
+    const [funding, unset] = [track(await buildFixture({ env: { JOIN_NOTICE: 'account-funding-v1' } })), track(await buildFixture())];
+    expect(funding.code, funding.output).toBe(0);
+    expect(unset.code, unset.output).toBe(0);
+    const page = funding.read('welcome.html');
+    expect([...page.matchAll(/<div class="notice" data-notice="([^"]*)"/g)].map((m) => m[1])).toEqual(['account-funding-v1', 'account-funding-v1']);
+    expect(page).toContain('An organization funds the account');
+    expect(page).toContain('ארגון מממן את החשבון');
+    expect(page).not.toMatch(EMAIL_LINE);
+    expect(page).not.toContain('partner-email-v1');
+    expect(auditHtml(page, 'welcome.html')).toEqual([]);
+    expect(unset.read('welcome.html')).toMatch(EMAIL_LINE);
+    expect(unset.read('welcome.html')).not.toContain('account-funding-v1');
+  }, 240_000);
+
+  it('any other value stops the build, naming the key and not the value, and writes no page', async () => {
+    const b = track(await buildFixture({ env: { JOIN_NOTICE: 'account-funding-v9' } }));
+    expect(b.code).not.toBe(0);
+    expect(b.output).toContain('JOIN_NOTICE must be partner-email-v1 or account-funding-v1');
+    expect(b.output).not.toContain('account-funding-v9');
+    expect(b.files.filter((f) => f.endsWith('.html'))).toEqual([]);
+  }, 240_000);
+
+  it('is part of the cache key of the build, and the deploy passes the variable of that name', () => {
+    const turbo = JSON.parse(readFileSync(path.join(REPO, 'turbo.json'), 'utf8')) as { tasks: Record<string, { env?: string[] }> };
+    expect(turbo.tasks['@zuz/web#build']?.env).toContain('JOIN_NOTICE');
+    expect(readFileSync(path.join(REPO, '.github/workflows/deploy-web.yml'), 'utf8')).toMatch(/^ {6}JOIN_NOTICE: \$\{\{ vars\.JOIN_NOTICE \}\}$/m);
   });
 });
 

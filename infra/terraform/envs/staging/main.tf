@@ -212,6 +212,10 @@ locals {
   staff_alert_env = var.staff_alert_email == null ? tomap({}) : tomap({ STAFF_ALERT_EMAIL = var.staff_alert_email })
   # T-1902: enrolments named for per-diem testing, for the api and worker only, and only when some are named. Staging alone has this.
   perdiem_test_env = length(var.perdiem_test_enrolments) == 0 ? tomap({}) : tomap({ PERDIEM_TEST_ENROLMENTS = join(",", var.perdiem_test_enrolments) })
+  # T-2258: the one institution whose US account is an existing account at the bank, for the api only, and only when set. Staging alone has this.
+  us_banking_sandbox_env = var.us_banking_sandbox_link == null ? tomap({}) : tomap({ US_BANKING_SANDBOX_LINK = var.us_banking_sandbox_link })
+  # T-2093: the member app's web origin, for the api and worker only, and only when set. The join, invite and assistant consent links use it.
+  member_app_env = var.member_app_url == "" ? tomap({}) : tomap({ MEMBER_APP_URL = var.member_app_url })
   # T-1152: the AWS notification adapters (SES, End User Messaging SMS) sign with the task IAM role, so their sets are plain values, not
   # secrets, and pass as environment. A set is passed only for the chosen adapter; a null value is dropped, so a missing one reaches the
   # config as absent and the process refuses to boot naming the key. The configuration sets are optional and pass whenever set. The
@@ -729,7 +733,7 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.us_banking_sandbox_env, local.member_app_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
@@ -854,7 +858,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.member_app_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true

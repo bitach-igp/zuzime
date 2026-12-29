@@ -131,8 +131,6 @@ the code (`device` in `NativeBindings`), and `createRootDeps` uses it instead of
   The model name is the passkey's device label (`registerPasskey({ deviceName })`); web sends none.
 - `clipboard.copy(text)` writes the text and never reads the clipboard; a module error rejects.
 - `camera` is the code scanner and `contacts` the picker of one number (both below).
-- `ua-parser-js` (a dependency of `expo-device`) is pinned to 0.7.41 by `pnpm.overrides` in the root `package.json`, because 0.7.42 was
-  younger than 14 days when this was added; drop the override once 0.7.42 is older or `expo-device` moves on.
 
 ## Scanning a pay code (T-1922)
 

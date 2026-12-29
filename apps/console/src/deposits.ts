@@ -1,12 +1,14 @@
 // Deposits for a US institution (T-0630, REQ-INS-009): finance pull dollars from the institution's bank by ACH
 // (T-0617). The bank holds a pull for a few business days: the screen shows what is on hold and until when,
 // apart from what the institution can spend, and says plainly when the bank returned a pull. A retry of the same
-// amount keeps its Idempotency-Key, so a pull whose answer was lost is never made twice; a new amount is a new
-// pull. IL institutions fund by recorded transfer (T-0614) and have no Deposits screen.
+// amount keeps its Idempotency-Key until it has a clear answer (src/keyed.ts, T-2222), so a pull whose answer was
+// lost is never made twice; a new amount is a new pull. IL institutions fund by recorded transfer (T-0614) and have
+// no Deposits screen.
 import { parseMajor } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
 import type { CopyKey } from './i18n.ts';
+import { press, type Kept } from './keyed.ts';
 import type { Landing } from './session.ts';
 import { withStepUp } from './step-up.ts';
 
@@ -35,14 +37,7 @@ export function stateLine(p: AchPull): { key: CopyKey; vars?: Record<string, str
   }
 }
 
-/** The Idempotency-Key a submission goes with: the last attempt's for the same amount that did not land, else new. */
-export interface Attempt {
-  amountText: string;
-  key: string;
-}
-export const attemptFor = (last: Attempt | undefined, amountText: string, newKey: () => string): Attempt => (last && last.amountText.trim() === amountText.trim() ? last : { amountText, key: newKey() });
-
-export type Outcome = { kind: 'done'; pull: AchPull } | { kind: 'invalid' } | { kind: 'cancelled' } | { kind: 'error'; code: string };
+export type Outcome = { kind: 'done'; pull: AchPull } | { kind: 'invalid' } | { kind: 'cancelled' } | { kind: 'unknown' } | { kind: 'error'; code: string };
 
 export interface PullDeps {
   create(body: AchPullRequest, idempotencyKey: string): Promise<Result<AchPull>>;
@@ -51,17 +46,23 @@ export interface PullDeps {
 }
 
 /**
- * Checks the amount, then pulls once per attempt, with one step-up when asked. The attempt comes back for the
- * caller to keep until the pull lands: a retry after a lost answer is the same pull, not a second one.
+ * Checks the amount, then pulls, with one step-up when asked. `kept` is the form's own, for as long as it is on the page: the key stays with
+ * the amount until it has a clear answer, so pressing again is the same pull, not a second one. A passkey call that fails moves nothing.
  */
-export async function submitPull(d: PullDeps, amountText: string, last: Attempt | undefined): Promise<{ outcome: Outcome; attempt: Attempt | undefined }> {
+export async function submitPull(d: PullDeps, amountText: string, kept: Kept): Promise<Outcome> {
   const minor = parseDollars(amountText);
-  if (minor === undefined) return { outcome: { kind: 'invalid' }, attempt: last };
-  const attempt = attemptFor(last, amountText, d.newKey);
-  const r = await withStepUp(() => d.create({ amount: { minor: minor.toString(), currency: 'USD' } }, attempt.key), d.stepUp);
-  if (r.ok) return { outcome: { kind: 'done', pull: r.value }, attempt: undefined };
-  return { outcome: r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : { kind: 'error', code: r.code }, attempt };
+  if (minor === undefined) return { kind: 'invalid' };
+  const body: AchPullRequest = { amount: { minor: minor.toString(), currency: 'USD' } };
+  const r = await press(kept, JSON.stringify(body), d.newKey, (key) => withStepUp(() => d.create(body, key), () => d.stepUp().catch(() => false)));
+  if (r.kind === 'done') return { kind: 'done', pull: r.value };
+  if (r.kind === 'unknown') return r;
+  return r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : { kind: 'error', code: r.code };
 }
 
 /** A refusal as a plain sentence. */
 export const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FEATURE_OFF' ? 'deposits.off' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');
+
+/** The sentence for a press the API did not answer with a pull. */
+export function noteKey(o: Extract<Outcome, { kind: 'cancelled' | 'unknown' | 'error' }>): CopyKey {
+  return o.kind === 'cancelled' ? 'deposits.cancelled' : o.kind === 'unknown' ? 'deposits.unknown' : errorKey(o.code);
+}

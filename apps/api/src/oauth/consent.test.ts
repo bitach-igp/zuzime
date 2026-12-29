@@ -1,10 +1,12 @@
 // T-1015 the member's consent (TST-AGT-010, consent rows; ADR-009): the screen reads the client and each scope with
 // its tier; approve without a fresh step-up answers STEP_UP_REQUIRED; approving two of three scopes creates a grant
 // with those two and a one-time code stored only as a hash; a second approval for the same client updates that
-// grant; an expired or decided request answers 409; another member's request answers 404; deny returns
+// grant; after that grant ends an approval makes a new one, and the database holds one active grant for a member and a client
+// (T-2251); an expired or decided request answers 409; another member's request answers 404; deny returns
 // access_denied with the state; with mcp.enabled off, 404. A blocked client (T-1873) is neither shown nor approved, and a block
 // and an approval cannot pass each other. A grant and its audit row are written together (T-2030).
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -17,7 +19,7 @@ import { createApp, type App } from '../app.ts';
 import type { Database, SqlClient } from '../db.ts';
 import type { Fetcher, Resolver } from '../mcp/cimd.ts';
 import { dispatch } from '../server.ts';
-import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { createMigratedPGlite, createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { codeHash, ConsentService } from './consent.ts';
 
 let db: TestDatabase;
@@ -389,4 +391,76 @@ describe('TST-AGT-010: a grant and its audit row are written together (T-2030)',
     expect(at('pg_advisory_xact_lock')).toBeGreaterThan(at('update agent.authorization_request'));
     expect(at('insert into audit.entry')).toBe(statements.length - 1);
   });
+});
+
+describe('TST-AGT-008, TST-AGT-010: one active grant for each assistant, held by the database (T-2251)', () => {
+  const OTHER = 'https://other.example/oauth/client.json';
+  const add = (on: Pick<SqlClient, 'query'>, id: string, partyId: string, clientId: string, status: 'active' | 'revoked', created: Date = NOW) =>
+    on.query('insert into agent.grant (id, client_id, party_id, scopes, status, created_at, revoked_at) values ($1, $2, $3, $4, $5, $6, $7)', [id, clientId, partyId, ['balances:read'], status, created, status === 'revoked' ? created : null]);
+
+  it('a second approval keeps the grant\'s id and creation time; after the member ends it, an approval makes a new one', async () => {
+    const who = await person('+972501250015');
+    const approve = async (scopes: string[]) => {
+      const id = await requested();
+      expect((await call(who, 'POST', `/oauth/requests/${id}/approve`, { scopes })).status).toBe(200);
+      return (await db.query<{ grant_id: string }>('select grant_id from agent.authorization_request where id = $1', [id])).rows[0]!.grant_id;
+    };
+    const grants = async () => (await db.query<{ id: string; scopes: string[]; status: string; created_at: Date }>('select id, scopes, status, created_at from agent.grant where party_id = $1 order by id', [who.partyId])).rows;
+    const first = await approve(['balances:read']);
+    const made = (await grants())[0]!.created_at;
+    expect(await approve(['card:freeze'])).toBe(first);
+    expect(await grants()).toEqual([{ id: first, scopes: ['card:freeze'], status: 'active', created_at: made }]);
+    expect((await call(who, 'DELETE', `/agent-grants/${first}`)).status).toBe(204);
+    const next = await approve(['transactions:read']);
+    expect(next).not.toBe(first);
+    expect((await grants()).map((g) => [g.id, g.status, g.scopes]).sort()).toEqual([[first, 'revoked', ['card:freeze']], [next, 'active', ['transactions:read']]].sort());
+  });
+
+  it('the database refuses a second active row for a member and a client, and takes a second ended one', async () => {
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Other', '{}', $2) on conflict do nothing`, [OTHER, NOW]);
+    const [partyId, other] = [uuidv7(), uuidv7()];
+    await add(db, uuidv7(), partyId, CLIENT, 'active');
+    await expect(add(db, uuidv7(), partyId, CLIENT, 'active')).rejects.toThrow(/grant_one_active_per_member_client/);
+    await add(db, uuidv7(), partyId, CLIENT, 'revoked');
+    await add(db, uuidv7(), partyId, CLIENT, 'revoked');
+    await add(db, uuidv7(), partyId, OTHER, 'active');
+    await add(db, uuidv7(), other, CLIENT, 'active');
+    expect((await db.query('select 1 from agent.grant where party_id = $1', [partyId])).rows).toHaveLength(4);
+  });
+
+  it('the migration keeps the newest active grant of each member and client, ends the older ones and leaves the rest as they were', async () => {
+    const pg = await createMigratedPGlite();
+    try {
+      await pg.exec('drop index if exists agent.grant_one_active_per_member_client');
+      const on: Pick<SqlClient, 'query'> = { query: async <R,>(text: string, params?: readonly unknown[]) => ({ rows: (await pg.query<R>(text, params ? [...params] : undefined)).rows, rowCount: 0 }) };
+      for (const c of [CLIENT, OTHER]) await on.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'A', '{}', $2)`, [c, NOW]);
+      const [partyId, other] = [uuidv7(), uuidv7()];
+      const at = (days: number) => new Date(NOW.getTime() - days * 86_400_000);
+      const id = (n: number) => `00000000-0000-7000-8000-00000000000${n}`;
+      // The newest active row has the lowest id, so creation time decides before the id does.
+      await add(on, id(1), partyId, CLIENT, 'active', at(1));
+      await add(on, id(2), partyId, CLIENT, 'active', at(3));
+      await add(on, id(3), partyId, CLIENT, 'active', at(2));
+      // Ended rows, one older and one newer than every active one.
+      await add(on, id(4), partyId, CLIENT, 'revoked', at(5));
+      await add(on, id(5), partyId, CLIENT, 'revoked', at(0));
+      // Two made at the same instant: one is kept.
+      await add(on, id(6), other, CLIENT, 'active', at(4));
+      await add(on, id(7), other, CLIENT, 'active', at(4));
+      // The only active row of its pair, older than the others.
+      await add(on, id(8), partyId, OTHER, 'active', at(9));
+      const started = (await on.query<{ t: Date }>('select now() as t')).rows[0]!.t;
+      await pg.exec(readFileSync(new URL('../../../../db/migrations/agent/0003_one_active_grant.sql', import.meta.url), 'utf8'));
+      const rows = (await on.query<{ id: string; status: string; revoked_at: Date | null }>('select id, status, revoked_at from agent.grant order by id')).rows;
+      expect(rows.map((r) => [r.id, r.status])).toEqual([
+        [id(1), 'active'], [id(2), 'revoked'], [id(3), 'revoked'], [id(4), 'revoked'], [id(5), 'revoked'], [id(6), 'revoked'], [id(7), 'active'], [id(8), 'active'],
+      ]);
+      const ended = (n: number) => rows.find((r) => r.id === id(n))!.revoked_at!.getTime();
+      for (const n of [2, 3, 6]) expect(ended(n)).toBeGreaterThanOrEqual(started.getTime());
+      expect([ended(4), ended(5)]).toEqual([at(5).getTime(), at(0).getTime()]);
+      await expect(add(on, id(9), partyId, CLIENT, 'active')).rejects.toThrow(/grant_one_active_per_member_client/);
+    } finally {
+      await pg.close();
+    }
+  }, 60_000);
 });

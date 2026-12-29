@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import ts from 'typescript';
 import { staffSigner } from '../auth/staff-token.ts';
-import { STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
+import { STEP_UP_PROMPT_HEADER, UNKNOWN_WORDS_HEADER } from './step-up-copy.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN = path.resolve(HERE, '../..');
@@ -23,6 +23,8 @@ vi.mock('next/headers', () => ({ headers: async () => new Headers(), cookies: as
 let cookie: string | undefined;
 let seen: { method: string; path: string; stepUp: string | null; idem: string | null }[] = [];
 let conflict = false;
+let override: ((method: string) => Response | Promise<Response> | undefined) | undefined;
+const kybRecord = { decision: { status: 'needs_more_info', reasons: [] }, people: [], checks: [], blocking: [] };
 
 const problemOf = (status: number, code: string) => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
 const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
@@ -34,12 +36,17 @@ const correction = { id: '01932e5a-0000-7000-8000-0000000f0001', journalId: '019
 const fxId = '01932e5a-0000-7000-8000-00000000f501';
 const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
 
+const refundId = '01932e5a-0000-7000-8000-00000000cf01';
+const refundProposal = { id: '01932e5a-0000-7000-8000-00000000ab02', refundId, outcome: 'not_paid', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'carl', expiresAt: '2099-01-01T00:00:00Z', refundState: 'submitted' };
+
 const fakeFetch: typeof fetch = async (input, init) => {
   const url = new URL(String(input));
   const h = new Headers(init?.headers);
   const p = url.pathname.replace(/^\/v1/, '');
   const method = init?.method ?? 'GET';
   seen.push({ method, path: p, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
+  const answered = override?.(method);
+  if (answered) return answered;
   if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
   if (method === 'GET' && p.endsWith('/payout-accounts')) return Response.json({ items: [payout] });
   if (method === 'GET' && p.endsWith('/credit-limits')) return Response.json({ items: [], pending: [proposal] });
@@ -56,6 +63,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (p === `/admin/staff-grants/${proposal.id}/approve`) return Response.json({ grant: { ...proposal, status: 'approved' } });
   if (p === `/admin/customers/${MEMBER}/risk-tier`) return Response.json(riskProposal, { status: 201 });
   if (p.startsWith('/admin/risk-tiers/')) return Response.json({ ...riskProposal, status: p.endsWith('/approve') ? 'approved' : 'rejected' });
+  if (p.startsWith(`/admin/closure-refunds/${refundId}/resolution`)) return Response.json({ ...refundProposal, ...(p.endsWith('/approve') ? { status: 'approved', refundState: 'failed' } : p.endsWith('/reject') ? { status: 'rejected' } : {}) }, { status: p.endsWith('/resolution') ? 201 : 200 });
   if (p.startsWith('/admin/ledger-corrections')) return Response.json(p.endsWith('/reject') ? { ...correction, status: 'rejected' } : correction, { status: p === '/admin/ledger-corrections' ? 201 : 200 });
   if (p.startsWith('/admin/webhook-deliveries/')) return Response.json({ attemptId: 'att_2', messageId: 'msg_1', endpointId: 'ep_1', attemptNumber: 2, status: 'succeeded', responseStatus: 200, at: '2026-12-20T09:00:00Z' });
   if (p.startsWith('/admin/fx/rates')) return Response.json({ id: fxId, pair: 'USD/ILS', version: 2, mid: '3.710000', source: 'manual', status: p.endsWith('/approve') ? 'active' : p.endsWith('/reject') ? 'rejected' : 'proposed', proposedBy: 'p', createdAt: '2026-11-10T09:00:00Z' }, { status: p === '/admin/fx/rates' ? 201 : 200 });
@@ -69,6 +77,7 @@ beforeEach(async () => {
   cookie = undefined;
   seen = [];
   conflict = false;
+  override = undefined;
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const { httpAdminData } = await import('../data/http.ts'); // after the reset, so the handlers and the data layer share one error class
   const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => ACTOR, fetch: fakeFetch, stepUpToken: async () => cookie });
@@ -166,6 +175,66 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
+  it('TST-INS-008: the credit limits route (T-2212) answers a refused proposal in place: the typed values and the key stay, and no address holds them', async () => {
+    const POST = await load('institutions/[id]/credit-limits/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const typed = { currency: 'USD', amount: ' 1,250.50 ', reason: 'Term opens <early> & "soon"', key: 'form-key-1' };
+    const fields = { action: 'propose', ...typed };
+    cookie = FRESH;
+    for (const [name, sent, answer, status, code, words] of [
+      ['an amount the console cannot read', { ...fields, amount: '1,50' }, undefined, 422, 'VALIDATION_FAILED', 'Enter the limit as an amount'],
+      ['422', fields, () => problemOf(422, 'VALIDATION_FAILED'), 422, 'INVALID', 'Check the amount and the reason'],
+      ['429', fields, () => problemOf(429, 'RATE_LIMITED'), 429, 'RATE_LIMITED', 'Wait a minute'],
+      ['credit closed', fields, () => problemOf(404, 'FEATURE_OFF'), 409, 'KYB_CLOSED', 'Credit is closed'],
+      ['403', fields, () => problemOf(403, 'FORBIDDEN'), 403, 'FORBIDDEN', 'Only Zuz admins'],
+      ['500', fields, () => problemOf(500, 'INTERNAL'), 503, 'PROPOSE_UNKNOWN', 'we do not know whether'],
+      ['no answer', fields, () => Promise.reject(new TypeError('fetch failed')), 503, 'PROPOSE_UNKNOWN', 'we do not know whether'],
+    ] as const) {
+      override = answer && ((method) => (method === 'POST' ? answer() : undefined));
+      seen = [];
+      const res = await POST(form(sent), ctx);
+      expect([res.status, location(res)], name).toEqual([status, null]);
+      expect(res.headers.get('cache-control'), name).toBe('no-store');
+      const page = await res.text();
+      expect(page, name).toContain(words);
+      expect(page, name).toContain(`action="/institutions/${YESHIVA}/credit-limits/actions"`);
+      expect(page, name).toContain('name="action" value="propose"');
+      expect(page, name).toContain('name="key" value="form-key-1"');
+      expect(page, name).toContain('value="USD" selected');
+      expect(page, name).toContain(`name="amount" required maxlength="26" inputmode="decimal" autocomplete="off" value="${sent.amount}"`);
+      expect(page, name).toContain('value="Term opens &lt;early&gt; &amp; &quot;soon&quot;"');
+      const prompted = await POST(form(sent, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+      expect([prompted.status, location(prompted)], name).toEqual([status, null]);
+      expect(prompted.headers.get(UNKNOWN_WORDS_HEADER), name).toBe(code === 'PROPOSE_UNKNOWN' ? '1' : null);
+      expect(await prompted.json(), name).toMatchObject({ code, detail: expect.stringContaining(words) });
+      // The same form again is the same attempt.
+      expect(seen.filter((c) => c.method === 'POST').map((c) => c.idem), name).toEqual(answer ? ['form-key-1', 'form-key-1'] : []);
+    }
+    // A key that already proposed another limit cannot go through by pressing again: a fresh form, with the code only.
+    override = (method) => (method === 'POST' ? problemOf(409, 'IDEMPOTENCY_CONFLICT') : undefined);
+    expect(location(await POST(form(fields), ctx))).toBe(`/institutions/${YESHIVA}/credit-limits?error=PROPOSE_CONFLICT`);
+  });
+
+  it('TST-ADM-004: the staff route (T-2212) answers too many requests to end a sign-in link in place, with the button for another try', async () => {
+    const POST = await load('institutions/[id]/staff/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const fields = { action: 'unlink', partyId: MEMBER, reason: 'Left the identity provider' };
+    cookie = FRESH;
+    override = (method) => (method === 'POST' ? problemOf(429, 'RATE_LIMITED') : undefined);
+    const res = await POST(form(fields), ctx);
+    expect([res.status, location(res)]).toEqual([429, null]);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const page = await res.text();
+    expect(page).toContain('Too many tries');
+    expect(page).toContain('name="action" value="unlink"');
+    expect(page).toContain(`name="partyId" value="${MEMBER}"`);
+    expect(page).toContain('value="Left the identity provider"');
+    expect(page).toContain('<button type="submit">End the link</button>');
+    const prompted = await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+    expect([prompted.status, location(prompted)]).toEqual([429, null]);
+    expect(await prompted.json()).toMatchObject({ detail: expect.stringContaining('Too many tries') });
+  });
+
   it('the institution staff route (T-1801, T-1817) asks for the step-up on all four actions', async () => {
     const POST = await load('institutions/[id]/staff/actions/route.ts');
     const ctx = params({ id: YESHIVA });
@@ -232,6 +301,29 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
+  it('the closure refund route (T-2135) asks for the step-up on all three actions, and sends the same key with it', async () => {
+    vi.doMock('../config.ts', () => ({ getConfig: () => ({ ADMIN_BASE_URL: 'https://admin.zuz.example' }) }));
+    const POST = await load('closure-refunds/[refundId]/actions/route.ts');
+    const ctx = params({ refundId });
+    const back = `/closure-refunds/${refundId}`;
+    const own = { 'sec-fetch-site': 'same-origin' };
+    for (const [fields, done] of [
+      [{ action: 'propose', outcome: 'not_paid' }, 'proposed'],
+      [{ action: 'approve', proposalId: refundProposal.id }, 'approved_failed'],
+      [{ action: 'reject', proposalId: refundProposal.id, reason: 'r' }, 'rejected'],
+    ] as [Record<string, string>, string][]) {
+      const sent = { ...fields, market: 'IL', key: `form-key-${fields['action']}` };
+      cookie = undefined;
+      seen = [];
+      expect(location(await POST(form(sent, own), ctx))).toBe(`${back}?error=STEP_UP_REQUIRED`);
+      expect((await POST(form(sent, { ...own, [STEP_UP_PROMPT_HEADER]: '1' }), ctx)).status).toBe(401);
+      cookie = FRESH;
+      expect(location(await POST(form(sent, own), ctx))).toBe(`${back}?done=${done}`);
+      expect(seen.filter((c) => c.method === 'POST').map((c) => [c.idem, c.stepUp])).toEqual([[sent.key, ''], [sent.key, ''], [sent.key, FRESH]]);
+    }
+    vi.doUnmock('../config.ts');
+  });
+
   it('the webhooks route (T-1829) asks for the step-up, then sends the same key with it', async () => {
     const POST = await load('webhooks/actions/route.ts');
     const fields = { action: 'replay', messageId: 'msg_1', endpointId: 'ep_1', key: 'form-key-1' };
@@ -244,6 +336,69 @@ describe('a route handler that calls a guarded operation', () => {
       ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', ''],
       ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', FRESH],
     ]);
+  });
+
+  it('the KYB route (T-2203) gives each write its code, and keeps the form and key of a keyed write with no clear answer', async () => {
+    const POST = await load('institutions/[id]/kyb/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const back = `/institutions/${YESHIVA}/kyb`;
+    cookie = FRESH;
+    const writes: Record<string, string>[] = [
+      { action: 'add-person', fullName: 'Dov Example', roles: 'board', key: 'form-key-1' },
+      { action: 'record-check', check: 'pep:institution', result: 'clear', evidenceRef: 'e' },
+      { action: 'dispose', checkId: 'c1', outcome: 'false_positive', note: 'n' },
+      { action: 'decide', status: 'rejected', reasons: 'Bank letter\nBoard list', key: 'form-key-2' },
+      { action: 'approve', approvalId: 'a1' },
+    ];
+    for (const [name, answer, codes] of [
+      ['409', () => problemOf(409, 'IDEMPOTENCY_CONFLICT'), ['PERSON_CONFLICT', 'CHECK_FAILED', 'CONFLICT', 'CONFLICT', 'CONFLICT']],
+      ['422', () => problemOf(422, 'VALIDATION_FAILED'), ['PERSON_INVALID', 'CHECK_INVALID', 'INVALID', 'INVALID', 'INVALID']],
+      ['429', () => problemOf(429, 'RATE_LIMITED'), Array(5).fill('RATE_LIMITED')],
+      ['feature off', () => problemOf(404, 'FEATURE_OFF'), Array(5).fill('UNAVAILABLE')],
+      ['500', () => problemOf(500, 'INTERNAL'), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['502 page', () => new Response('<html></html>', { status: 502 }), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['503', () => problemOf(503, 'PROVIDER_UNAVAILABLE'), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['no answer', () => Promise.reject(new TypeError('fetch failed')), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['timeout', () => Promise.reject(new DOMException('timed out', 'TimeoutError')), Array(5).fill('OUTCOME_UNKNOWN')],
+    ] as const) {
+      override = (method) => (method === 'POST' ? answer() : method === 'GET' ? Response.json(kybRecord) : undefined);
+      for (const [i, fields] of writes.entries()) {
+        const code = codes[i]!;
+        const res = await POST(form(fields), ctx);
+        if (code === 'OUTCOME_UNKNOWN' && fields['key']) {
+          // Answered in place: the same key and entries are sent by the next press, and nothing typed is in an address.
+          expect([res.status, location(res)], `${name} ${fields['action']}`).toEqual([503, null]);
+          expect(res.headers.get('cache-control')).toBe('no-store');
+          const page = await res.text();
+          for (const [k, v] of Object.entries(fields)) expect(page).toContain(`name="${k}" value="${v}"`);
+          expect(page).toContain('Reload the page and look at the record below before trying again');
+          const prompted = await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+          expect([prompted.status, location(prompted)]).toEqual([503, null]);
+          expect(await prompted.json()).toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+        } else expect(location(res), `${name} ${fields['action']}`).toBe(`${back}?error=${code}`);
+      }
+    }
+  });
+
+  it('the KYB route (T-2203) sends no check when the record cannot be read first, and says so', async () => {
+    const POST = await load('institutions/[id]/kyb/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const back = `/institutions/${YESHIVA}/kyb`;
+    const check = { action: 'record-check', check: 'pep:institution', result: 'clear', evidenceRef: 'e' };
+    cookie = FRESH;
+    for (const [answer, code] of [
+      [() => problemOf(500, 'INTERNAL'), 'CHECK_NOT_SENT'],
+      [() => new Response('<html></html>', { status: 502 }), 'CHECK_NOT_SENT'],
+      [() => Promise.reject(new TypeError('fetch failed')), 'CHECK_NOT_SENT'],
+      [() => Promise.reject(new DOMException('timed out', 'TimeoutError')), 'CHECK_NOT_SENT'],
+      [() => problemOf(429, 'RATE_LIMITED'), 'RATE_LIMITED'],
+      [() => problemOf(404, 'NOT_FOUND'), 'NOT_FOUND'],
+    ] as const) {
+      seen = [];
+      override = () => answer();
+      expect(location(await POST(form(check), ctx))).toBe(`${back}?error=${code}`);
+      expect(seen.filter((c) => c.method !== 'GET')).toEqual([]);
+    }
   });
 
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
@@ -315,14 +470,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveAddonResolution', 'approveCreditLimit', 'approveFlip', 'approveFxConversionEnd', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'blockAssistantClient', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeAddonResolution', 'proposeCreditLimit', 'proposeFlip', 'proposeFxConversionEnd', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectAddonResolution', 'rejectFxConversionEnd', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'replayWebhookDelivery', 'revokeCustomerGrant', 'suspendStaff', 'unblockAssistantClient', 'unlinkInstitutionStaffSso']);
+    expect([...guarded].sort()).toEqual(['approveAddonResolution', 'approveClosureRefundResolution', 'approveCreditLimit', 'approveFlip', 'approveFxConversionEnd', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approvePayoutEnd', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'blockAssistantClient', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeAddonResolution', 'proposeClosureRefundResolution', 'proposeCreditLimit', 'proposeFlip', 'proposeFxConversionEnd', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePayoutEnd', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectAddonResolution', 'rejectClosureRefundResolution', 'rejectFxConversionEnd', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectPayoutEnd', 'rejectRiskTier', 'removeInstitutionStaff', 'replayWebhookDelivery', 'revokeCustomerGrant', 'suspendStaff', 'unblockAssistantClient', 'unlinkInstitutionStaffSso']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-five that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-seven that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(25); // the add-on order route (T-1841), the grant revoke route (T-1876), the assistant clients route (T-1875), the webhooks route (T-1829), the ledger corrections route (T-1810), the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(27); // the held payouts route (T-2165), the closure refund route (T-2135), the add-on order route (T-1841), the grant revoke route (T-1876), the assistant clients route (T-1875), the webhooks route (T-1829), the ledger corrections route (T-1810), the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {

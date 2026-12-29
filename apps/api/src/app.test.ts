@@ -39,6 +39,7 @@ describe('route table', () => {
   it('matches paths with params and ignores others', () => {
     expect(match('POST', '/transfers/11111111-1111-4111-8111-111111111111/cancel')).toMatchObject({ route: { operationId: 'cancelTransfer' }, params: { id: '11111111-1111-4111-8111-111111111111' } });
     expect(match('DELETE', '/transfers')).toBeUndefined();
+    expect(match('POST', '/transfers/a%20b/cancel')?.params).toEqual({ id: 'a b' });
   });
 });
 
@@ -49,6 +50,13 @@ describe('API end to end (simulators)', () => {
     expect(r.status).toBe(401);
     expect(r.headers?.['content-type']).toBe('application/problem+json');
     expect(JSON.stringify(r.body)).not.toMatch(/at .*\.ts:/);
+  });
+
+  it.each(['%', '%zz', '%E0%A4%A'])('answers 404 NOT_FOUND as a problem body to a path with %s in it (T-2182)', async (bad) => {
+    expect(match('POST', `/transfers/${bad}/cancel`)).toBeUndefined();
+    const r = await call('POST', `/v1/transfers/${bad}/cancel`);
+    expect([r.status, r.headers?.['content-type']]).toEqual([404, 'application/problem+json']);
+    expect(r.body).toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 
   it('binds the WorkOS directory webhook only behind auth.orgSso: with the flag off (its default) the route answers 404 and stores nothing (T-0790)', async () => {

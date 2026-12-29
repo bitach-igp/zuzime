@@ -9,7 +9,8 @@ import { POST } from '../../app/institutions/[id]/credit-limits/actions/route.ts
 import { StepUpRequiredError } from '../data/http.ts';
 import { memoryAdminData } from '../data/memory.ts';
 import { AdminDataError, CreditLimitOutcomeUnknownError, type AdminActor, type AdminData, type CreditProposalRow, type KybView } from '../data/types.ts';
-import { canApprove, creditErrorWords, limitProblemWords, parseLimitForm } from './credit-limits.ts';
+import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
+import { canApprove, creditErrorWords, limitProblemWords, parseLimitForm, proposeRefusal, proposeRetryPage } from './credit-limits.ts';
 
 const session = vi.hoisted(() => ({ data: undefined as unknown, actor: { subject: 'adm-1', roles: ['admin'] } as AdminActor }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -145,21 +146,54 @@ describe('the credit limits page and its actions (T-1799)', () => {
     }
   });
 
-  it('answers every refusal of a proposal with its own code, and never the typed values', async () => {
-    expect(await propose({ amount: '1,50' })).toEqual(back('problem=amount'));
-    for (const [error, code] of [
-      [new AdminDataError('INVALID', 'x'), 'INVALID'],
-      [new AdminDataError('CONFLICT', 'x', 'kyb'), 'KYB_CLOSED'],
-      [new AdminDataError('CONFLICT', 'x', 'rate'), 'RATE_LIMITED'],
-      [new AdminDataError('CONFLICT', 'x'), 'PROPOSE_CONFLICT'],
-      [new AdminDataError('FORBIDDEN', 'x'), 'FORBIDDEN'],
-      [new AdminDataError('NOT_FOUND', 'x'), 'NOT_FOUND'],
-      [new CreditLimitOutcomeUnknownError('x'), 'PROPOSE_UNKNOWN'],
+  const prompted = async (over: Record<string, string> = {}) => {
+    const body = new URLSearchParams({ action: 'propose', ...good, ...over });
+    const res = await POST(new Request('https://admin.example/actions', { method: 'POST', body, headers: { [STEP_UP_PROMPT_HEADER]: '1' } }), { params: Promise.resolve({ id: KOLLEL }) });
+    return { status: res.status, location: res.headers.get('location'), body: (await res.json()) as { code: string; detail: string } };
+  };
+
+  it('answers a refused proposal in place: its own status, code and words, and no address', async () => {
+    expect(await prompted({ amount: '1,50' })).toMatchObject({ status: 422, location: null, body: { code: 'VALIDATION_FAILED', detail: limitProblemWords('amount') } });
+    expect((await prompted({ amount: '', reason: ' ' })).body.detail).toBe(`${limitProblemWords('amount')} ${limitProblemWords('reason')}`);
+    expect(await propose({ amount: '1,50' })).toEqual({ status: 422, location: null });
+    for (const [error, code, status] of [
+      [new AdminDataError('INVALID', 'x'), 'INVALID', 422],
+      [new AdminDataError('CONFLICT', 'x', 'kyb'), 'KYB_CLOSED', 409],
+      [new AdminDataError('CONFLICT', 'x', 'rate'), 'RATE_LIMITED', 429],
+      [new AdminDataError('FORBIDDEN', 'x'), 'FORBIDDEN', 403],
+      [new AdminDataError('NOT_FOUND', 'x'), 'NOT_FOUND', 404],
+      [new AdminDataError('UNAVAILABLE', 'x'), 'UNAVAILABLE', 503],
+      [new CreditLimitOutcomeUnknownError('x'), 'PROPOSE_UNKNOWN', 503],
     ] as const) {
       session.data = { ...data, proposeCreditLimit: async () => Promise.reject(error) };
-      expect(await propose()).toEqual(back(`error=${code}`));
+      expect(await prompted(), code).toMatchObject({ status, location: null, body: { code, detail: proposeRefusal(code).words } });
+      expect(await propose(), code).toEqual({ status, location: null });
     }
+    // The key already proposed a different limit: a fresh form, with the code only.
+    session.data = { ...data, proposeCreditLimit: async () => Promise.reject(new AdminDataError('CONFLICT', 'x')) };
+    expect(await propose()).toEqual(back('error=PROPOSE_CONFLICT'));
     expect(await render({ problem: 'amount,reason' })).toContain('role="alert"');
+  });
+
+  it('words each refusal of a proposal for the form that stays', () => {
+    const words = ['INVALID', 'KYB_CLOSED', 'RATE_LIMITED', 'PROPOSE_UNKNOWN', 'FORBIDDEN', 'NOT_FOUND', 'UNAVAILABLE'].map((code) => proposeRefusal(code).words);
+    expect(new Set(words).size).toBe(words.length);
+    // The answer to a plain post has no list on it.
+    for (const w of words.slice(0, -1)) expect(w).not.toContain('below');
+    expect(proposeRefusal('INVALID').words).toContain('Check the amount and the reason');
+    expect(proposeRefusal('RATE_LIMITED').words).toContain('press Propose limit again');
+    expect(proposeRefusal('PROPOSE_UNKNOWN').words).toContain('the same press, with nothing changed, cannot make a second proposal');
+  });
+
+  it('gives a plain post the form back with what was typed, escaped, in the answer’s body', () => {
+    const page = proposeRetryPage(`/institutions/${KOLLEL}/credit-limits`, { currency: 'ILS', amount: '"><b>', reason: "<script>'x'</script>", key: 'form-key-1' }, 'Say <why>.');
+    expect(page).not.toContain('<script>');
+    expect(page).not.toContain('<b>');
+    expect(page).toContain('value="&quot;&gt;&lt;b&gt;"');
+    expect(page).toContain('value="&lt;script&gt;&#39;x&#39;&lt;/script&gt;"');
+    expect(page).toContain('<p role="alert">Say &lt;why&gt;.</p>');
+    expect(page).toContain('value="ILS" selected');
+    expect(page).toContain(`href="/institutions/${KOLLEL}/credit-limits"`);
   });
 
   it('answers every refusal of an approval with its own code', async () => {

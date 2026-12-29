@@ -365,6 +365,18 @@ describe('sdk client', () => {
     expect(operationHeaders).toEqual(expected);
   });
 
+  it('the join page (T-2073, TST-INS-031): four staff operations take a key, the approval a step-up too, and no public one takes a header', () => {
+    const join = Object.entries(operationHeaders).filter(([k]) => /\/join(\/|-requests)/.test(k));
+    expect(Object.fromEntries(join)).toEqual({
+      'post /institutions/{id}/join-requests': { idempotency: true, stepUp: false },
+      'post /institutions/{id}/join-requests/{requestId}/link': { idempotency: true, stepUp: false },
+      'post /institutions/{id}/join-requests/{requestId}/refuse': { idempotency: true, stepUp: false },
+      'post /institutions/{id}/join-requests/{requestId}/approve': { idempotency: true, stepUp: true },
+    });
+    const open = [...parseContract().ops.keys()].filter((k) => k.includes(' /join/')).sort();
+    expect(open).toEqual(['post /join/code', 'post /join/code/verify', 'post /join/open', 'post /join/submit']);
+  });
+
   it('(c, T-1624) the rows with staffSession: true are exactly the operations that declare X-Staff-Session', () => {
     const { ops } = parseContract();
     const declared = [...ops].filter(([, v]) => v.staffSession).map(([k]) => k).sort();

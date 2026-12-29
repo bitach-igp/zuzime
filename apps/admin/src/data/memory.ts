@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -93,7 +93,7 @@ const seedBindings = (): ProviderBinding[] =>
 const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [] }));
 
 /** `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
-export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): AdminData {
+export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[] } = {}): AdminData {
   const customers = seedCustomers();
   const alerts = seedAlerts(customers);
   const pendingQualifications = [{ partyId: customers[0]!.partyId, revision: 1, requestedAt: T0, category: 'yeshiva_student', program: 'Mir', israelConnection: 'My brother serves in the army and I study in Jerusalem.' }];
@@ -171,6 +171,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
   opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5003', kind: 'fx_conversion_unclear', severity: 'high', status: 'open', summary: 'Conversion 01932e5a-0000-7000-8000-00000000f001 has its reserve returned by a correction', payload: { reason: 'reserve_returned', transferId: '01932e5a-0000-7000-8000-00000000f001' }, openedAt: '2026-10-29T06:00:00Z' });
   // T-1841: the eSIM order with no known outcome that the add-on orders page settles.
   opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5004', kind: 'addon_fulfilment_unknown', severity: 'high', status: 'open', summary: 'eSIM purchase with no known outcome', payload: { orderId: '01932e5a-0000-7000-8000-00000000ad01', provider: 'airalo' }, openedAt: '2026-10-29T05:00:00Z' });
+  opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5005', kind: 'closure_refund_by_hand', severity: 'high', status: 'open', summary: 'Closure refund to pay by hand', payload: { transferId: '01932e5a-0000-7000-8000-00000000cf01' }, openedAt: '2026-10-29T04:00:00Z' });
   /** A copy with the version of its facts, which changes with the payload and the opening time as the API's does (T-2001). */
   const caseView = (c: StoredCase): OpsCase => ({ ...structuredClone(c), version: createHash('sha256').update(JSON.stringify([c.payload, c.openedAt])).digest('hex').slice(0, 32) });
   const opsCase = (id: string): StoredCase => {
@@ -200,6 +201,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     ],
   };
   Object.assign(kyb.checks.find((c) => c.id === 'kyb-c-sanctions-kyb-p-2')!, { result: 'hit', evidenceRef: 'sim-screen:2:sdn' });
+  // A test names the people whose T2 KYC has since been approved.
+  for (const p of kyb.people) if (seed.t2People?.includes(p.id)) p.kycTier = 'T2';
   let pending: { id: string; status: string; outcome: 'approved' | 'approved_with_limits'; risk: 'high'; proposer: string; reasons: string[] } | undefined;
   const screening = (kind: KybCheckView['kind']) => kind === 'sanctions' || kind === 'pep';
   const own = (kind: KybCheckView['kind']) => kyb.checks.find((c) => c.kind === kind && !c.personId)?.result;
@@ -657,6 +660,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       requireCompliance(by);
       if (!pending || pending.id !== approvalId) throw new AdminDataError('NOT_FOUND', 'KYB approval not found');
       if (pending.proposer === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own decision');
+      if (blocking().length) throw new AdminDataError('INVALID', 'The KYB record no longer supports this approval');
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
@@ -733,6 +737,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     ...memoryWebhooks(log),
     ...memoryAssistants(log),
     ...memoryAddons(customers[0]!.partyId, opsCases, log),
+    ...memoryClosureRefunds(customers[0]!.partyId, opsCases, log),
+    ...memoryHeldPayouts(log),
     ...memoryLegal(log),
     ...memoryFxEnds(opsCases, log),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
@@ -1410,6 +1416,132 @@ function memoryAddons(member: string, cases: { id: string; status: OpsCase['stat
       delete o.proposal;
       row.status = 'rejected';
       log(by, 'addon_resolution.reject', o.id, now, reason);
+      return { ...row };
+    },
+  };
+}
+
+// A closure refund paid by hand (T-2135): the rules of T-2134 that the page shows.
+function memoryClosureRefunds(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'getClosureRefund' | 'proposeClosureRefundResolution' | 'approveClosureRefundResolution' | 'rejectClosureRefundResolution'> {
+  const refund: ClosureRefundDetail = { id: '01932e5a-0000-7000-8000-00000000cf01', market: 'IL', partyId: member, loadTransferId: '01932e5a-0000-7000-8000-00000000cf02', amount: money(36_500n, 'ILS'), sourceAmount: money(10_000n, 'USD'), state: 'submitted', waitsByHand: true, createdAt: '2026-10-29T04:00:00Z' };
+  const keys = new Map<string, { id: string; asked: string }>();
+  const made = new Map<string, ClosureRefundResolutionRow>();
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Needs one of: finance');
+  };
+  const decide = (proposalId: string, by: AdminActor) => {
+    const row = made.get(proposalId);
+    if (!row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
+    if (refund.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
+    if (refund.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    return { row, proposal: refund.proposal };
+  };
+  return {
+    async getClosureRefund(id) {
+      return id === refund.id ? structuredClone(refund) : undefined;
+    },
+    async proposeClosureRefundResolution(input: ClosureRefundProposalInput, by, now) {
+      requireFinance(by);
+      const { key, ...rest } = input;
+      const asked = createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      const prior = keys.get(key);
+      if (prior) {
+        if (prior.asked !== asked) throw new AdminDataError('CONFLICT', 'Key used', 'key_used');
+        return { ...made.get(prior.id)! };
+      }
+      if (input.refundId !== refund.id) throw new AdminDataError('NOT_FOUND', 'Refund not found');
+      if (!refund.waitsByHand) throw new AdminDataError('CONFLICT', 'Not waiting', 'not_waiting');
+      if (refund.proposal) throw new AdminDataError('CONFLICT', 'A proposal is open', 'open');
+      const id = `01932e5a-0000-7000-8000-00000000cb${String(made.size + 1).padStart(2, '0')}`;
+      refund.proposal = { id, outcome: input.outcome, ...(input.outcome === 'paid' ? { reference: input.reference, paidOn: input.paidOn } : {}), requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.set(id, { id, status: 'awaiting_second_approval', outcome: input.outcome, refundState: refund.state });
+      keys.set(key, { id, asked });
+      log(by, 'closure_refund.propose', refund.id, now);
+      return { ...made.get(id)! };
+    },
+    async approveClosureRefundResolution({ proposalId }, by, now) {
+      requireFinance(by);
+      const done = made.get(proposalId);
+      // A repeat of an approval writes nothing more.
+      if (done?.status === 'approved') return { ...done };
+      const { row, proposal } = decide(proposalId, by);
+      Object.assign(refund, { waitsByHand: false, ...(proposal.outcome === 'paid' ? { state: 'settled' } : { state: 'failed', failureCode: 'NOT_PAID_BY_HAND' }) });
+      delete refund.proposal;
+      const open = cases.find((c) => c.id === '01932e5a-0000-7000-8000-0000000c5005');
+      if (open) open.status = 'resolved';
+      Object.assign(row, { status: 'approved', refundState: refund.state });
+      log(by, 'closure_refund.approve', refund.id, now);
+      return { ...row };
+    },
+    async rejectClosureRefundResolution({ proposalId, reason }, by, now) {
+      requireFinance(by);
+      const { row } = decide(proposalId, by);
+      delete refund.proposal;
+      row.status = 'rejected';
+      log(by, 'closure_refund.reject', refund.id, now, reason);
+      return { ...row };
+    },
+  };
+}
+
+// A payout held as unconfirmed (T-2165): the rules of T-2163 that the page shows.
+function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listHeldPayouts' | 'proposePayoutEnd' | 'approvePayoutEnd' | 'rejectPayoutEnd'> {
+  const payout: HeldPayout = { id: '01932e5a-0000-7000-8000-00000000fa01', market: 'IL', payerKind: 'member', amount: money(120_000n, 'ILS'), ibanLast4: '4321', state: 'processing', createdAt: '2026-10-28T09:00:00Z', heldAt: '2026-10-28T09:30:00Z', payoutKey: 'demo-payout-key-1' };
+  let ended = false;
+  const keys = new Map<string, { id: string; asked: string }>();
+  const made = new Map<string, PayoutEndRow>();
+  const requireRole = (by: AdminActor, ...roles: string[]) => {
+    if (!roles.some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', `Needs one of: ${roles.join(', ')}`);
+  };
+  const decide = (proposalId: string, by: AdminActor) => {
+    const row = made.get(proposalId);
+    if (!row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
+    if (payout.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
+    if (payout.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    return { row, proposal: payout.proposal };
+  };
+  return {
+    async listHeldPayouts(_query, by) {
+      requireRole(by, 'admin', 'finance', 'ops');
+      return { markets: [{ market: 'IL', items: ended ? [] : [structuredClone(payout)] }] };
+    },
+    async proposePayoutEnd(input, by, now) {
+      requireRole(by, 'finance');
+      const { key, ...rest } = input;
+      const asked = createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      const prior = keys.get(key);
+      if (prior) {
+        if (prior.asked !== asked) throw new AdminDataError('CONFLICT', 'Key used', 'key_used');
+        return { ...made.get(prior.id)! };
+      }
+      if (input.payoutId !== payout.id) throw new AdminDataError('NOT_FOUND', 'Payout not found');
+      if (ended) throw new AdminDataError('CONFLICT', 'Not waiting', 'not_waiting');
+      if (payout.proposal) throw new AdminDataError('CONFLICT', 'A proposal is open', 'open');
+      const id = `01932e5a-0000-7000-8000-00000000fb${String(made.size + 1).padStart(2, '0')}`;
+      payout.proposal = { id, outcome: input.outcome, ...(input.outcome === 'paid' ? { reference: input.reference, paidOn: input.paidOn } : {}), requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.set(id, { id, status: 'awaiting_second_approval', outcome: input.outcome, payoutState: payout.state });
+      keys.set(key, { id, asked });
+      log(by, 'payout_end.propose', payout.id, now);
+      return { ...made.get(id)! };
+    },
+    async approvePayoutEnd({ proposalId }, by, now) {
+      requireRole(by, 'finance');
+      const done = made.get(proposalId);
+      // A repeat of an approval writes nothing more.
+      if (done?.status === 'approved') return { ...done };
+      const { row, proposal } = decide(proposalId, by);
+      ended = true;
+      delete payout.proposal;
+      Object.assign(row, { status: 'approved', payoutState: proposal.outcome === 'paid' ? 'settled' : 'failed' });
+      log(by, 'payout_end.approve', payout.id, now);
+      return { ...row };
+    },
+    async rejectPayoutEnd({ proposalId, reason }, by, now) {
+      requireRole(by, 'finance');
+      const { row } = decide(proposalId, by);
+      delete payout.proposal;
+      row.status = 'rejected';
+      log(by, 'payout_end.reject', payout.id, now, reason);
       return { ...row };
     },
   };

@@ -318,15 +318,20 @@ describe('the worker finishes a payout that stopped (T-2005, TST-PO-002)', () =>
     expect(await unnamed.listed()).toBe(true);
   });
 
-  /** An institution's payout whose request stopped between its approval request and the requester's own approval. */
+  /**
+   * An institution's payout with its approval request and without the requester's own approval. The two are written in one transaction
+   * (T-2166), so the request is planted here beside a payout stopped right after its transfer.
+   */
   const unapproved = async (minor = SMALL) => {
-    for (let n = 1; n < 20; n += 1) {
-      const p = await start(minor, { institution: true, known: true });
-      await runPayout(service(n).payouts, p.input, p.key, now).catch(() => undefined);
-      const t = await p.row();
-      if (t && (await app.services.approvals.find('payout', t.id))?.approvals === 0) return p;
-    }
-    throw new Error('no such stop');
+    const p = await start(minor, { institution: true, known: true });
+    await runPayout(service(1).payouts, p.input, p.key, now).catch(() => undefined);
+    const { id } = await p.live();
+    const required = minor > 500_000n ? 2 : 1;
+    await db.query(
+      `insert into ops.approval_request (id, kind, subject, payload, amount_minor, currency, required, scope, requested_by, status, expires_at, created_at) values ($1, 'payout', $2, '{}', $3, 'ILS', $4, $5, $6, $7, $8, $9)`,
+      [uuidv7(), id, minor.toString(), required, p.party, (p.input.source as { requestedBy: string }).requestedBy, required === 1 ? 'pending' : 'awaiting_second_approval', new Date(now.getTime() + 7 * DAY), now],
+    );
+    return p;
   };
   const decisions = async (p: Payout) => (await rows<{ decided_by: string }>('select d.decided_by from ops.approval_decision d join ops.approval_request r on r.id = d.request_id where r.subject = $1', [(await p.live()).id])).map((r) => r.decided_by);
 

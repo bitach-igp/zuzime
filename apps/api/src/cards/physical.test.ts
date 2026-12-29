@@ -15,7 +15,7 @@ import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { parseShipTo, PhysicalCardService } from './physical.ts';
-import { CardService } from './service.ts';
+import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, type WireControls } from './service.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -99,7 +99,7 @@ describe('ordering (TST-CRD-009)', () => {
 
   it('the flag gates ordering', async () => {
     const off = new PhysicalCardService(db, host.registry.resolve('card-issuing', 'IL'), app.services.kyc, app.services.cards, new StaticFlags());
-    await expect(off.order(uuidv7(NOW), parseShipTo(IL), 'physical-order-off', NOW)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    await expect(off.order(uuidv7(NOW), parseShipTo(IL), 'physical-order-off', NOW, {})).rejects.toMatchObject({ code: 'FEATURE_OFF' });
   });
 });
 
@@ -541,7 +541,7 @@ describe('one order at a time (T-1927)', () => {
     }
     override async issueCard(input: Parameters<CardIssuingSimulator['issueCard']>[0], key: string): Promise<Card> {
       this.take('before-card');
-      const details = JSON.stringify(input);
+      const details = JSON.stringify(input, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
       if (this.strict && (this.details.get(key) ?? details) !== details) throw new CardIssuingError('IDEMPOTENCY_CONFLICT', 'the key is held with other details');
       const card = await super.issueCard(input, key);
       this.details.set(key, details);
@@ -559,7 +559,7 @@ describe('one order at a time (T-1927)', () => {
     freshSimulatorIds([issuer]);
     const over = (database: Database) => new PhysicalCardService(database, issuer, app4.services.kyc, app4.services.cards, flags);
     const service = over(db4);
-    const place = (key: string, to: unknown = HOME) => service.order(member, parseShipTo(to), key, NOW);
+    const place = (key: string, to: unknown = HOME) => service.order(member, parseShipTo(to), key, NOW, {});
     const rows = async () => (await db4.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 and type = 'physical' order by workflow_id`, [member])).rows;
     const issued = () => [...issuer.cards4.values()].reduce((n, ids) => n + ids.size, 0);
     const holders = () => issuer.holders.get(member)?.size ?? 0;
@@ -605,7 +605,7 @@ describe('one order at a time (T-1927)', () => {
         },
         transaction: (fn) => db4.transaction(fn),
       };
-      const [outer] = await Promise.allSettled([m.over(cut).order(m.member, parseShipTo(HOME), 'cut-key-a', NOW)]);
+      const [outer] = await Promise.allSettled([m.over(cut).order(m.member, parseShipTo(HOME), 'cut-key-a', NOW, {})]);
       if (!inner) break;
       cuts++;
       const rows = await m.rows();
@@ -620,6 +620,24 @@ describe('one order at a time (T-1927)', () => {
     }
     expect(cuts).toBeGreaterThan(5);
   }, 60_000);
+
+  it('a first order in the recovery hold asks the issuer nothing and writes nothing; from its end the same key places it (T-2256, TST-CRD-009, TST-AUTH-003)', async () => {
+    const m = await setup();
+    const end = new Date(NOW.getTime() + 1);
+    const caller = { restrictedUntil: end.toISOString() };
+    const written = async () => ({
+      cards: await m.rows(),
+      markers: (await db4.query(`select * from ops.workflow_marker where subject_id = $1`, [m.member])).rows,
+      accounts: (await db4.query(`select id from ledger.account where owner_party_id = $1`, [m.member])).rows,
+    });
+    await expect(m.service.order(m.member, parseShipTo(HOME), 'held-first-key', NOW, caller)).rejects.toMatchObject({ code: 'RECOVERY_HOLD', extra: caller });
+    expect([m.issued(), m.holders()]).toEqual([0, 0]);
+    expect(await written()).toEqual({ cards: [], markers: [], accounts: [] });
+
+    const card = await m.service.order(m.member, parseShipTo(HOME), 'held-first-key', end, caller);
+    expect(card).toMatchObject({ type: 'physical', status: 'inactive' });
+    expect([m.issued(), m.holders()]).toEqual([1, 1]);
+  });
 
   it('an answer lost after the issuer made the card is settled by the next order', async () => {
     const m = await setup();
@@ -712,11 +730,244 @@ describe('one order at a time (T-1927)', () => {
     expect((await m.rows()).map((r) => r.id)).toEqual([first.id]);
   });
 
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  /** No setting here is the one a first card has. */
+  const SET: WireControls = { dailyLimit: ils('20000'), monthlyLimit: ils('90000'), blockedMccs: ['7995'], allowedCountries: ['IL'], atm: true, online: false, agentPurchases: { mode: 'under_amount', underAmount: { minor: '500', currency: 'USD' } } };
+  const LOCKS = ['dailyLimit', 'monthlyLimit', 'blockedMccs', 'allowedCountries', 'atm', 'online', 'agentPurchases'];
+  const NARROW: WireControls = { dailyLimit: ils('100'), blockedMccs: ['5813'], atm: false, online: false, agentPurchases: { mode: 'with_approval' } };
+  const FIRST = controlsToWire(DEFAULT_VIRTUAL_CONTROLS);
+  const later = (hours: number) => new Date(NOW.getTime() + hours * 3_600_000);
+  const set = (id: string, controls: WireControls, locks: string[]) => db4.query(`update cards.card set controls = $2, locked_by_funder = $3 where id = $1`, [id, JSON.stringify(controls), locks]);
+  const held = async (id: string) => (await db4.query<{ controls: WireControls; locked_by_funder: string[] }>(`select controls, locked_by_funder from cards.card where id = $1`, [id])).rows[0]!;
+
+  /** What the issuer is asked to issue, from here on. */
+  const asked = (issuer: Issuer) => {
+    const spy = vi.spyOn(issuer, 'issueCard');
+    return () => spy.mock.calls.map(([input]) => input.controls);
+  };
+
+  describe('a first order starts with the virtual card\'s controls and locks (TST-CRD-010, TST-CRD-003, REQ-CRD-010, REQ-CRD-003)', () => {
+    const virtualFlag = new StaticFlags(undefined, { 'card.virtual': true });
+    const virtualCards = (issuer: Issuer) => new CardService(db4, issuer, app4.services.kyc, virtualFlag);
+    /** A member whose virtual card has `controls` and `locks`. */
+    const withVirtual = async (controls: WireControls = SET, locks: string[] = LOCKS) => {
+      const m = await setup();
+      const cards = virtualCards(m.issuer);
+      const virtual = await cards.issueVirtual(m.member, NOW);
+      await set(virtual.id, controls, locks);
+      return { ...m, cards, virtual };
+    };
+
+    it('the issuer is sent them and the row keeps them', async () => {
+      const m = await withVirtual();
+      const sent = asked(m.issuer);
+      const first = await m.place('seed-first-key');
+      expect(sent()).toStrictEqual([controlsFromWire(SET)]);
+      expect(first.controls).toEqual(SET);
+      expect(first.lockedByFunder).toEqual(LOCKS);
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a member\'s change of a locked key on the physical card is refused', async () => {
+      const m = await withVirtual(SET, ['dailyLimit', 'online']);
+      const first = await m.place('seed-first-key');
+      const change = (patch: Parameters<CardService['updateControls']>[2], key: string) => m.cards.updateControls(m.member, first.id, patch, key, NOW, {});
+      await expect(change({ dailyLimit: ils('999999') }, 'seed-change-1')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(change({ online: true }, 'seed-change-2')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: ['dailyLimit', 'online'] });
+    });
+
+    it('the row keeps them whatever controls the issuer answers with', async () => {
+      const m = await withVirtual();
+      const real = m.issuer.issueCard.bind(m.issuer);
+      vi.spyOn(m.issuer, 'issueCard').mockImplementationOnce(async (input, key) => ({ ...(await real(input, key)), controls: DEFAULT_VIRTUAL_CONTROLS }));
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a closed virtual card still gives them', async () => {
+      const m = await withVirtual();
+      await db4.query(`update cards.card set status = 'closed' where id = $1`, [m.virtual.id]);
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('of two virtual cards, the one issued last gives them', async () => {
+      const m = await withVirtual();
+      await db4.query(`update cards.card set status = 'closed' where id = $1`, [m.virtual.id]);
+      const replaced = await m.cards.replaceVirtual(m.member, 'seed-replace-key', later(1), {});
+      await set(replaced.id, NARROW, ['dailyLimit']);
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
+    });
+
+    it('with no virtual card of their own the member gets the default controls and no lock', async () => {
+      await withVirtual();
+      const m = await setup();
+      const sent = asked(m.issuer);
+      const first = await m.place('seed-first-key');
+      expect(sent()).toStrictEqual([DEFAULT_VIRTUAL_CONTROLS]);
+      expect(await held(first.id)).toEqual({ controls: FIRST, locked_by_funder: [] });
+    });
+
+    it('a lost answer, a change to the virtual card and a repeat send the issuer the same and write the same locks', async () => {
+      const m = await withVirtual();
+      m.issuer.strict = true;
+      m.issuer.fault = 'after-card';
+      const sent = asked(m.issuer);
+      await expect(m.place('seed-lost-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await set(m.virtual.id, NARROW, ['dailyLimit']);
+      const first = await m.place('seed-lost-key');
+      expect(sent()).toStrictEqual([controlsFromWire(SET), controlsFromWire(SET)]);
+      expect(m.issued()).toBe(2);
+      expect((await m.rows()).map((r) => r.id)).toEqual([first.id]);
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a lost answer, a first virtual card made meanwhile and a repeat send the defaults again', async () => {
+      const m = await setup();
+      m.issuer.strict = true;
+      m.issuer.fault = 'after-card';
+      const sent = asked(m.issuer);
+      await expect(m.place('seed-none-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const virtual = await virtualCards(m.issuer).issueVirtual(m.member, NOW);
+      await set(virtual.id, SET, LOCKS);
+      const first = await m.place('seed-none-key');
+      // The first try, the virtual card's own issue, the repeat.
+      expect(sent()).toStrictEqual([DEFAULT_VIRTUAL_CONTROLS, DEFAULT_VIRTUAL_CONTROLS, DEFAULT_VIRTUAL_CONTROLS]);
+      expect(await held(first.id)).toEqual({ controls: FIRST, locked_by_funder: [] });
+    });
+
+    it('two keys at once make one card, with the same controls', async () => {
+      const m = await withVirtual();
+      m.issuer.strict = true;
+      const sent = asked(m.issuer);
+      const results = await Promise.allSettled([m.place('seed-once-key-a'), m.place('seed-once-key-b')]);
+      const ids = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value.id] : []));
+      expect(ids.length).toBeGreaterThan(0);
+      const rows = await m.rows();
+      expect(rows).toHaveLength(1);
+      expect(new Set(ids)).toEqual(new Set([rows[0]!.id]));
+      for (const c of sent()) expect(c).toStrictEqual(controlsFromWire(SET));
+      expect(await held(rows[0]!.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('an order after a close takes the closed physical card\'s, not the virtual card\'s', async () => {
+      const m = await withVirtual();
+      const first = await m.place('seed-first-key');
+      await set(first.id, NARROW, ['dailyLimit']);
+      await m.service.close(m.member, first.id, 'lost', 'seed-close-key', NOW);
+      const next = await m.place('seed-next-key');
+      expect(await held(next.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
+    });
+  });
+
+  describe('an order after a close keeps the card it replaces (TST-CRD-005, TST-CRD-009, REQ-CRD-005, REQ-CRD-009)', () => {
+    /** A member whose first physical card, with `controls` and `locks`, is closed. */
+    const afterClose = async (controls: WireControls = SET, locks: string[] = LOCKS) => {
+      const m = await setup();
+      const first = await m.place('keep-first-key');
+      await set(first.id, controls, locks);
+      await m.service.close(m.member, first.id, 'lost', 'keep-close-key', NOW);
+      return { ...m, first };
+    };
+    it('the new card has the limits, blocked categories, countries, cash machine, online and agent settings, and the funder\'s locks', async () => {
+      const m = await afterClose();
+      const sent = asked(m.issuer);
+      const next = await m.place('keep-next-key');
+      expect(next.id).not.toBe(m.first.id);
+      expect(sent()).toStrictEqual([controlsFromWire(SET)]);
+      expect(next.controls).toEqual(SET);
+      expect(next.lockedByFunder).toEqual(LOCKS);
+      expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a member\'s change of a locked key on the new card is refused', async () => {
+      const m = await afterClose(SET, ['dailyLimit', 'online']);
+      const next = await m.place('keep-next-key');
+      const cards = new CardService(db4, m.issuer, app4.services.kyc, flags);
+      const change = (patch: Parameters<CardService['updateControls']>[2], key: string) => cards.updateControls(m.member, next.id, patch, key, NOW, {});
+      await expect(change({ dailyLimit: ils('999999') }, 'keep-change-1')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(change({ online: true }, 'keep-change-2')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: ['dailyLimit', 'online'] });
+    });
+
+    it('the row keeps the closed card\'s controls whatever controls the issuer answers with', async () => {
+      const m = await afterClose();
+      const real = m.issuer.issueCard.bind(m.issuer);
+      vi.spyOn(m.issuer, 'issueCard').mockImplementationOnce(async (input, key) => ({ ...(await real(input, key)), controls: DEFAULT_VIRTUAL_CONTROLS }));
+      const next = await m.place('keep-next-key');
+      expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('of two closed cards, the one ordered later gives its controls and locks', async () => {
+      const m = await afterClose();
+      const second = await m.service.order(m.member, parseShipTo(HOME), 'keep-second-key', later(1), {});
+      await set(second.id, NARROW, ['dailyLimit']);
+      await m.service.close(m.member, second.id, 'stolen', 'keep-close-key-2', later(2));
+      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(3), {});
+      expect(await held(third.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
+    });
+
+    it('a lost answer and a repeat send the issuer the same controls and make one card', async () => {
+      const m = await afterClose();
+      m.issuer.strict = true;
+      m.issuer.fault = 'after-card';
+      const sent = asked(m.issuer);
+      await expect(m.place('keep-lost-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const next = await m.place('keep-lost-key');
+      expect((await m.place('keep-lost-key')).id).toBe(next.id);
+      expect(sent()).toStrictEqual([controlsFromWire(SET), controlsFromWire(SET)]);
+      expect(m.issued()).toBe(2);
+      expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('two keys at once after a close make one card, with the same controls', async () => {
+      const m = await afterClose();
+      m.issuer.strict = true;
+      const sent = asked(m.issuer);
+      const results = await Promise.allSettled([m.place('keep-once-key-a'), m.place('keep-once-key-b')]);
+      const ids = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value.id] : []));
+      expect(ids.length).toBeGreaterThan(0);
+      const open = (await m.rows()).filter((r) => r.status !== 'closed');
+      expect(open).toHaveLength(1);
+      expect(new Set(ids)).toEqual(new Set([open[0]!.id]));
+      for (const c of sent()) expect(c).toStrictEqual(controlsFromWire(SET));
+      expect(m.issued()).toBe(2);
+      expect(await held(open[0]!.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+  });
+
   it('keeps the address in no row and no log line', async () => {
     const tables = await db4.query<{ name: string }>(`select format('%I.%I', table_schema, table_name) as name from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`);
     for (const needle of PRIVATE) {
       for (const { name } of tables.rows) expect((await db4.query<{ n: string }>(`select count(*)::text as n from ${name} t where strpos(t::text, $1) > 0`, [needle])).rows[0]!.n, `${needle} in ${name}`).toBe('0');
       expect(lines.join('\n')).not.toContain(needle);
     }
+  });
+});
+
+describe('card details open for an activated card (TST-CRD-002, TST-CRD-009, REQ-CRD-002)', () => {
+  it('the details token of an inactive card is refused without asking the processor; activated or frozen it is given; closed it is refused', async () => {
+    await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
+    const ordered = await order(IL, 'details-order-1');
+    expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
+    const { id } = ordered.body as CardBody;
+    const post = (path: string, body: unknown, key: string) => call('POST', `/v1/cards/${id}/${path}`, body, { 'idempotency-key': key, 'x-step-up': stepUpToken });
+    const details = () => call('POST', `/v1/cards/${id}/details-token`, undefined, { 'x-step-up': stepUpToken });
+    const given = { status: 200, body: { token: expect.stringMatching(/^sdt_/), expiresAt: expect.any(String) } };
+    const spy = vi.spyOn(host.simulators['card-issuing'], 'showDetailsToken');
+
+    expect(await details()).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(spy).not.toHaveBeenCalled();
+    expect((await post('activate', { last4: await printed(id) }, 'details-activate-1')).status).toBe(200);
+    expect(await details()).toMatchObject(given);
+    expect((await post('status', { status: 'frozen' }, 'details-freeze-1')).status).toBe(200);
+    expect(await details()).toMatchObject(given);
+    expect((await post('status', { status: 'closed' }, 'details-close-1')).status).toBe(200);
+    spy.mockClear();
+    expect(await details()).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 });

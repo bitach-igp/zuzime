@@ -703,6 +703,35 @@ describe('Stripe and notification provider choices (T-0041)', () => {
       expect(o.funding).toMatchObject({ provider: 'crowded', pageTtlMinutes: 1440 });
     });
 
+    it('C4: CROWDED_EMBED_HOSTS is optional, bare hosts apart from our own, only with Crowded funding, and the override carries it (T-2083)', () => {
+      expect(loadApiConfig({ ...env, ...set }).CROWDED_EMBED_HOSTS).toBeUndefined();
+      expect(overridesFromConfig(loadApiConfig({ ...env, ...set }) as never, {} as never).funding).not.toHaveProperty('embedHosts');
+      const on = loadApiConfig({ ...env, ...set, CROWDED_EMBED_HOSTS: 'collect.vendor.example' });
+      expect(on.CROWDED_EMBED_HOSTS).toEqual(['collect.vendor.example']);
+      expect(overridesFromConfig(on as never, {} as never).funding).toMatchObject({ embedHosts: ['collect.vendor.example'] });
+      for (const bad of ['https://a.example', 'a.example/x', '*.example', 'a.example,', 'A.example', 'app.example', 'collect.vendor.example,pay.example']) {
+        expect(thrown(() => loadApiConfig({ ...env, ...set, CROWDED_EMBED_HOSTS: bad })).invalid.join(), bad).toMatch(/CROWDED_EMBED_HOSTS/);
+      }
+      expect(thrown(() => loadApiConfig({ ...env, CROWDED_EMBED_HOSTS: 'collect.vendor.example' })).invalid.join()).toMatch(/CROWDED_EMBED_HOSTS/);
+    });
+
+    it('C5: PAYMENT_RETURN_ORIGIN is optional, a bare https origin on one of our redirect hosts, only with Crowded funding (T-2096)', () => {
+      for (const load of [loadApiConfig, loadWorkerConfig]) {
+        for (const off of [{}, { PAYMENT_RETURN_ORIGIN: '' }]) expect(load({ ...env, ...set, ...off }).PAYMENT_RETURN_ORIGIN).toBeUndefined();
+        expect(load({ ...env, ...set, PAYMENT_RETURN_ORIGIN: 'https://pay.example' }).PAYMENT_RETURN_ORIGIN).toBe('https://pay.example');
+      }
+      const refused = (e: Record<string, string>, value: string) => {
+        const err = thrown(() => loadApiConfig({ ...env, ...e, PAYMENT_RETURN_ORIGIN: value }));
+        expect(err.invalid.join(), value).toMatch(/PAYMENT_RETURN_ORIGIN/);
+        expect(err.message + JSON.stringify(err.invalid), value).not.toContain(value);
+      };
+      for (const bad of ['pay.example', 'https://pay.example/', 'https://pay.example/payment', 'https://pay.example?a=1', 'http://pay.example', 'https://*.example', 'https://u:p@pay.example', 'https://elsewhere.test', 'https://sub.pay.example', 'https://pay.example:8443']) refused(set, bad);
+      refused({}, 'https://app.example');
+      refused({ PROVIDER_FUNDING: 'sim' }, 'https://app.example');
+      const noHosts = thrown(() => loadApiConfig({ ...env, ...without('CROWDED_REDIRECT_HOSTS'), PAYMENT_RETURN_ORIGIN: 'https://app.example' }));
+      expect(noHosts.missing).toEqual(['CROWDED_REDIRECT_HOSTS']);
+    });
+
     it('refuses a 31-character funding key, a key shared with the member or PII keys, naming the key only', () => {
       const short = 'f'.repeat(31);
       const e = thrown(() => loadApiConfig({ ...env, ...set, CROWDED_FUNDING_HMAC_KEY: short }));
@@ -1576,6 +1605,60 @@ describe('PERDIEM_TEST_ENROLMENTS (T-1902)', () => {
   });
 });
 
+// T-2257: outside production, one institution's US account can be an existing account at the bank.
+describe('US_BANKING_SANDBOX_LINK (T-2257, REQ-INS-022)', () => {
+  const KEY = 'US_BANKING_SANDBOX_LINK';
+  const INST = '00000000-0000-7000-8000-000000000001';
+  const staging = { ...env, APP_ENV: 'staging' };
+
+  it('unset or empty is none', () => {
+    expect(loadApiConfig(staging).US_BANKING_SANDBOX_LINK).toBeUndefined();
+    expect(loadApiConfig({ ...staging, [KEY]: '' }).US_BANKING_SANDBOX_LINK).toBeUndefined();
+  });
+
+  it.each(['a', 'holder_Id-09', 'h'.repeat(64)])('reads an institution id and the account holder id %s', (holder) => {
+    expect(loadApiConfig({ ...staging, [KEY]: `${INST}:${holder}` }).US_BANKING_SANDBOX_LINK).toEqual({ institutionId: INST, accountHolderId: holder });
+  });
+
+  it.each([
+    ['no colon', `${INST}sentinel`],
+    ['no institution', ':sentinel-holder'],
+    ['no account holder', `${INST}:`],
+    ['an institution id that is not a uuid', 'sentinel-school:sentinel-holder'],
+    ['an upper-case uuid', 'ABCDEF00-0000-7000-8000-000000000001:sentinel-holder'],
+    ['two colons', `${INST}:sentinel:holder`],
+    ['two pairs', `${INST}:sentinel-holder,${INST}:sentinel-other`],
+    ['65 characters', `${INST}:${'s'.repeat(65)}`],
+    ['a slash', `${INST}:sentinel/holder`],
+    ['a dot', `${INST}:sentinel.holder`],
+    ['a space', `${INST}: sentinel-holder`],
+    ['a trailing line break', `${INST}:sentinel-holder\n`],
+  ])('refuses %s, naming the key and never the value', (_n, value) => {
+    const err = thrown(() => loadApiConfig({ ...staging, [KEY]: value }));
+    expect(err.invalid.join(' ')).toContain(KEY);
+    expect(err.message).not.toContain('sentinel');
+    expect(err.message).not.toContain(INST);
+    expect(err.message).not.toContain('s'.repeat(65));
+  });
+
+  it.each([
+    ['APP_ENV=prod', { ...env, APP_ENV: 'prod' }],
+    ['CROWDED_BINDING=live', { ...staging, CROWDED_BINDING: 'live' }],
+  ])('%s refuses the key at all, even empty or beside another problem', (setting, base) => {
+    for (const value of [`${INST}:sentinel-holder`, '', 'sentinel-value']) {
+      const err = thrown(() => loadApiConfig({ ...base, [KEY]: value }));
+      expect(err.invalid.join(' '), value).toContain(`${KEY}: must not be set when ${setting}`);
+      expect(err.message).not.toContain('sentinel');
+      expect(err.message).not.toContain(INST);
+    }
+    expect(thrown(() => loadApiConfig({ ...base, MARKET: 'XX', [KEY]: `${INST}:sentinel-holder` })).invalid.join(' ')).toContain(`${KEY}: must not be set`);
+  });
+
+  it('a sandbox binding takes it', () => {
+    expect(loadApiConfig({ ...staging, CROWDED_BINDING: 'sandbox', [KEY]: `${INST}:holder` }).US_BANKING_SANDBOX_LINK).toEqual({ institutionId: INST, accountHolderId: 'holder' });
+  });
+});
+
 // T-1825: the events port's keys.
 describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
   const inHouse = { ...env, PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' };
@@ -1644,7 +1727,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
         expect(() => load(bound(vendor, key, names, channel))).not.toThrow();
         expect(() => load(bound(vendor, key, [...names, 'a.extra'], channel))).not.toThrow();
       }
-      for (const gone of names.filter((n) => n !== 'auth.otp')) {
+      for (const gone of names.filter((n) => n !== 'auth.otp' && !Object.hasOwn(TEMPLATES_LEFT_OUT, n))) {
         const rest = names.filter((n) => n !== gone);
         for (const load of [loadApiConfig, loadWorkerConfig]) {
           const e = thrown(() => load(bound(vendor, key, rest, channel)));
@@ -1691,7 +1774,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
     const real = thrown(() => loadApiConfig({ ...bound('eum-sms', 'EUM_SMS_TEMPLATES', rest.slice(1), 'sms'), PROVIDER_AUTH_OTP: 'eum-sms' }));
     expect([times(said(real), 'auth.otp'), times(said(real), rest[0]!)]).toEqual([1, 1]);
 
-    const emails = templatesFor(copy, 'email');
+    const emails = templatesFor(copy, 'email').filter((n) => !Object.hasOwn(TEMPLATES_LEFT_OUT, n));
     const staffless = thrown(() => loadApiConfig({ ...bound('ses', 'SES_TEMPLATES', emails.slice(1), 'email'), STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' }));
     for (const name of [emails[0]!, 'zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued']) expect(times(said(staffless), name), name).toBe(1);
   });

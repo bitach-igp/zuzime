@@ -11,9 +11,10 @@ import type { SqlClient } from '../db.ts';
 import { KybGate } from '../institutions/kyb-gate.ts';
 import { InstitutionKyb } from '../institutions/kyb.ts';
 import { InstitutionUsBanking } from '../institutions/us-banking.ts';
+import { getMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
-import { MemberAccountService, perDiemAccountOf, perDiemKey } from './member-accounts.ts';
+import { MemberAccountService, newestOpenAttemptWithoutOutcomeAt, perDiemAccountOf, perDiemKey, perDiemOpenUnconfirmedKey, PERDIEM_OPEN_BANK_ANSWERED, unresolvedOpenAttempts } from './member-accounts.ts';
 import { perDiemHome } from './per-diem-home.ts';
 import type { OwnerDetailsReader, SubAccountOwnerDetails } from './sub-accounts.ts';
 
@@ -31,11 +32,14 @@ class SpySim extends MemberAccountSimulator {
   calls: OpenMemberAccountInput[] = [];
   idemKeys: string[] = [];
   failWith: Error | undefined;
+  /** Replaces fields of the simulator's answer: a bank that answers one enrolment with another's ids. */
+  swap: { ownerRef?: string; accountRef?: string } | undefined;
   override async openAccount(input: OpenMemberAccountInput, key: string): Promise<OpenedMemberAccount> {
     this.calls.push(input);
     this.idemKeys.push(key);
     if (this.failWith) throw this.failWith;
-    return super.openAccount(input, key);
+    const r = await super.openAccount(input, key);
+    return { ...r, ...this.swap } as OpenedMemberAccount;
   }
 }
 
@@ -61,6 +65,7 @@ function build(o: { flag?: boolean; home?: string | undefined | ((institutionId:
   sim.calls = [];
   sim.idemKeys = [];
   sim.failWith = undefined;
+  sim.swap = undefined;
   const reads: string[] = [];
   const homes: string[] = [];
   const owners: OwnerDetailsReader = {
@@ -260,6 +265,85 @@ describe('MemberAccountService (T-1162)', () => {
 
   it('perDiemAccountOf answers undefined for an enrolment with none', async () => {
     expect(await perDiemAccountOf(db, uuidv7(NOW), PROVIDER)).toBeUndefined();
+  });
+});
+
+describe('refs that are not stored for this enrolment (T-2070)', () => {
+  const unconfirmed = (id: string) => db.query<{ dedupe_key: string; status: string; payload: unknown }>(`select dedupe_key, status, payload from ops.case where kind = 'per_diem_open_unconfirmed' and payload->>'enrolmentId' = $1`, [id]);
+  const allCases = (id: string) => db.query<{ kind: string }>(`select kind from ops.case where payload->>'enrolmentId' = $1`, [id]);
+
+  async function first(): Promise<{ id: string; ownerRef: string; accountRef: string }> {
+    const id = await enrolment(await institution());
+    const r = await build().service.open({ enrolmentId: id }, NOW);
+    return { id, ownerRef: r.ownerRef, accountRef: r.accountRef! };
+  }
+
+  it('two enrolments answered with one account: the second is 409 with one case, and a replay of the first still succeeds', async () => {
+    const a = await first();
+    const b = await enrolment(await institution());
+    // One owner for every call, so a retry is a replay at the bank.
+    const { sim, service } = build({ details: { owner: owner() } });
+    sim.swap = { ownerRef: a.ownerRef, accountRef: a.accountRef };
+
+    const err = await code(service.open({ enrolmentId: b }, NOW));
+    expect(err.code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(JSON.stringify([err.message, err.extra])).not.toContain(a.accountRef);
+    expect((await refs(b)).rows).toHaveLength(0);
+    expect((await unconfirmed(b)).rows).toEqual([{ dedupe_key: perDiemOpenUnconfirmedKey(b, 1), status: 'open', payload: { enrolmentId: b, seq: 1 } }]);
+    expect((await allCases(b)).rows).toHaveLength(1);
+    // The attempt stays unresolved, so the closure blocks on it, a release waits for it to settle and staff cannot call it absent.
+    expect(await unresolvedOpenAttempts(db, b)).toEqual([1]);
+    expect(await newestOpenAttemptWithoutOutcomeAt(db, b)).toEqual(NOW);
+    expect(await getMarker(db, PERDIEM_OPEN_BANK_ANSWERED, b, 1)).toBeDefined();
+
+    // A retry asks the bank again under the same key and is refused the same way, on the same case.
+    expect((await code(service.open({ enrolmentId: b }, NOW))).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(sim.idemKeys).toEqual([perDiemKey(b), perDiemKey(b)]);
+    expect((await refs(b)).rows).toHaveLength(0);
+    expect((await unconfirmed(b)).rows).toHaveLength(1);
+
+    expect(await service.open({ enrolmentId: a.id }, NOW)).toEqual({ ownerRef: a.ownerRef, accountRef: a.accountRef, status: 'open', created: false });
+    expect((await unconfirmed(a.id)).rows).toHaveLength(0);
+  });
+
+  it.each(['ownerRef', 'accountRef'] as const)('only the %s is another enrolment’s: neither ref is stored, and a later retry with its own stores both', async (held) => {
+    const a = await first();
+    const b = await enrolment(await institution());
+    const { sim, service } = build({ details: { owner: owner() } });
+    sim.swap = { [held]: a[held] };
+
+    expect((await code(service.open({ enrolmentId: b }, NOW))).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect((await refs(b)).rows).toHaveLength(0);
+    expect((await unconfirmed(b)).rows).toHaveLength(1);
+    expect(await unresolvedOpenAttempts(db, b)).toEqual([1]);
+
+    sim.swap = undefined;
+    const r = await service.open({ enrolmentId: b }, NOW);
+    expect(r).toMatchObject({ status: 'open', created: true });
+    expect((await refs(b)).rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect(await unresolvedOpenAttempts(db, b)).toEqual([]);
+  });
+
+  it('a ref this enrolment already holds with the same id is not a refusal', async () => {
+    const b = await enrolment(await institution());
+    const { sim, service } = build();
+    sim.swap = { accountRef: `held-${b}` };
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('perdiem_account', $1, $2, $3)`, [b, PROVIDER, `held-${b}`]);
+    expect(await service.open({ enrolmentId: b }, NOW)).toMatchObject({ status: 'open', accountRef: `held-${b}`, created: true });
+    expect((await refs(b)).rows).toHaveLength(2);
+  });
+
+  it('a refused owner whose ref is another enrolment’s is 409, not a refused owner', async () => {
+    const a = await first();
+    const b = await enrolment(await institution());
+    const { sim, service } = build({ details: { owner: owner('ownerfail@example.test') } });
+    sim.swap = { ownerRef: a.ownerRef };
+
+    expect((await code(service.open({ enrolmentId: b }, NOW))).code).toBe('IDEMPOTENCY_CONFLICT');
+    expect((await refs(b)).rows).toHaveLength(0);
+    expect((await allCases(b)).rows).toEqual([{ kind: 'per_diem_open_unconfirmed' }]);
+    // The bank answered no account, so nothing says one exists.
+    expect(await getMarker(db, PERDIEM_OPEN_BANK_ANSWERED, b, 1)).toBeUndefined();
   });
 });
 

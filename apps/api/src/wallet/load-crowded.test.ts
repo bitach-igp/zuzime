@@ -9,9 +9,9 @@ import { Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type InstitutionBankingSimulator, type ProviderRegistry } from '@zuz/ports';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
-import { generateSigningKey } from '../auth/tokens.ts';
+import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
-import { createPiiCipher } from '../crypto/pii.ts';
+import { createPiiCipher, type PiiCipher } from '../crypto/pii.ts';
 import { createRegistry, overridesFromConfig } from '../registry.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -31,6 +31,10 @@ let fake: FakeCrowded;
 let app: App;
 let hook: App; // T-1457: the same database and registry, wallet and ACH on, US banking OFF, with a webhook secret
 let registry: ProviderRegistry;
+let signingKey: SigningKey;
+/** The app again, on the same database, fake, bank and sign-ins, with the payer's return origin set or not and the vendor's page framed or not (T-2096). */
+let appWith: (o: { framed: boolean; returnOrigin?: string }) => App;
+let pii: PiiCipher;
 // Opens the per-diems. `MemberAccountService.open` calls the vendor inside a transaction, and PGlite has one connection, so an adapter whose key ledger is the same
 // database would wait on its own transaction (a pool does not). The app's binding is the one under test; this opener is a second adapter on the same fake with an in-memory ledger.
 let perDiem: CrowdedPerDiemAccounts;
@@ -63,8 +67,10 @@ beforeAll(async () => {
     CROWDED_ACH_HOLD_DAYS: 3,
     CROWDED_REDIRECT_HOSTS: ['app.example'],
     CROWDED_PAGE_TTL_MINUTES: 60,
+    CROWDED_EMBED_HOSTS: ['pay.fake.invalid'],
   };
   const clock = fixedClock(T.toISOString()) as AdvanceableClock;
+  signingKey = await generateSigningKey();
   const built = createRegistry('sim', clock, overridesFromConfig(config, db, undefined, fake.fetch));
   registry = built.registry;
   perDiem = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: config.CROWDED_BASE_URL, token: TOKEN, fetch: fake.fetch }), hmacKey: config.CROWDED_MEMBER_HMAC_KEY.reveal(), ledger: new InMemoryKeyLedger(), now: () => T });
@@ -73,10 +79,17 @@ beforeAll(async () => {
   // (the Crowded banking adapter is another card's); it is registered as `crowded` so `admit` finds a home. The home each per-diem is OPENED in is chosen below.
   registry.register('institution-banking', 'crowded', () => bank);
   registry.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
-  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'institutions.usBanking': true, 'institutions.deposits': true });
-  app = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
+  app = createApp({ db, registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
   hook = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), crowdedWebhookSecrets: [HOOK_SECRET], pii, identity: new PostgresIdentityRepository(db, pii) });
+  appWith = ({ framed, returnOrigin }) => {
+    const { CROWDED_EMBED_HOSTS: embed, ...rest } = config;
+    const r = createRegistry('sim', clock, overridesFromConfig({ ...rest, ...(framed ? { CROWDED_EMBED_HOSTS: embed } : {}) }, db, undefined, fake.fetch)).registry;
+    r.register('institution-banking', 'crowded', () => bank);
+    r.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
+    return createApp({ db, registry: r, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii), ...(returnOrigin ? { paymentReturnOrigin: returnOrigin } : {}) });
+  };
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -121,8 +134,8 @@ async function member(home: string): Promise<Member> {
   return { partyId: principal.partyId, access, stepUp, enrolment, inst };
 }
 
-const post = (m: Member, body: Record<string, unknown>, key: string) =>
-  dispatch(app, {
+const post = (m: Member, body: Record<string, unknown>, key: string, a: App = app) =>
+  dispatch(a, {
     method: 'POST',
     url: '/v1/loads',
     headers: { authorization: `Bearer ${m.access}`, 'idempotency-key': key, 'x-step-up': m.stepUp, 'x-forwarded-for': XFF },
@@ -207,6 +220,160 @@ describe('B5 Crowded through the app, a chapter per load (T-1453)', () => {
     expect(res.body).toMatchObject({ code: 'VALIDATION_FAILED', detail: 'This funding method is not supported' });
     expect(await count(`select count(*) as n from ops.transfer where from_party_id = $1`, [m.partyId])).toBe(0);
     expect(fake.calls.length).toBe(before);
+  }, 60_000);
+});
+
+// T-2083: the payment page on our own address, through the whole app. The load is found by our server from a signed token; the address framed is the vendor's answer at that moment.
+describe('the payment page on our own address (T-2083, TST-WAL-002)', () => {
+  const view = (url: string, a: App = app, now = T) => dispatch(a, { method: 'GET', url: new URL(url).pathname + new URL(url).search, headers: {}, rawBody: '', now });
+  const start = async (key: string): Promise<{ m: Member; load: LoadView; intent: string }> => {
+    const m = await member(chapters.A);
+    const res = await post(m, {}, key);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const load = res.body as LoadView;
+    return { m, load, intent: (await linkOf(load.id))!.split(':')[2]! };
+  };
+  beforeAll(() => {
+    fake.collectionPage = (id) => `collectintentuuid=${id}&x=1`;
+  });
+  afterAll(() => {
+    fake.collectionPage = undefined;
+  });
+
+  it('the load answers our address, and the page there frames the vendor page of that load', async () => {
+    const { load, intent } = await start('t2083-page-0001');
+    expect(load.action!.url).toMatch(new RegExp(`^https://api\\.zuz\\.example/v1/pay/${load.id}\\.[0-9a-z]+\\.[A-Za-z0-9_-]{43}$`));
+    expect(JSON.stringify(load)).not.toContain('fake.invalid');
+    const page = await view(load.action!.url);
+    expect(page.status).toBe(200);
+    expect(page.headers!['content-type']).toBe('text/html; charset=utf-8');
+    const html = page.body as string;
+    const src = /<iframe[^>]* src="([^"]+)"/.exec(html)![1]!.replaceAll('&#38;', '&');
+    expect(src).toMatch(new RegExp(`^https://pay\\.fake\\.invalid/collection/[^/]+/embedded\\?collectintentuuid=${intent}&x=1&options=`));
+    expect(html).toContain('$100.00');
+    expect(page.headers!['content-security-policy']).toContain('frame-src https://pay.fake.invalid;');
+  });
+
+  it('nothing in the address but the token is read, and a changed, foreign or old token frames nothing', async () => {
+    const { load } = await start('t2083-token-0001');
+    const url = load.action!.url;
+    const other = (await start('t2083-token-0002')).load;
+    const plain = (await view(url)).body as string;
+    const src = (h: string) => /<iframe[^>]* src="([^"]+)"/.exec(h)?.[1];
+    expect(src((await view(`${url}?url=https://evil.example&src=https://evil.example&options=x`)).body as string)).toBe(src(plain));
+    const [id, exp, mac] = url.split('/').at(-1)!.split('.') as [string, string, string];
+    const calls = fake.calls.length;
+    const later = (parseInt(exp, 36) + 9_999).toString(36);
+    for (const bad of [id, `${id}.${exp}`, `${id}.${later}.${mac}`, `${other.id}.${exp}.${mac}`, `${id}.${exp}.${mac.slice(0, -1)}${mac.endsWith('A') ? 'B' : 'A'}`, 'https%3A%2F%2Fevil.example']) {
+      const r = await view(`https://api.zuz.example/v1/pay/${bad}`);
+      expect(r.status, bad).toBe(404);
+      expect(r.body as string).not.toContain('<iframe');
+    }
+    expect((await view(url, app, new Date(T.getTime() + 60 * 60_000))).status).toBe(404);
+    expect(fake.calls.length).toBe(calls);
+  });
+
+  it('a paid load frames nothing, the page itself moves no load, and the vendor being out is said', async () => {
+    const { m, load, intent } = await start('t2083-paid-0001');
+    fake.payIntent(`${chapters.A}:-:${intent}`, 'card');
+    const r = await view(load.action!.url);
+    expect(r.status).toBe(404);
+    expect(r.body as string).not.toContain('<iframe');
+    expect((await app.services.transfers.get(load.id))!.state).toBe('submitted');
+    expect(await count(`select count(*) as n from ledger.journal where idempotency_key = $1`, [settleKey('t2083-paid-0001')])).toBe(0);
+    expect((await post(m, {}, 't2083-paid-0001')).body).toMatchObject({ state: 'settled' });
+    expect((await view(load.action!.url)).status).toBe(404);
+    const down = await start('t2083-down-0001');
+    fake.paymentUrlBase = 'http://pay.fake.invalid'; // the vendor's answer cannot be used
+    try {
+      const out = await view(down.load.action!.url);
+      expect(out.status).toBe(503);
+      expect(out.body as string).not.toContain('<iframe');
+    } finally {
+      fake.paymentUrlBase = 'https://pay.fake.invalid';
+    }
+  });
+
+  it('with funding.ach off the page is closed; a vendor page that cannot be framed is answered as before', async () => {
+    const { m, load } = await start('t2083-off-0001');
+    const off = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true }), pii, identity: new PostgresIdentityRepository(db, pii) });
+    expect((await view(load.action!.url)).status).toBe(200);
+    expect((await view(load.action!.url, off)).status).toBe(404);
+    const page = fake.collectionPage;
+    fake.collectionPage = undefined;
+    try {
+      expect(((await post(m, {}, 't2083-off-0001')).body as LoadView).action!.url).toMatch(/^https:\/\/pay\.fake\.invalid\/[^/]+$/);
+    } finally {
+      fake.collectionPage = page;
+    }
+  });
+});
+
+// T-2096: where a hosted payment ends. In full, the vendor sends the payer to our two pages; in our frame, our own page moves there.
+describe('a hosted payment ends on our own page (T-2096, TST-WAL-002)', () => {
+  const ORIGIN = 'https://app.example';
+  const BACK = { successUrl: `${ORIGIN}/payment/done?intentId={intentId}`, failureUrl: `${ORIGIN}/payment/not-completed?intentId={intentId}` };
+  const NONE = { successUrl: undefined, failureUrl: undefined };
+  const load = async (a: App, m: Member, key: string, body: Record<string, unknown> = {}) => {
+    const res = await post(m, body, key, a);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const v = res.body as LoadView;
+    return { v, sent: fake.intentRequest((await linkOf(v.id))!.split(':')[2]!) };
+  };
+  const pageOf = async (a: App, v: LoadView) => (await dispatch(a, { method: 'GET', url: new URL(v.action!.url).pathname, headers: {}, rawBody: '', now: T })).body as string;
+  beforeAll(() => {
+    fake.collectionPage = (id) => `collectintentuuid=${id}`;
+  });
+  afterAll(() => {
+    fake.collectionPage = undefined;
+  });
+
+  it('in full: both addresses go with the intent when the setting is given, none when it is not; a body that names one changes neither', async () => {
+    const m = await member(chapters.A);
+    const asked = { successUrl: 'https://app.example/from-the-body', failureUrl: 'https://evil.example/' };
+    const on = appWith({ framed: false, returnOrigin: ORIGIN });
+    const off = appWith({ framed: false });
+    const first = await load(on, m, 't2096-full-0001');
+    expect(first.sent).toMatchObject({ ...BACK, payerIp: '203.0.113.7' });
+    expect(new URL(first.v.action!.url).host).toBe('pay.fake.invalid');
+    expect((await load(on, m, 't2096-full-0002', asked)).sent).toMatchObject(BACK);
+    expect((await load(off, m, 't2096-full-0003')).sent).toMatchObject(NONE);
+    expect((await load(off, m, 't2096-full-0004', asked)).sent).toMatchObject(NONE);
+  }, 60_000);
+
+  it('in our frame: the vendor gets no address, and our page carries the done one only when the setting is given', async () => {
+    const m = await member(chapters.A);
+    const on = appWith({ framed: true, returnOrigin: ORIGIN });
+    const set = await load(on, m, 't2096-frame-0001');
+    expect(set.sent).toMatchObject(NONE);
+    const html = await pageOf(on, set.v);
+    expect(html).toContain(`data-return="${ORIGIN}/payment/done"`);
+    expect(html).toContain('<iframe');
+    const unset = await load(app, m, 't2096-frame-0002');
+    expect(unset.sent).toMatchObject(NONE);
+    expect(await pageOf(app, unset.v)).not.toMatch(/data-return|app\.example/);
+    // Neither the page nor its view moves the load.
+    expect((await app.services.transfers.get(set.v.id))!.state).toBe('submitted');
+    expect(await count(`select count(*) as n from ledger.journal where idempotency_key = $1`, [settleKey('t2096-frame-0001')])).toBe(0);
+  }, 60_000);
+
+  it('a load that stopped before its link goes on after the setting changed, as one collection and one intent', async () => {
+    const m = await member(chapters.A);
+    const on = appWith({ framed: false, returnOrigin: ORIGIN });
+    const off = appWith({ framed: false });
+    for (const [key, before, after, sent] of [['t2096-stop-0001', off, on, BACK], ['t2096-stop-0002', on, off, NONE]] as const) {
+      const made = [collectionCalls(chapters.A).length, intentCalls(chapters.A).length] as const;
+      fake.failIntents = 1;
+      expect((await post(m, {}, key, before)).status).toBe(503);
+      expect(fake.failIntents).toBe(0);
+      const l = await load(after, m, key);
+      expect(l.v.state).toBe('requires_action');
+      expect(l.sent).toMatchObject(sent);
+      expect(collectionCalls(chapters.A)).toHaveLength(made[0] + 1);
+      expect(intentCalls(chapters.A)).toHaveLength(made[1] + 2); // the one that failed, and the one that was made
+      expect((await load(before, m, key)).v.id).toBe(l.v.id);
+      expect(intentCalls(chapters.A)).toHaveLength(made[1] + 2);
+    }
   }, 60_000);
 });
 

@@ -81,6 +81,35 @@ describe('StripeBillingAdapter specifics', () => {
     await expect(port.createSubscription({ customerId: 'cus_1', planCode: 'club', price, termMonths: 10, startedAt }, 'k')).rejects.toMatchObject({ name: 'BillingError', code: expected });
   });
 
+  // T-2259: UNKNOWN_CUSTOMER says the provider holds nothing of this customer, so the list gives it only when Stripe says so.
+  describe('listing a customer\'s subscriptions: what says the customer is unknown (T-2259)', () => {
+    const refusal = (status: number, code?: string, param?: string) =>
+      new Response(JSON.stringify({ error: { type: 'invalid_request_error', ...(code ? { code } : {}), ...(param ? { param } : {}), message: 'no' } }), { status });
+    /** Answers `pages` in turn. */
+    const listing = (...pages: Response[]) =>
+      new StripeBillingAdapter({ secretKey, webhookSecret, planProducts: { club: 'prod_club' }, fetch: (async () => pages.shift()!) as typeof globalThis.fetch }).subscriptionsByKey('cus_1', 'k');
+    const more = () => new Response(JSON.stringify({ object: 'list', has_more: true, data: [{ id: 'sub_1', metadata: { requestKey: 'other' } }] }), { status: 200 });
+
+    it.each([
+      ['404', 404, 'customer'],
+      ['400', 400, 'customer'],
+      ['no param named', 404, undefined],
+    ])('resource_missing on the first page (%s) is UNKNOWN_CUSTOMER', async (_name, status, param) => {
+      await expect(listing(refusal(status, 'resource_missing', param))).rejects.toMatchObject({ name: 'BillingError', code: 'UNKNOWN_CUSTOMER' });
+    });
+
+    it.each([
+      ['a 404 without the code', [refusal(404)]],
+      ['a 404 with another code', [refusal(404, 'url_invalid', 'customer')]],
+      ['another object missing', [refusal(404, 'resource_missing', 'starting_after')]],
+      ['the cursor missing on a later page', [more(), refusal(404, 'resource_missing', 'starting_after')]],
+      ['the customer named missing on a later page', [more(), refusal(404, 'resource_missing', 'customer')]],
+      ['a missing resource with no param on a later page', [more(), refusal(404, 'resource_missing')]],
+    ])('%s is another BillingError', async (_name, pages) => {
+      await expect(listing(...pages)).rejects.toMatchObject({ name: 'BillingError', code: 'INVALID_STATE' });
+    });
+  });
+
   describe.each([
     ['401', 401, 'invalid_request_error', 'api_key_invalid'],
     ['403', 403, 'invalid_request_error', undefined],

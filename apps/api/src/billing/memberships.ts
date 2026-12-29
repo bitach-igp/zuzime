@@ -197,9 +197,9 @@ export class MembershipService {
   /**
    * T-2162: the resolution of a request that got no answer in its time. The provider is read here, outside any transaction, and the
    * answered step settles the request inside the caller's: with no subscription under its key it ends, with one it is linked and
-   * active. A subscription that has ended there is not counted. Too early a resolution, no answer, more than one, or a live one
-   * with no key that no membership holds, throws and settles nothing. A call that is answered after the request ended finds it
-   * ended, and ends its own subscription (`finish`).
+   * active. A customer the provider does not know has none (T-2259). A subscription that has ended there is not counted. Too early
+   * a resolution, no answer, more than one, or a live one with no key that no membership holds, throws and settles nothing. A call
+   * that is answered after the request ended finds it ended, and ends its own subscription (`finish`).
    */
   async settlerFor(membershipId: string, now: Date): Promise<(tx: SqlClient, now: Date) => Promise<UnconfirmedOutcome>> {
     const row = isUuidShape(membershipId) ? (await this.db.query<Row>(`select * from billing.membership where id = $1 and status = 'incomplete'`, [membershipId])).rows[0] : undefined;
@@ -214,7 +214,8 @@ export class MembershipService {
       found = await this.billing.subscriptionsByKey(customerId, row.idempotency_key);
     } catch (e) {
       if (!(e instanceof BillingError)) throw e;
-      throw new DomainError('PROVIDER_UNAVAILABLE', 'The billing provider could not be read, so the case stays open');
+      if (e.code !== 'UNKNOWN_CUSTOMER') throw new DomainError('PROVIDER_UNAVAILABLE', 'The billing provider could not be read, so the case stays open');
+      found = { keyed: [], unkeyed: [] };
     }
     // A live one with no key, held by no membership, may be this request's: the member is not freed beside it.
     const unaccounted = await this.db.query(

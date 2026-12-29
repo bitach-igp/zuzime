@@ -11,6 +11,7 @@ import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { type Principal } from '../http.ts';
+import { revokeGrant } from '../oauth/grants.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
@@ -304,7 +305,7 @@ describe('a proposal is carried out only for a live assistant (TST-AGT-008)', ()
     'a blocked client': (m: Member) => db.query(`update agent.client set status = 'blocked' where client_id = $1`, [m.clientId]),
   };
 
-  it.each(Object.keys(stops).flatMap((stop) => kinds.map((kind) => [kind, stop as keyof typeof stops] as const)))('%s with %s: AGENT_NOT_ALLOWED, nothing moves, still pending', async (kind, stop) => {
+  it.each(Object.keys(stops).flatMap((stop) => kinds.map((kind) => [kind, stop as keyof typeof stops] as const)))('%s with %s: AGENT_NOT_ALLOWED, nothing moves, pending only while the grant is active', async (kind, stop) => {
     const m = await register();
     const c = await card(m);
     await freeze(m, c.id);
@@ -317,7 +318,8 @@ describe('a proposal is carried out only for a live assistant (TST-AGT-008)', ()
     expect((await approve(m, id)).body).toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
     for (const s of spies) expect(s).not.toHaveBeenCalled();
     expect(await app.services.transfers.byKey(intentKey(id))).toBeUndefined();
-    expect((await intent(id)).status).toBe('pending');
+    // An approval that finds the grant ended declines what is still pending (T-2252).
+    expect((await intent(id)).status).toBe(stop === 'a revoked grant' ? 'rejected' : 'pending');
     expect((await row(c.id)).status).toBe('frozen');
   });
 
@@ -338,6 +340,43 @@ describe('a proposal is carried out only for a live assistant (TST-AGT-008)', ()
     const spies = processorSpies();
     expect((await approve(m, i.id)).body).toMatchObject({ status: 'approved' });
     for (const s of spies) expect(s).not.toHaveBeenCalled();
+  });
+});
+
+describe('a card change refused after its grant ended (T-2252, TST-AGT-006, TST-AGT-008)', () => {
+  const end = (m: Member) => revokeGrant(db, app.services.audit, { grantId: m.grantId, partyId: m.principal.partyId, by: { partyId: m.principal.partyId, role: 'member' }, reason: 'member revoked the assistant' }, clock.now());
+  async function frozen() {
+    const m = await register();
+    const c = await card(m);
+    await freeze(m, c.id);
+    return { m, c, id: await proposeUnfreeze(m) };
+  }
+
+  it.each(['ended', 'active'] as const)('answers the refusal; with the grant %s the proposal is declined if ended and given back if active', async (grant) => {
+    const { m, c, id } = await frozen();
+    vi.spyOn(port, 'setStatus').mockImplementationOnce(async () => {
+      if (grant === 'ended') await end(m);
+      throw new CardIssuingError('PROVIDER_UNAVAILABLE', 'processor down');
+    });
+    expect((await approve(m, id)).body).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', detail: expect.any(String) });
+    expect((await intent(id)).status).toBe(grant === 'ended' ? 'rejected' : 'pending');
+    expect((await app.services.intents.listPending(m.principal.partyId, clock.now())).map((x) => x.id)).toEqual(grant === 'ended' ? [] : [id]);
+    expect((await row(c.id)).status).toBe('frozen');
+  });
+
+  it('an approval that finds the grant ended leaves a change another approval is applying to be finished', async () => {
+    const { m, c, id } = await frozen();
+    const real = port.setStatus.bind(port);
+    let second: unknown;
+    vi.spyOn(port, 'setStatus').mockImplementationOnce(async (...a) => {
+      await end(m);
+      second = (await approve(m, id)).body;
+      expect((await intent(id)).status).toBe('pending');
+      return real(...a);
+    });
+    expect((await approve(m, id)).body).toMatchObject({ status: 'approved' });
+    expect(second).toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+    expect((await row(c.id)).status).toBe('active');
   });
 });
 

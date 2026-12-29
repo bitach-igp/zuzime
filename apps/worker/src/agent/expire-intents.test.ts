@@ -33,6 +33,9 @@ describe('the intent expiry job', () => {
     expect(EXPIRE_INTENTS_CYCLE_MS).toBe(15 * 60_000);
     const party = uuidv7(NOW);
     const grantId = uuidv7(NOW);
+    // A proposal is made only under an active grant (T-2252).
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ('https://a.example/c', 'A', '{}', $1)`, [NOW]);
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, '{p2p:propose}', 'active', $3)`, [grantId, party, NOW]);
     const propose = (kind: 'p2p' | 'limit_change') => intents.propose({ grantId, partyId: party, kind, payload: kind === 'p2p' ? { toPartyId: uuidv7(NOW), amount: { minor: '100', currency: 'ILS' } } : { action: 'unfreeze', memberPartyId: party } }, now);
     now = NOW;
     const old: string[] = [];

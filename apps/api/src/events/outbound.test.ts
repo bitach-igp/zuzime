@@ -131,6 +131,24 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     expect((await both.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe('2026-11-07T11:00:00.000Z');
   });
 
+  it('TST-NOT-002: a repeated creation is refused once the secret has been rotated, and writes nothing', async () => {
+    const input = { institutionId, url: 'https://console.yeshiva.example/hooks/v7', eventTypes: ['collection.paid' as const], createdBy: staff, idempotencyKey: 'key-create-v7' };
+    const ep = await svc.createEndpoint(input, clock.now());
+    expect(await svc.createEndpoint(input, clock.now())).toEqual(ep);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-v7');
+    const refusal = { code: 'IDEMPOTENCY_CONFLICT', message: 'This Idempotency-Key created an endpoint whose secret has since been rotated', extra: {} };
+    const written = vi.spyOn(db, 'query');
+    try {
+      await expect(svc.createEndpoint(input, clock.now())).rejects.toMatchObject(refusal);
+      // Still refused after the replaced secret's 24 h have ended.
+      clock.advance(25 * 3_600_000);
+      await expect(svc.createEndpoint(input, clock.now())).rejects.toMatchObject(refusal);
+      expect(written).not.toHaveBeenCalled();
+    } finally {
+      written.mockRestore();
+    }
+  });
+
   it('publish hands the drain transaction to the port', async () => {
     const seen: unknown[] = [];
     const port = { send: async (_e: unknown, _k: string, tx?: unknown) => (seen.push(tx), { messageId: `msg_tx_${seen.length}`, attempts: [] }) } as unknown as EventsPort;
@@ -267,10 +285,17 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
   it('rotation returns a new secret once, with the old one valid for 24 h', async () => {
     const r = await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-ok-00001');
     expect(r.status).toBe(200);
-    const b = r.body as Created & { previousSecretValidUntil: string };
+    const b = r.body as Created & { previousSecretValidUntil: string; rotatedAt: string };
     expect(b.secret).toMatch(/^whsec_/);
     expect(b.secret).not.toBe(ep.secret);
     expect(b.previousSecretValidUntil).toBeTruthy();
+    const listed = (await call(on, 'GET', `/institutions/${ohr}/webhook-endpoints`, tok['rivka']!)).body as { items: { endpointId: string; rotatedAt?: string }[] };
+    expect(b.rotatedAt).toBeTruthy();
+    expect(b.rotatedAt).toBe(listed.items.find((e) => e.endpointId === ep.endpointId)!.rotatedAt);
+    // A repeat of the key rotates nothing: the same secret and the same times.
+    const repeat = await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-ok-00001');
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual(r.body);
     expect((await call(on, 'PATCH', `/institutions/${ohr}/webhook-endpoints/${ep.endpointId}`, tok['rivka']!, { eventTypes: [] }, 'rotate-bad-0001')).status).toBe(422);
   });
 
@@ -339,6 +364,21 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
     expect((await hdb.query<{ url: string }>('select url from notify.outbound_endpoint where endpoint_id = $1', [(one.body as Created).endpointId])).rows[0]!.url).toBe('https://hooks.ohr.example/Norm');
     const other = await call(on, 'POST', e, tok['rivka']!, { url: 'https://other.ohr.example/x', eventTypes: ['collection.paid'] }, 'create-reuse-001');
     expect(other).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+  });
+
+  it('TST-NOT-002: a repeated creation after a rotation is 409 with no secret and no audit row', async () => {
+    const e = `/institutions/${ohr}/webhook-endpoints`;
+    const create = () => call(on, 'POST', e, tok['rivka']!, { url: 'https://hooks.ohr.example/again', eventTypes: ['collection.paid'] }, 'create-again-001');
+    const first = await create();
+    expect(first.status).toBe(201);
+    expect(await create()).toMatchObject({ status: 201, body: first.body as Created });
+    expect((await call(on, 'PATCH', `${e}/${(first.body as Created).endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-again-001')).status).toBe(200);
+    const stored = async () => [(await hdb.query('select * from audit.entry order by id')).rows, (await hdb.query('select * from notify.outbound_endpoint order by endpoint_id')).rows];
+    const before = await stored();
+    const refused = await create();
+    expect(refused).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect(JSON.stringify(refused.body)).not.toContain('whsec_');
+    expect(await stored()).toEqual(before);
   });
 });
 
@@ -538,6 +578,9 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
   it('a payout that fails before its amount is reserved reports failed', async () => {
     const { inst, url, master, partner } = await institution();
     const input = { partyId: inst, source: { kind: 'institution' as const, requestedBy: requester, requesterRole: 'finance' as const }, payeeId: uuidv7(NOW), payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(600_000n, 'ILS'), reference: 'tuition' };
+    // The requester may ask here, and the payee is the verified account: the approval is written under the send's check (T-2166).
+    await pdb.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [requester, inst]);
+    await pdb.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, validated_at, created_at) values ($1, $2, $3, '9999', 'Yeshivat Example', $4, $4)`, [input.payeeId, inst, IBAN, NOW]);
     const t = await app.services.payouts.begin(input, `ev-failed-${inst}`, NOW);
     await app.services.ledger.post({ idempotencyKey: `spend-${inst}`, kind: 'deposit', postings: [{ accountId: master, currency: 'ILS', amountMinor: 900_000n }, { accountId: partner, currency: 'ILS', amountMinor: -900_000n }] });
     expect(await app.services.payouts.reserve(t, input, NOW)).toMatchObject({ state: 'failed' });

@@ -12,6 +12,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaticFlags } from './capabilities.ts';
 import { FEE_FLAG } from './fee-authorization.ts';
+import { testPii } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-13T09:00:00Z');
 const IP = '203.0.113.7';
@@ -32,7 +33,7 @@ const identity = new InMemoryIdentityRepository();
 
 async function build(flagOn: boolean, appEnv: 'test' | 'prod', signingKey: Awaited<ReturnType<typeof generateSigningKey>>): Promise<App> {
   const host = new SimulatorHost();
-  return createApp({ db, registry: host.registry, market: 'US', identity, signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, appEnv, flags: new StaticFlags(undefined, { [FEE_FLAG]: flagOn }) });
+  return createApp({ db, registry: host.registry, market: 'US', identity, signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, appEnv, pii: testPii, flags: new StaticFlags(undefined, { [FEE_FLAG]: flagOn }) });
 }
 
 async function person(): Promise<Person> {

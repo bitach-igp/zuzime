@@ -5,6 +5,7 @@ import './styles.css';
 import { getConfig } from '../src/config.ts';
 import { currentActor } from '../src/ui/actor.ts';
 import { visibleAreas } from '../src/ui/nav.ts';
+import { HELD_HREF, seesHeldPayouts } from '../src/payouts/view.ts';
 import { StepUpPrompt } from './StepUpPrompt.tsx';
 
 export const metadata = { title: 'Zuz admin' };
@@ -42,6 +43,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                 {a.label}
               </a>
             ))}
+            {actor && seesHeldPayouts(actor.roles) ? <a href={HELD_HREF}>Held payouts</a> : null}
           </nav>
           <main>
             <StepUpPrompt />

@@ -60,6 +60,8 @@ async function institution(): Promise<string> {
   const id = uuidv7();
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [id]);
   await decideKyb(db, id);
+  // The one requester of this suite is finance staff of the institution under test.
+  await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [FINANCE, id]);
   await app.services.institutionKyb.recordCheck(id, { kind: 'identifier', result: 'clear', provider: 'simulator', evidenceRef: 'sim-registry', detail: { identifier: '580123456', registeredName: 'Yeshivat Example (ע"ר)' } }, undefined, NOW);
   const s = app.services;
   await s.ledger.post({ idempotencyKey: `fund:${id}:settle`, kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await s.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 1_000_000n }, { accountId: await s.accounts.institutionAccount(id, 'ILS'), currency: 'ILS', amountMinor: -1_000_000n }], metadata: { institutionId: id } });

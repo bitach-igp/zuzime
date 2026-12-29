@@ -30,13 +30,15 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const ISSUER = 'https://api.zuz.example';
 const RESOURCE = `${ISSUER}/mcp`;
 const CLIENT = 'https://assistant.example/oauth/client.json';
+/** Each of the member's two grants is to an assistant of its own: a member has one active grant for each (T-2251). */
+const CLIENTS: Record<'read' | 'all', string> = { read: CLIENT, all: 'https://second.example/oauth/client.json' };
 const member = uuidv7(NOW);
 const bob = uuidv7(NOW);
 const grants: Record<'read' | 'all', string> = { read: uuidv7(NOW), all: uuidv7(NOW) };
 const SCOPES = { read: ['balances:read', 'transactions:read', 'card:status:read'], all: ['balances:read', 'transactions:read', 'card:status:read', 'card:freeze', 'p2p:propose', 'esim:read'] };
 
 const tokenFor = (which: 'read' | 'all', audience = RESOURCE) =>
-  new SignJWT({ scope: SCOPES[which].join(' '), grant_id: grants[which], client_id: CLIENT })
+  new SignJWT({ scope: SCOPES[which].join(' '), grant_id: grants[which], client_id: CLIENTS[which] })
     .setProtectedHeader({ alg: 'ES256', kid: key.kid, typ: 'at+jwt' })
     .setIssuer(ISSUER)
     .setAudience(audience)
@@ -56,8 +58,8 @@ beforeAll(async () => {
   app = createApp({ ...opts, flags: new StaticFlags(undefined, { 'mcp.enabled': true, 'mcp.write.enabled': true, 'mcp.money.propose': true, 'p2p.enabled': true }) });
   off = createApp({ ...opts, identity: app.services.identity, flags: new StaticFlags(undefined, { 'mcp.enabled': false }) });
   readOnly = createApp({ ...opts, identity: app.services.identity, flags: new StaticFlags(undefined, { 'mcp.enabled': true, 'mcp.write.enabled': false, 'mcp.money.propose': false }) });
-  await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Trip Planner', '{}', now())`, [CLIENT]);
-  for (const k of ['read', 'all'] as const) await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [grants[k], CLIENT, member, SCOPES[k]]);
+  for (const c of Object.values(CLIENTS)) await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Trip Planner', '{}', now())`, [c]);
+  for (const k of ['read', 'all'] as const) await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [grants[k], CLIENTS[k], member, SCOPES[k]]);
 }, 60_000);
 afterAll(async () => db.close());
 

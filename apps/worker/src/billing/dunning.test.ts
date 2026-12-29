@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { BillingError, BillingSimulator, NotifyError, NotifySimulator, type NotifyPort } from '@zuz/ports';
+import { BillingError, BillingSimulator, NotifyError, NotifySimulator, type BillingEvent, type NotifyPort } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
 import { sha256Url } from '@zuz/api/crypto/hash';
 import { MAX_TRIES, NoticeGate } from '@zuz/api/notify/gate';
@@ -400,5 +400,164 @@ describe('T-2160: a call the provider has no more to do for is done (REQ-BIL-002
     const cancel = vi.spyOn(billing, 'cancel').mockRejectedValueOnce(refusal());
     await expect(dunning.onBillingEvent(await parse(paid(other.sub)), t0)).rejects.toMatchObject({ code: 'INVALID_STATE' });
     cancel.mockRestore();
+  });
+});
+
+/** A failed or paid event of a named invoice; `at` is the provider's time, in seconds from t0. Either may be left out. */
+const invoiceEvent = (type: 'invoice.paid' | 'invoice.payment_failed', sub: string, eventId: string, invoiceId?: string, at?: number): BillingEvent => {
+  const base = { eventId, subscriptionId: sub, ...(invoiceId === undefined ? {} : { invoiceId }), ...(at === undefined ? {} : { occurredAt: new Date(t0.getTime() + at * 1000).toISOString() }) };
+  return type === 'invoice.paid' ? { ...base, type, amount: money(4_900n, 'USD') } : { ...base, type, attempt: 1 };
+};
+
+describe('T-2220: a paid invoice counts once (REQ-BIL-002, REQ-BIL-003)', () => {
+  const counted = async (membershipId: string) =>
+    (await db.query<{ n: number }>(`select count(*)::int as n from billing.entitlement_consumption where membership_id = $1 and key = 'invoice.paid'`, [membershipId])).rows[0]!.n;
+
+  it('TST-BIL-002 one invoice paid under two event ids, in either order and each repeated, is one count', async () => {
+    for (const order of [['a', 'b', 'a', 'b'], ['b', 'a', 'b', 'a']]) {
+      const { m, sub } = await activeMembership();
+      for (const which of order) {
+        const r = await dunning.onBillingEvent(invoiceEvent('invoice.paid', sub, `evt_${m.id}_${which}`, `in_${m.id}`, 0), t0);
+        expect(r.paidInvoices).toBe(1);
+      }
+      expect(await counted(m.id)).toBe(1);
+    }
+  });
+
+  it('TST-BIL-002 a further event of a paid invoice is recorded and changes nothing: no restore, no call to the provider, no notice', async () => {
+    const { m, sub } = await activeMembership();
+    await dunning.onBillingEvent(invoiceEvent('invoice.paid', sub, `evt_${m.id}_paid`, `in_${m.id}_a`), t0);
+    for (const n of [1, 2, 3]) await dunning.onBillingEvent(invoiceEvent('invoice.payment_failed', sub, `evt_${m.id}_f${n}`, `in_${m.id}_b`), t0);
+    const told = notify.sent.length;
+    const resume = vi.spyOn(billing, 'resume');
+    await dunning.onBillingEvent(invoiceEvent('invoice.paid', sub, `evt_${m.id}_succeeded`, `in_${m.id}_a`), t0);
+    expect(resume).not.toHaveBeenCalled();
+    resume.mockRestore();
+    expect(notify.sent).toHaveLength(told);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'paused', dunningAttempts: 3 });
+    expect((await db.query(`select 1 from ops.inbound_event where event_id = $1`, [`dunning:evt_${m.id}_succeeded`])).rowCount).toBe(1);
+  });
+
+  it('TST-BIL-003 a term of ten ends at the tenth invoice, with one notice, however many events each invoice has', async () => {
+    const { m, sub } = await activeMembership();
+    const pay = async (i: number) => {
+      for (const which of ['paid', 'succeeded']) await dunning.onBillingEvent(invoiceEvent('invoice.paid', sub, `evt_${m.id}_${i}_${which}`, `in_${m.id}_${i}`, i), t0);
+    };
+    const completions = () => notify.sent.filter((n) => n.template === 'billing.term_complete' && n.to === tokenOf(m.funderPartyId));
+    for (let i = 1; i <= 9; i++) await pay(i);
+    expect((await billing.get(sub)).cancelAt).toBeUndefined();
+    expect(completions()).toHaveLength(0);
+    await pay(10);
+    expect(await counted(m.id)).toBe(10);
+    expect((await billing.get(sub)).cancelAt).toBeTruthy();
+    expect(completions()).toHaveLength(1);
+  });
+
+  it('an event with no invoice id counts by its own id', async () => {
+    const { m, sub } = await activeMembership();
+    for (const id of ['one', 'two', 'one']) await dunning.onBillingEvent(invoiceEvent('invoice.paid', sub, `evt_${m.id}_${id}`), t0);
+    expect(await counted(m.id)).toBe(2);
+  });
+});
+
+describe('T-2220: only the payment that settles the last failure restores a membership (REQ-BIL-002)', () => {
+  async function scene() {
+    const { m, sub } = await activeMembership();
+    const apply = (type: 'invoice.paid' | 'invoice.payment_failed', id: string, invoice?: string, at?: number) =>
+      dunning.onBillingEvent(invoiceEvent(type, sub, `evt_${m.id}_${id}`, invoice === undefined ? undefined : `in_${m.id}_${invoice}`, at), t0);
+    return {
+      m,
+      sub,
+      fail: (id: string, invoice?: string, at?: number) => apply('invoice.payment_failed', id, invoice, at),
+      pay: (id: string, invoice?: string, at?: number) => apply('invoice.paid', id, invoice, at),
+      state: () => memberships.get(m.id),
+    };
+  }
+
+  it('TST-BIL-002 A fails, B fails, A is paid: past due with the same count; B is paid: active with the count at 0', async () => {
+    const s = await scene();
+    await s.fail('f1', 'a', 1);
+    await s.fail('f2', 'b', 2);
+    expect(await s.pay('p1', 'a', 3)).toMatchObject({ status: 'past_due', attempt: 2, paidInvoices: 1 });
+    expect(await s.state()).toMatchObject({ status: 'past_due', dunningAttempts: 2 });
+    // Another membership's later failure has no part in this one's.
+    const other = await scene();
+    await other.fail('f1', 'c', 100);
+    await s.pay('p2', 'b', 4);
+    expect(await s.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+
+  it('TST-BIL-002 with collection paused, the older invoice\'s payment leaves it paused and the last failed one\'s resumes it', async () => {
+    const s = await scene();
+    await s.fail('f1', 'a', 1);
+    await s.fail('f2', 'b', 2);
+    await s.fail('f3', 'b', 3);
+    const resume = vi.spyOn(billing, 'resume');
+    await s.pay('p1', 'a', 4);
+    expect(resume).not.toHaveBeenCalled();
+    resume.mockRestore();
+    expect((await billing.get(s.sub)).status).toBe('paused');
+    expect(await s.state()).toMatchObject({ status: 'paused', dunningAttempts: 3 });
+    await s.pay('p2', 'b', 5);
+    expect((await billing.get(s.sub)).status).toBe('active');
+    expect(await s.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+
+  it('TST-BIL-002 the payment of a newer invoice restores', async () => {
+    const s = await scene();
+    await s.fail('f1', 'a', 1);
+    await s.pay('p1', 'b', 2);
+    expect(await s.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+
+  it('TST-BIL-002 an invoice is as old as the first event applied of it, this payment included', async () => {
+    const again = await scene();
+    await again.fail('f1', 'a', 1);
+    await again.fail('f2', 'b', 2);
+    await again.fail('f3', 'a', 3);
+    await again.pay('p1', 'b', 4);
+    expect(await again.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+    const unseen = await scene();
+    await unseen.fail('f1', 'b', 10);
+    await unseen.pay('p1', 'a', 5);
+    expect(await unseen.state()).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+  });
+
+  it('TST-BIL-002 the payment of the last failed invoice restores, whatever time the provider gives it', async () => {
+    const s = await scene();
+    await s.fail('f1', 'a', 10);
+    await s.pay('p1', 'a', 5);
+    expect(await s.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+
+  it('a payment or a last failure with no invoice id or no time is applied as any payment', async () => {
+    const earlier = async (play: (s: Awaited<ReturnType<typeof scene>>) => Promise<unknown>) => {
+      const s = await scene();
+      await s.fail('f1', 'a', 1);
+      await s.fail('f2', 'b', 10);
+      await play(s);
+      expect(await s.state()).toMatchObject({ status: 'active', dunningAttempts: 0 });
+    };
+    // The paid invoice is dated by an earlier failure; the payment itself has no time, or no id.
+    await earlier((s) => s.pay('p1', 'a'));
+    await earlier((s) => s.pay('p1', undefined, 5));
+    // The last failure has no id, or is of an invoice with no time.
+    await earlier(async (s) => {
+      await s.fail('f3', undefined, 11);
+      await s.pay('p1', 'a', 12);
+    });
+    await earlier(async (s) => {
+      await s.fail('f3', 'c');
+      await s.pay('p1', 'a', 12);
+    });
+  });
+
+  it('a third failure of a subscription the provider has paused already tells the funder of the pause', async () => {
+    const s = await scene();
+    await s.fail('f1', 'a', 1);
+    await s.fail('f2', 'a', 2);
+    await billing.pause(s.sub, `paused-already-${s.m.id}`);
+    await s.fail('f3', 'a', 3);
+    expect(notify.sent.filter((n) => n.template === 'billing.paused' && n.to === tokenOf(s.m.funderPartyId))).toHaveLength(1);
   });
 });

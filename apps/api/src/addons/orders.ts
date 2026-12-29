@@ -13,6 +13,8 @@
 // Selling follows the flag of the item's provider (T-1830): a new order, and the charge of one still `created`. An order that is paid is answered,
 // finished and refunded whatever the flag. A charge is reversed only while the member's account is not closed (T-1832): otherwise the order stays
 // `failed` and one case is opened. A paid eSIM order is fulfilled by the worker (apps/worker/src/addons/fulfil.ts).
+// A new order is never made at a higher price than the one it was asked at (T-2225): `expectedPrice`, or without it the price read at the start of
+// the request. It is compared there and again in the transaction that uses the credit and writes the order; higher is QUOTE_EXPIRED, with nothing kept.
 import { DomainError, money, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
@@ -109,6 +111,11 @@ const isShort = (e: unknown): e is DomainError => e instanceof DomainError && e.
 const isConflict = (e: unknown): boolean => e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT';
 const notEnough = (extra?: Record<string, unknown>): DomainError => new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the wallet for this purchase', extra);
 const chargeKey = (orderId: string): string => `addon:${orderId}:charge`;
+const priceNow = (price: Money): DomainError => new DomainError('QUOTE_EXPIRED', 'The price changed; nothing was charged', { price: price.minor.toString(), currency: price.currency });
+const isDearer = (e: unknown): boolean => e instanceof DomainError && e.code === 'QUOTE_EXPIRED';
+const notDearer = (price: Money, asked: Money): void => {
+  if (price.minor > asked.minor) throw priceNow(price);
+};
 
 export class AddonOrderService {
   private readonly db: Database;
@@ -141,7 +148,7 @@ export class AddonOrderService {
   }
 
   /** createAddonOrder: prices from the catalogue, credit from entitlements, then charge. Idempotent by key. */
-  async create(input: { idempotencyKey: string; memberPartyId: string; membership?: MembershipRef | undefined; sku: string; quantity?: number; disclosuresAcknowledged?: boolean }, now: Date): Promise<AddonOrder> {
+  async create(input: { idempotencyKey: string; memberPartyId: string; membership?: MembershipRef | undefined; sku: string; quantity?: number; disclosuresAcknowledged?: boolean; expectedPrice?: Money | undefined }, now: Date): Promise<AddonOrder> {
     const quantity = parseQuantity(input.quantity);
     const existing = await this.byKey(input.idempotencyKey);
     // An order the key already made but that never got its charge (a crash between the row and the charge) is charged on the replay.
@@ -151,13 +158,20 @@ export class AddonOrderService {
     if (!(await addonOnSale(this.flags, item))) throw new DomainError('FEATURE_OFF', 'This add-on is not enabled');
     if (item.kind === 'esim' && quantity > 1) throw new DomainError('VALIDATION_FAILED', 'One eSIM per order');
     if (item.kind === 'insurance' && !input.disclosuresAcknowledged) throw new DomainError('VALIDATION_FAILED', 'Insurance disclosures must be acknowledged before payment (REQ-INSR-001)');
+    const expected = input.expectedPrice;
+    if (expected && (expected.minor < 0n || expected.currency !== item.price.currency)) throw new DomainError('VALIDATION_FAILED', `expectedPrice must be zero or more, in ${item.price.currency}`);
+    // The price this order was asked at.
+    let asked: Money;
     // Funds are checked on what the member would pay after credit, before the credit is spent and before an order row exists:
     // a refusal leaves nothing behind and a retry with the same key starts clean.
     try {
-      await this.assertFunds(input.memberPartyId, (await this.credit.quote(input.membership, item, quantity, now)).price);
+      const { price } = await this.credit.quote(input.membership, item, quantity, now);
+      asked = expected ?? price;
+      notDearer(price, asked);
+      await this.assertFunds(input.memberPartyId, price);
     } catch (e) {
       // The same key, asked twice at once, may have made and charged its order since: that order is the answer.
-      const twin = isShort(e) ? await this.byKey(input.idempotencyKey) : undefined;
+      const twin = isShort(e) || isDearer(e) ? await this.byKey(input.idempotencyKey) : undefined;
       if (twin) return this.answer(this.sameRequest(twin, input.memberPartyId, input.sku, quantity), now);
       throw e;
     }
@@ -167,6 +181,7 @@ export class AddonOrderService {
       // The credit's use and the order's row are one transaction (T-2173): an order that is not written uses no credit, and a credit used names its order.
       await this.db.transaction(async (tx) => {
         const q = await this.credit.apply(input.membership, item, quantity, id, now, tx);
+        notDearer(q.price, asked);
         await tx.query(
           `insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, quantity, state, cost_minor, price_minor, list_price_minor, credit_minor, currency, created_at, updated_at, market)
            values ($1, $2, $3, $4, $5, $6, $7, 'created', $8, $9, $10, $11, $12, $13, $13, $14)`,
@@ -179,9 +194,12 @@ export class AddonOrderService {
       // A transaction that committed but whose reply was lost leaves a real order under this attempt's id, its credit with it: carry on to the charge.
       if (!(await this.get(id))) {
         // A racing create with this key may have taken the credit or the key after our reads: the key's order is the answer.
-        const raced = (e instanceof DomainError && e.code === 'LIMIT_EXCEEDED') || isPgError(e, PG.UNIQUE_VIOLATION);
+        const taken = e instanceof DomainError && e.code === 'LIMIT_EXCEEDED';
+        const raced = taken || isDearer(e) || isPgError(e, PG.UNIQUE_VIOLATION);
         const winner = raced ? await this.byKey(input.idempotencyKey) : undefined;
         if (winner) return this.answer(this.sameRequest(winner, input.memberPartyId, input.sku, quantity), now);
+        // The credit went to another order between this write's quote and its use of it: the same answer, at the price now.
+        if (taken) throw priceNow((await this.credit.quote(input.membership, item, quantity, now)).price);
         throw e;
       }
     }

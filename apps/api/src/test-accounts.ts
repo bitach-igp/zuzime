@@ -1,6 +1,11 @@
 // Test support (T-1890): a session is issued only to a party that has an account, so a test that makes its people by hand signs them up first.
-import { randomInt } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
+import { Secret } from '@zuz/domain';
 import type { IdentityRepository } from './auth/repository.ts';
+import { createPiiCipher } from './crypto/pii.ts';
+
+/** Throwaway personal-data keys, for a test whose app says `preview`, `staging` or `prod` and so takes them from its caller (T-2182). */
+export const testPii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
 
 /**
  * Gives `partyId` an active account with `roles` and a phone of its own, unless it has an account already (which is left as it is), and

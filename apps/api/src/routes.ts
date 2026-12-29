@@ -105,6 +105,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/accounts/{id}/auto-reload', operationId: 'setAutoReload' },
   { method: 'POST', path: '/loads', operationId: 'createLoad' },
   { method: 'GET', path: '/loads/{id}', operationId: 'getLoad' },
+  { method: 'GET', path: '/pay/{token}', operationId: 'viewPaymentPage', public: true },
   { method: 'POST', path: '/transfers', operationId: 'createTransfer' },
   { method: 'POST', path: '/transfers/preview', operationId: 'previewTransfer' },
   { method: 'POST', path: '/p2p/recipients/resolve', operationId: 'resolveRecipient' },
@@ -173,6 +174,15 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/institutions/{id}/members/{memberId}/per-diem', operationId: 'openMemberPerDiem' },
   { method: 'POST', path: '/institutions/{id}/members/{memberId}/funder-link', operationId: 'sendMemberFunderLink' },
   { method: 'POST', path: '/institutions/{id}/members/{memberId}/funder-link/cancel', operationId: 'cancelMemberFunderLink' },
+  { method: 'GET', path: '/institutions/{id}/join-requests', operationId: 'listJoinRequests' },
+  { method: 'POST', path: '/institutions/{id}/join-requests', operationId: 'createJoinRequest' },
+  { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/link', operationId: 'renewJoinLink' },
+  { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/refuse', operationId: 'refuseJoinRequest' },
+  { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/approve', operationId: 'approveJoinRequest' },
+  { method: 'POST', path: '/join/open', operationId: 'openJoinLink', public: true },
+  { method: 'POST', path: '/join/code', operationId: 'startJoinCode', public: true },
+  { method: 'POST', path: '/join/code/verify', operationId: 'verifyJoinCode', public: true },
+  { method: 'POST', path: '/join/submit', operationId: 'submitJoin', public: true },
   { method: 'GET', path: '/institutions/{id}/statement', operationId: 'getInstitutionStatement' },
   { method: 'GET', path: '/institutions/{id}/statement/export', operationId: 'exportInstitutionStatement' },
   { method: 'GET', path: '/institutions/{id}/team', operationId: 'getInstitutionTeam' },
@@ -329,6 +339,14 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/admin/addon-orders/{id}/resolution', operationId: 'proposeAdminAddonResolution' },
   { method: 'POST', path: '/admin/addon-orders/{id}/resolution/approve', operationId: 'approveAdminAddonResolution' },
   { method: 'POST', path: '/admin/addon-orders/{id}/resolution/reject', operationId: 'rejectAdminAddonResolution' },
+  { method: 'GET', path: '/admin/closure-refunds/{id}', operationId: 'getAdminClosureRefund' },
+  { method: 'POST', path: '/admin/closure-refunds/{id}/resolution', operationId: 'proposeAdminClosureRefundResolution' },
+  { method: 'POST', path: '/admin/closure-refunds/{id}/resolution/approve', operationId: 'approveAdminClosureRefundResolution' },
+  { method: 'POST', path: '/admin/closure-refunds/{id}/resolution/reject', operationId: 'rejectAdminClosureRefundResolution' },
+  { method: 'GET', path: '/admin/payouts/held', operationId: 'listAdminHeldPayouts' },
+  { method: 'POST', path: '/admin/payouts/{id}/end-proposals', operationId: 'proposeAdminPayoutEnd' },
+  { method: 'POST', path: '/admin/payouts/{id}/end-proposals/approve', operationId: 'approveAdminPayoutEnd' },
+  { method: 'POST', path: '/admin/payouts/{id}/end-proposals/reject', operationId: 'rejectAdminPayoutEnd' },
   { method: 'GET', path: '/admin/plans', operationId: 'listAdminPlans' },
   { method: 'POST', path: '/admin/plans', operationId: 'proposeAdminPlanVersion' },
   { method: 'POST', path: '/admin/plans/{code}/versions/{version}/approve', operationId: 'approveAdminPlanVersion' },
@@ -340,7 +358,16 @@ export const ROUTES: readonly Route[] = [
 
 export type HandlerTable = Partial<Record<string, Handler>>;
 
-/** Matches a method + path to a route and its path params. */
+/** A path segment's text, or nothing when its percent escapes do not decode (T-2182). */
+function decodeSegment(segment: string): string | undefined {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Matches a method + path to a route and its path params. A path with a malformed percent escape in a parameter matches none. */
 export function match(method: string, pathname: string): { route: Route; params: Record<string, string> } | undefined {
   for (const route of ROUTES) {
     if (route.method !== method) continue;
@@ -349,7 +376,11 @@ export function match(method: string, pathname: string): { route: Route; params:
     const m = re.exec(pathname);
     if (!m) continue;
     const params: Record<string, string> = {};
-    names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1]!)));
+    for (const [i, n] of names.entries()) {
+      const value = decodeSegment(m[i + 1]!);
+      if (value === undefined) return undefined;
+      params[n] = value;
+    }
     return { route, params };
   }
   return undefined;

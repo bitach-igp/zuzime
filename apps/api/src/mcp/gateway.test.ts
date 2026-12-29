@@ -28,6 +28,8 @@ import type { ToolContext } from './tools/registry.ts';
 const RESOURCE = 'https://api.zuz.example/mcp';
 const AS = 'https://auth.zuz.example';
 const CLIENT = 'https://assistant.example/.well-known/oauth-client';
+/** The rate-limit grant's assistant: a member has one active grant for each (T-2251). */
+const RL_CLIENT = 'https://rate-limit.example/oauth-client';
 let db: TestDatabase;
 let key: { privateKey: CryptoKey; publicKey: CryptoKey };
 let gateway: McpGateway;
@@ -47,6 +49,14 @@ const tokenFor = async (scopes: readonly string[], opts: { audience?: string; gr
     .setIssuedAt(Math.floor(now.getTime() / 1000) - 10)
     .setExpirationTime(Math.floor(now.getTime() / 1000) + 3600)
     .sign(key.privateKey);
+
+/** One more active grant of the member's, to an assistant of its own; answers that assistant's id. */
+async function grantOfOwnAssistant(id: string, scopes: readonly string[]): Promise<string> {
+  const clientId = `https://assistant.example/${id}`;
+  await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [clientId]);
+  await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [id, clientId, member, [...scopes]]);
+  return clientId;
+}
 
 function toolContext(at: Date): ToolContext {
   return {
@@ -77,7 +87,7 @@ beforeAll(async () => {
   const repo = new InMemoryIdentityRepository();
   intents = new IntentService(db, new TransferService(db), new StepUpService(new AuthSimulator(), repo, { now: () => now }), { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) }, cards: { forParty: async () => [{ id: uuidv7(), type: 'virtual', status: 'frozen', last4: '0001', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }, lockedByFunder: [], tokens: [] }], setStatus: () => Promise.reject(new Error('approval is not exercised here')), updateControls: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags());
   gateway = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, toolContext);
-  await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [CLIENT]);
+  for (const c of [CLIENT, RL_CLIENT]) await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [c]);
   await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [grantId, CLIENT, member, ['balances:read', 'transactions:read', 'card:status:read', 'esim:read', 'card:freeze', 'limits:propose', 'p2p:propose', 'load:propose']]);
   await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ('grant_rl'::text::uuid, $1, $2, $3, 'active', now())`, [CLIENT, member, ['balances:read']]).catch(() => undefined);
 }, 60_000);
@@ -87,8 +97,8 @@ agentGatewayContract('api /mcp', () => gateway, {
   tokenFor: async (scopes, opts) => {
     if (opts?.grantId === 'grant_rl') {
       const g = '00000000-0000-7000-8000-00000000ab12';
-      await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now()) on conflict do nothing`, [g, CLIENT, member, [...scopes]]);
-      return tokenFor(scopes, { grantId: g });
+      await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now()) on conflict do nothing`, [g, RL_CLIENT, member, [...scopes]]);
+      return tokenFor(scopes, { grantId: g, client: RL_CLIENT });
     }
     return tokenFor(scopes, opts?.audience ? { audience: opts.audience } : {});
   },
@@ -111,11 +121,11 @@ describe('/mcp specifics', () => {
 
   it('a token whose scopes exceed the grant is trimmed to the grant; a token for another subject is refused (TST-AGT-002)', async () => {
     const g2 = uuidv7();
-    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [g2, CLIENT, member, ['balances:read']]);
-    const over = await tokenFor(['balances:read', 'p2p:propose'], { grantId: g2 });
+    const client = await grantOfOwnAssistant(g2, ['balances:read']);
+    const over = await tokenFor(['balances:read', 'p2p:propose'], { grantId: g2, client });
     const r = await gateway.call(`Bearer ${over}`, { name: 'propose_p2p', arguments: { toPartyId: uuidv7(), amount: { minor: '100', currency: 'ILS' } } }, { now });
     expect(r.status).toBe(403);
-    const wrongSub = await tokenFor(['balances:read'], { grantId: g2, sub: uuidv7() });
+    const wrongSub = await tokenFor(['balances:read'], { grantId: g2, client, sub: uuidv7() });
     expect((await gateway.call(`Bearer ${wrongSub}`, { name: 'get_balances', arguments: {} }, { now })).status).toBe(401);
   });
 
@@ -164,10 +174,30 @@ describe('/mcp specifics', () => {
     expect(await answer()).toMatchObject({ status: 200, body: { data: { id: cardId, status: 'active', last4: '7391' } } });
   });
 
+  it('a proposal whose grant ended after the token check answers as every AGENT_NOT_ALLOWED does, and the call is recorded (TST-AGT-006, TST-AGT-008, T-2252)', async () => {
+    const g = uuidv7();
+    const client = await grantOfOwnAssistant(g, ['p2p:propose']);
+    const ending = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, (at) => {
+      const ctx = toolContext(at);
+      return {
+        ...ctx,
+        proposeIntent: async (...a) => {
+          await db.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1`, [g, at]);
+          return ctx.proposeIntent(...a);
+        },
+      };
+    });
+    const token = await tokenFor(['p2p:propose'], { grantId: g, client });
+    const r = await ending.call(`Bearer ${token}`, { name: 'propose_p2p', arguments: { toPartyId: uuidv7(), amount: { minor: '100', currency: 'ILS' } } }, { now });
+    expect(r).toMatchObject({ status: 403, body: { error: 'insufficient_scope', scope: 'p2p:propose' } });
+    expect((await db.query('select tool, status from agent.call where grant_id = $1', [g])).rows).toEqual([{ tool: 'propose_p2p', status: 403 }]);
+    expect((await db.query('select 1 from agent.pending_intent where grant_id = $1', [g])).rows).toEqual([]);
+  });
+
   it('revoking the grant makes the next call 401 (TST-AGT-008)', async () => {
     const g = uuidv7();
-    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [g, CLIENT, member, ['balances:read']]);
-    const token = await tokenFor(['balances:read'], { grantId: g });
+    const client = await grantOfOwnAssistant(g, ['balances:read']);
+    const token = await tokenFor(['balances:read'], { grantId: g, client });
     expect((await gateway.call(`Bearer ${token}`, { name: 'get_balances', arguments: {} }, { now })).status).toBe(200);
     await db.query(`update agent.grant set status = 'revoked', revoked_at = now() where id = $1`, [g]);
     expect((await gateway.call(`Bearer ${token}`, { name: 'get_balances', arguments: {} }, { now: new Date(now.getTime() + 1000) })).status).toBe(401);

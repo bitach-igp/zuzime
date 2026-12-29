@@ -4,11 +4,12 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { DomainError, Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type NotifyPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { makeRequest } from '../test-http.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { PG_WAIT_MS, roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
@@ -17,9 +18,12 @@ import { AuditService } from '../audit/service.ts';
 import { McpTokenValidator } from '../mcp/auth.ts';
 import { codeHash, ConsentService } from '../oauth/consent.ts';
 import { TokenEndpoint } from '../oauth/token.ts';
+import { credentialIdHint } from '../admin/staff-passkeys.ts';
+import { AuthEventDelivery } from './auth-events.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
+import { pushTokenHandlers } from './push-token.ts';
 import { RecoveryService } from './recovery.ts';
 import type { IdentityRepository, SocialFlowInput } from './repository.ts';
 import { TokenService, generateSigningKey } from './tokens.ts';
@@ -900,6 +904,217 @@ run('T-2151 session ends and push tokens on real Postgres (TST-AUTH-007, TST-AUT
       expect([await w.live(), await w.push()]).toEqual([0, undefined]);
     });
   }
+
+  // T-2242: a stored push token that cannot be opened stops nothing, and ending or recovering still clears it.
+  describe('T-2242 beside a stored push token that cannot be read (TST-AUTH-003, TST-AUTH-007, TST-NOT-001)', () => {
+    const GOOD = 'ExponentPushToken[good]';
+    const LOST = 'ExponentPushToken[lost]';
+    const NEW = 'ExponentPushToken[new]';
+    const WARNING = JSON.stringify({ level: 'warn', event: 'push_token_unreadable' });
+    /** The statement a clear stops behind; a registration writes another one for its own row. */
+    const CLEARED = 'update identity.device set push_token_sealed = null';
+
+    /**
+     * A member with a passkey and a session on `keeper`, which holds a good token, and on `other`, whose stored token was sealed for another
+     * column and so does not open. Both sides are the app's own services; `holder` stops behind `marker` once armed.
+     */
+    async function household(marker: string) {
+      const barrier = holdAfter(marker);
+      const clock = fixedClock();
+      const host = new SimulatorHost(clock as AdvanceableClock);
+      freshSimulatorIds([host]);
+      const key = await generateSigningKey();
+      const names = roundNames('t2242', 'holder', 'waiter');
+      const instance = (db: Database) => createApp({ db, registry: host.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, {}), pii, identity: new PostgresIdentityRepository(db, pii) }).services;
+      const holder = instance(side(names.holder, barrier.after));
+      const waiter = instance(side(names.waiter));
+      const plain = instance(app);
+      const phone = `+97250${randomInt(1_000_000, 9_999_999)}`;
+      const otpSession = async (purpose: 'register' | 'recovery'): Promise<string> => {
+        const { otpId } = await plain.otp.start({ phone, locale: 'en' });
+        return (await plain.otp.verify({ otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+      };
+      const [keeper, other] = [`keeper-${randomUUID()}`, `other-${randomUUID()}`];
+      const [keeperKey, otherKey] = [new SimPasskeyDevice(), new SimPasskeyDevice()];
+      const signUp = { otpSessionToken: await otpSession('register'), deviceId: keeper, deviceName: 'keeper' };
+      const first = await plain.passkeys.register(signUp);
+      const keeperPair = (await plain.passkeys.register({ ...signUp, response: await keeperKey.register(first.options!) })).tokens!;
+      const keeperPrincipal = await plain.tokens.verifyAccess(keeperPair.accessToken);
+      const adding = { principal: keeperPrincipal, deviceId: other, deviceName: 'other' };
+      const step = await plain.passkeys.register(adding);
+      await plain.passkeys.register({ ...adding, response: await otherKey.register(step.options!) });
+      /** A passkey sign-in on `deviceId`, on the plain side. */
+      const signIn = async (passkey: SimPasskeyDevice, deviceId: string) => {
+        const s = await plain.passkeys.authenticate({ deviceId });
+        return (await plain.passkeys.authenticate({ deviceId, response: await passkey.authenticate(s.options!) })).tokens!;
+      };
+      const otherPair = await signIn(otherKey, other);
+      const otherPrincipal = await plain.tokens.verifyAccess(otherPair.accessToken);
+      const { partyId } = keeperPrincipal;
+      const hint = credentialIdHint((await plain.identity.listPasskeys(partyId)).find((p) => p.deviceId === other)!.credentialId);
+
+      await plain.identity.setPushToken(partyId, keeper, GOOD);
+      const unreadable = pii.seal(LOST, 'identity.otp_session.phone');
+      expect((await admin.query('update identity.device set push_token_sealed = $3 where party_id = $1 and device_id = $2', [partyId, other, unreadable])).rowCount).toBe(1);
+      /** The stored bytes of a device's token, or null. */
+      const stored = async (deviceId: string) => {
+        const r = await admin.query<{ push_token_sealed: Uint8Array | null }>('select push_token_sealed from identity.device where party_id = $1 and device_id = $2', [partyId, deviceId]);
+        return r.rows[0]!.push_token_sealed;
+      };
+      /** The outbox delivery, over this member's events only. */
+      const outbox = () => {
+        const own = (text: string) => text.replaceAll('from ops.auth_event e', `from (select * from ops.auth_event where party_id = '${partyId}') e`);
+        const db: Database = { query: (t, p) => app.query(own(t), p), transaction: (fn) => app.transaction(fn) };
+        return new AuthEventDelivery({ db, identity: plain.identity, notify: () => host.simulators.notify, clock, metrics: { put: () => undefined } }).run();
+      };
+      /** The templates of the pushes sent to a token. */
+      const told = (token: string) => host.simulators.notify.sent.filter((n) => n.to === token).map((n) => n.template);
+      /** The registration of `NEW` by the session on `other`. */
+      const register = (s: typeof plain) => () => pushTokenHandlers(s.identity)['registerPushToken']!(makeRequest({ method: 'POST', path: '/me/push-token', principal: otherPrincipal, body: { pushToken: NEW }, now: clock.now() }));
+      /** Nothing a line may hold. */
+      const private_ = [GOOD, LOST, NEW, partyId, keeper, other, phone, Buffer.from(unreadable).toString('hex'), Buffer.from(unreadable).toString('base64')];
+
+      /** Starts `x` on the holding side, waits until it is behind the marker, starts `y` and waits until it queues behind it in `like`; then both run out. */
+      async function race<A, B>(x: () => Promise<A>, y: () => Promise<B>, like: string) {
+        barrier.arm();
+        const a = x();
+        a.catch(() => undefined);
+        let b: Promise<B> | undefined;
+        try {
+          await Promise.race([barrier.entered, a]);
+          b = y();
+          b.catch(() => undefined);
+          await waitForLockWait(admin, { like: `%${like}%`, waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+        } finally {
+          barrier.release();
+        }
+        return Promise.allSettled([a, b!]);
+      }
+
+      return { holder, waiter, plain, clock, partyId, keeper, other, keeperKey, keeperPrincipal, otherPair, hint, unreadable, stored, signIn, outbox, told, register, private_, otpSession, race };
+    }
+    type Household = Awaited<ReturnType<typeof household>>;
+
+    /** Runs `fn`, and answers the lines it warned with; none holds a token, a device, a person or the stored value. */
+    async function warnings(w: Household, fn: () => Promise<unknown>): Promise<string[]> {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        await fn();
+        const lines = warn.mock.calls.map((call) => call.map(String).join(' '));
+        for (const line of lines) for (const value of w.private_) expect(line).not.toContain(value);
+        return lines;
+      } finally {
+        warn.mockRestore();
+      }
+    }
+
+    /** The options of a recovery and the authenticator's answer to them, on `s`; the returned call completes it. */
+    async function recovery(w: Household, s: Household['plain']) {
+      const input = { otpSessionToken: await w.otpSession('recovery'), deviceId: `recovering-${randomUUID()}`, deviceName: 'new' };
+      const step = await s.recovery.recover(input);
+      const response = await new SimPasskeyDevice().register(step.options!);
+      return () => s.recovery.recover({ ...input, response });
+    }
+
+    it('the list of the devices answers that one with no push token, keeps the other one and warns once', async () => {
+      const w = await household(CLEARED);
+      const lines = await warnings(w, async () => {
+        const devices = await w.plain.identity.listDevices(w.partyId);
+        expect(Object.fromEntries(devices.map((d) => [d.deviceId, d.pushToken]))).toEqual({ [w.keeper]: GOOD, [w.other]: undefined });
+      });
+      expect(lines).toEqual([WARNING]);
+      expect((await w.plain.memberDevices.list(w.keeperPrincipal, w.clock.now())).map((d) => d.deviceId).sort()).toEqual([w.keeper, w.other].sort());
+      expect(await w.stored(w.other)).toEqual(w.unreadable);
+    });
+
+    it('a first sign-in on a new device goes through, and the good device is told', async () => {
+      const w = await household(CLEARED);
+      const lines = await warnings(w, async () => {
+        await w.signIn(w.keeperKey, `fresh-${randomUUID()}`);
+        await w.outbox();
+      });
+      expect(lines).toContain(WARNING);
+      expect(w.told(GOOD)).toContain('security.new_device_sign_in');
+    });
+
+    it('a sign-out goes through and the value is gone; the good token stays', async () => {
+      const w = await household(CLEARED);
+      await warnings(w, () => w.plain.tokens.signOut(w.otherPair.refreshToken));
+      await expect(w.plain.tokens.verifyAccess(w.otherPair.accessToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      expect(await w.stored(w.other)).toBeNull();
+      expect(await w.stored(w.keeper)).not.toBeNull();
+    });
+
+    it('signing the device out goes through and the value is gone; the good token stays', async () => {
+      const w = await household(CLEARED);
+      await warnings(w, () => w.plain.memberDevices.signOut(w.keeperPrincipal, w.other, w.clock.now()));
+      await expect(w.plain.tokens.verifyAccess(w.otherPair.accessToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      expect(await w.stored(w.other)).toBeNull();
+      expect(await w.stored(w.keeper)).not.toBeNull();
+    });
+
+    it("removing the device's passkey goes through, the value is gone and the good device is told", async () => {
+      const w = await household(CLEARED);
+      const lines = await warnings(w, async () => {
+        await w.plain.memberPasskeys.remove(w.keeperPrincipal, w.hint, w.clock.now());
+        expect(await w.stored(w.other)).toBeNull();
+        await w.outbox();
+      });
+      expect(lines).toContain(WARNING);
+      expect(w.told(GOOD)).toContain('security.passkey_removed');
+      expect(w.told(LOST)).toEqual([]);
+      expect(await w.stored(w.keeper)).not.toBeNull();
+    });
+
+    it('a recovery goes through, clears every token and tells the good device', async () => {
+      const w = await household(CLEARED);
+      const complete = await recovery(w, w.plain);
+      const lines = await warnings(w, complete);
+      expect(lines).toContain(WARNING);
+      expect(w.told(GOOD).filter((t) => t === 'security.account_recovered')).toHaveLength(1);
+      expect(w.told(LOST)).toEqual([]);
+      expect([await w.stored(w.other), await w.stored(w.keeper)]).toEqual([null, null]);
+    });
+
+    it('clearing it only if it is a given one leaves it as it is and answers that nothing was cleared', async () => {
+      const w = await household(CLEARED);
+      const lines = await warnings(w, async () => {
+        expect(await w.plain.identity.clearPushTokenIf(w.partyId, w.other, LOST)).toBe(false);
+      });
+      expect(lines).toEqual([WARNING]);
+      expect(await w.stored(w.other)).toEqual(w.unreadable);
+    });
+
+    const CLEARS: Record<string, (w: Household, s: Household['plain']) => Promise<() => Promise<unknown>>> = {
+      'a sign-out': async (w, s) => () => s.tokens.signOut(w.otherPair.refreshToken),
+      'signing the device out': async (w, s) => () => s.memberDevices.signOut(w.keeperPrincipal, w.other, w.clock.now()),
+      "removing the device's passkey": async (w, s) => () => s.memberPasskeys.remove(w.keeperPrincipal, w.hint, w.clock.now()),
+      'a recovery': (w, s) => recovery(w, s),
+    };
+
+    it.each(Object.keys(CLEARS))('%s first, then a registration: it waits and answers 401; the value is gone', async (name) => {
+      const w = await household(CLEARED);
+      const clear = await CLEARS[name]!(w, w.holder);
+      await warnings(w, async () => {
+        const out = await w.race(clear, w.register(w.waiter), USER_SHARE);
+        expect(out).toMatchObject([done, { status: 'fulfilled', value: { status: 401 } }]);
+      });
+      expect(await w.stored(w.other)).toBeNull();
+    });
+
+    it.each(Object.keys(CLEARS))('a registration first, then %s: it waits for the registration and clears what it wrote', async (name) => {
+      const w = await household(OWN_TOKEN_SET);
+      const clear = await CLEARS[name]!(w, w.waiter);
+      await warnings(w, async () => {
+        const out = await w.race(w.register(w.holder), clear, USER_LOCK);
+        expect(out).toMatchObject([{ status: 'fulfilled', value: { status: 204 } }, done]);
+      });
+      expect(await w.stored(w.other)).toBeNull();
+      // The two that tell the device itself find the token that was just written.
+      if (name === 'a recovery') expect([w.told(NEW), w.told(GOOD)]).toEqual([['security.account_recovered'], ['security.account_recovered']]);
+      if (name === "removing the device's passkey") expect(w.told(NEW)).toEqual(['security.passkey_removed']);
+    });
+  });
 
   /** Two members with a row on one install id, the lower party id's inserted last, so the order of the rows and of the ids differ. */
   async function shared(holding: boolean) {

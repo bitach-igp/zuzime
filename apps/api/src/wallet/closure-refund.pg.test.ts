@@ -514,4 +514,72 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     expect(await m.status()).toBe(approved && how === 'paid' ? 'closed' : 'active');
     await m.neverBelowZero();
   });
+
+  // T-2230: a second Close read the refund as unmarked before the mark was made. It writes its call down under the refund's row, where an approval
+  // reads it.
+  it.each([
+    ['call', 'paid'],
+    ['call', 'not_paid'],
+    ['approval', 'paid'],
+    ['approval', 'not_paid'],
+  ] as const)("a call's record and finance's approval at once, the %s first (%s): one of them wins and the money leaves once", async (first, how) => {
+    const m = await closing();
+    const l = await m.load(80_000n);
+    const { funding } = host.simulators;
+    const names = roundNames('t2230', 'call', 'approval');
+    const before = park('before', REFUND_ROW);
+    const recorded = park('after', REFUND_ROW);
+    const decided = park('after', REFUND_LOCK);
+    let answerNow!: () => void;
+    const answerable = new Promise<void>((r) => (answerNow = r));
+    let askedNow!: () => void;
+    const providerAsked = new Promise<void>((r) => (askedNow = r));
+    const second: Partial<FundingPort> = {
+      refund: async (input, key) => {
+        askedNow();
+        await answerable;
+        return funding.refund(input, key);
+      },
+    };
+    let b: Promise<ClosureView> | undefined;
+    const port: Partial<FundingPort> = {
+      refund: async () => {
+        b = m.close(side(appDb, names.call, before, ...(first === 'call' ? [recorded] : [])), second);
+        await reached(before, Promise.race([b, providerAsked]), "the second took the refund's row");
+        throw new FundingError('UNSUPPORTED_METHOD', 'no refunds here');
+      },
+    };
+    let a: Promise<string> | undefined;
+    try {
+      expect((await m.close(appDb, port)).state).toBe('refunding');
+      const id = (await seed.services.transfers.byKey(l.key))!.id;
+      const p = await finance(appDb).propose(id, how === 'paid' ? PAID_BY_HAND : { outcome: how }, `t2230-${rnd()}`, staff(), NOW);
+      const approve = () => outcome(finance(side(appDb, names.approval, ...(first === 'approval' ? [decided] : []))).approve(id, p.id, staff(), NOW));
+      if (first === 'call') {
+        before.release();
+        await reached(recorded, b!, 'the call was written down');
+        a = approve();
+        await waitForLockWait(owner, { ...ON_REFUND, waiter: names.approval, holder: names.call });
+        recorded.release();
+      } else {
+        a = approve();
+        await reached(decided, a, 'the approval had the refund');
+        before.release();
+        await waitForLockWait(owner, { ...ON_REFUND, waiter: names.call, holder: names.approval });
+        decided.release();
+      }
+      expect(await a).toBe(first === 'call' ? 'IDEMPOTENCY_CONFLICT' : 'approved');
+    } finally {
+      for (const x of [before, recorded, decided]) x.release();
+      answerNow();
+      await Promise.allSettled([a, b]);
+    }
+    await b;
+    const byProvider = first === 'call' || how === 'not_paid';
+    expect(asked(l.vendor)).toBe(byProvider ? 1 : 0);
+    expect(await m.refund(l.key)).toEqual(first === 'call' || how === 'paid' ? PAID : { state: 'failed', journals: ['hold', 'hold:reversal'] });
+    expect(await m.refund(`${l.key}:2`)).toEqual(first === 'approval' && how === 'not_paid' ? PAID : { state: undefined, journals: [] });
+    expect(await m.purse()).toEqual([0n, 0n]);
+    await m.neverBelowZero();
+  });
 });

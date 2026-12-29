@@ -4,12 +4,13 @@
 // idempotency key) is sent ONCE more. A cancelled ceremony or a second refusal says so in neutral words and sends nothing else. A page loaded
 // with `?error=STEP_UP_REQUIRED` (a plain form post that was redirected) offers the ceremony so the next submit goes through. A one-shot answer
 // (header `x-zuz-one-shot`, the invite code of T-1496) is handed to the page as an event and never reloaded, redirected or stored. A send with
-// no answer, a 5xx, or an error answer with no `detail` or `code` says that the outcome is not known (T-2109).
+// no answer, a 5xx, or an error answer with no `detail` or `code` says that the outcome is not known (T-2109). A 5xx that the action marked
+// shows its own words about that (T-2212).
 import { useEffect, useState } from 'react';
 import { passkeyStepUp } from '../src/auth/passkey.ts';
 import { isInviteCodeShown, ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from '../src/ui/one-shot.ts';
 import { dropKeptNotes } from './ops/[caseId]/KeepNote.tsx';
-import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER, STEP_UP_UNKNOWN_COPY } from '../src/ui/step-up-copy.ts';
+import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER, STEP_UP_UNKNOWN_COPY, UNKNOWN_WORDS_HEADER } from '../src/ui/step-up-copy.ts';
 
 const asksForStepUp = async (res: Response): Promise<boolean> => {
   if (res.status !== 401) return false;
@@ -64,8 +65,9 @@ export function StepUpPrompt() {
           }
           if (res.redirected) return window.location.assign(res.url);
           if (res.ok) return window.location.reload();
-          // A 5xx leaves the outcome unknown whatever its body says.
-          const problem = (res.status >= 500 ? {} : await res.json().catch(() => ({}))) as { code?: string; detail?: string };
+          // A 5xx leaves the outcome unknown whatever its body says, so its body is read only when the action marked its words.
+          const unread = res.status >= 500 && !res.headers.get(UNKNOWN_WORDS_HEADER);
+          const problem = (unread ? {} : await res.json().catch(() => ({}))) as { code?: string; detail?: string };
           setMessage(problem.detail || problem.code || STEP_UP_UNKNOWN_COPY);
         } catch {
           setMessage(STEP_UP_UNKNOWN_COPY);

@@ -103,7 +103,7 @@ export class EntitlementService {
     return { allowed: true, remaining: limit - BigInt(next.rows[0]!.used), limit, unit: t.unit, ...resets(t, at, m) };
   }
 
-  /** Hands one consumption back, once: a negative row under `returnKey`, and only when that row was inserted, `used` goes down (never below 0). A key never consumed, or a return row's own key, is a no-op. Idempotent per `returnKey`: callers use one fixed return key per consumed key. */
+  /** Hands one consumption back, once: a negative row under `returnKey`, and only when that row was inserted, `used` goes down (never below 0). A key never consumed, or a return row's own key, is a no-op. Idempotent per `returnKey`: a caller names one fixed return key per event that hands it back. */
   async giveBack(consumedKey: string, returnKey: string, db?: SqlClient): Promise<void> {
     const run = async (c: SqlClient): Promise<void> => {
       const row = await c.query<{ membership_id: string; key: string; amount: string; period_start: string }>('select membership_id, key, amount::text as amount, period_start::text as period_start from billing.entitlement_consumption where idempotency_key = $1', [consumedKey]);
@@ -115,6 +115,25 @@ export class EntitlementService {
     };
     if (db) return run(db);
     return this.db.transaction(run);
+  }
+
+  /**
+   * Counts a consumption that was handed back (T-2261), once per `againKey`: `amount`, by default what was consumed, in the period it was
+   * first counted in. Only when a row is under one of `returnKeys`, so what was never handed back is not counted twice. It never refuses, on
+   * limit or membership status: it records money that has already moved. It runs on the caller's transaction.
+   */
+  async countAgain(consumedKey: string, returnKeys: readonly string[], againKey: string, db: SqlClient, amount?: bigint): Promise<void> {
+    const row = await db.query<{ membership_id: string; key: string; amount: string; period_start: string }>(
+      `select membership_id, key, amount::text as amount, period_start::text as period_start from billing.entitlement_consumption
+        where idempotency_key = $1 and exists (select 1 from billing.entitlement_consumption where idempotency_key = any($2::text[]))`,
+      [consumedKey, returnKeys],
+    );
+    const r = row.rows[0];
+    if (!r) return;
+    const counted = (amount ?? BigInt(r.amount)).toString();
+    const ins = await db.query('insert into billing.entitlement_consumption (idempotency_key, membership_id, key, amount, period_start) values ($1, $2, $3, $4, $5) on conflict (idempotency_key) do nothing returning 1', [againKey, r.membership_id, r.key, counted, r.period_start]);
+    if (ins.rowCount === 0) return;
+    await db.query('update billing.entitlement_usage set used = used + $4, updated_at = now() where membership_id = $1 and key = $2 and period_start = $3', [r.membership_id, r.key, r.period_start, counted]);
   }
 
   /** Every entitlement of the plan with what is left, for /me/capabilities. */

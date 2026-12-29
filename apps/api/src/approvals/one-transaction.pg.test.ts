@@ -150,6 +150,15 @@ run('T-1894 an approval and its effect on two real connections', () => {
   let day = Date.now() + randomInt(1, 36_500) * 86_400_000;
   const now = (days = 0): Date => new Date(day + days * 86_400_000);
   const proposeFlag = async (value: boolean, days = 0): Promise<string> => (await services(app).flags.propose(FLAG, value, person('admin'), 'T-1990', now(days))).id;
+  /** A second open request for the change `first` asks for, as a proposal on another day leaves one: its subject, and its proposer's approval. */
+  const secondRequest = async (first: string, days: number): Promise<string> => {
+    const { approvals } = services(app);
+    const { subject, payload } = (await approvals.get(first))!;
+    const by = person('admin');
+    const { id } = await approvals.request({ kind: 'flag_flip', subject: `${subject.slice(0, -10)}${now(days).toISOString().slice(0, 10)}`, scope: 'platform', requestedBy: by, payload }, now(days));
+    await approvals.decide(id, by, 'approve', now(days), { expectedKind: 'flag_flip' });
+    return id;
+  };
   const flagAudits = (requests: string[]) => count(`audit.entry where action = 'flag.flip' and payload->>'approvalId' = any($1::text[])`, [requests]);
   const flagRow = async () => (await owner.query<{ value: boolean; approval_id: string }>('select value, approval_id from ops.flag_state where key = $1', [FLAG])).rows;
 
@@ -317,7 +326,8 @@ run('T-1894 an approval and its effect on two real connections', () => {
       day += 30 * 86_400_000;
       if (from === 'changed before') await services(app).flags.approve(await proposeFlag(true), person('admin'), now());
       const to = from !== 'changed before';
-      const [first, second] = [await proposeFlag(to, 1), await proposeFlag(to, 2)];
+      const first = await proposeFlag(to, 1);
+      const second = await secondRequest(first, 2);
       expect(second).not.toBe(first);
       const [a, b] = await race('insert into ops.flag_state', FLAG_LOCK, (s) => s.flags.approve(first, person('admin'), now(3)), (s) => s.flags.approve(second, person('admin'), now(3)));
       expect(a.status).toBe('fulfilled');

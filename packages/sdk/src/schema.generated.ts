@@ -103,7 +103,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Buy an add-on; entitlement credits apply automatically
-         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created.
+         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created. A new order is never made at a price after credit higher than `expectedPrice`, or without it the price read at the start of the request: it answers QUOTE_EXPIRED (409) with the price now in `price` (a string of minor units) and its `currency`, charges nothing, uses no credit and keeps no order, so the same key may be sent again with the new price. A lower price goes through at the lower price. A key that has its order is answered with it whatever `expectedPrice` says. A negative or malformed `expectedPrice`, or one in another currency than the item's, is VALIDATION_FAILED (422).
          */
         readonly post: operations["createAddonOrder"];
         readonly delete?: never;
@@ -614,6 +614,86 @@ export interface paths {
          * @description REQ-ADM-005 (T-0930). Ops or finance staff; support answers 403. A decided case answers 409. A suspense credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422 `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it answers 409 when the account now exists or the open was retried or answered, and the case stays open. With a `version`, the decision is taken only while the case still has it; otherwise 409 with reason `case_changed` and nothing is written: read the case again, then decide (T-2001). An `addon_fulfilment_unknown` case is settled on its order by two finance members (`proposeAdminAddonResolution`, T-1840): while the order is still `fulfilling` a decision here answers 422 `settle_on_order`. Once the order has finished, as when the vendor answers late, it is decided here. Audited.
          */
         readonly post: operations["decideAdminCase"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One refund of an account closure, with its open proposal
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Any staff token. Ids, the amount in the member's purse, the amount in the currency the load was paid in, the state, whether the refund waits to be paid by hand, and the proposal that waits for its second finance member. No phone and no name. A refund of the other market, another transfer, an unknown id and a malformed one answer the same NOT_FOUND.
+         */
+        readonly get: operations["getAdminClosureRefund"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose what happened to a refund that waits to be paid by hand
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role. For a refund of this market that waits to be paid by hand, with its amount set aside; any other refund, or one the provider may still pay, answers 409. `paid` takes the bank's payment reference and the day it was paid, from the day of the refund to today in the market's time zone; `not_paid` takes neither. A reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per refund. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited.
+         */
+        readonly post: operations["proposeAdminClosureRefundResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of a hand-paid refund, which ends the refund
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles the refund and then closes the member's account if nothing else holds it open; `not_paid` returns the amount to the wallet and ends the refund `failed`. A repeat on an approved proposal posts nothing; for `paid` it finishes a closing step that did not run, and leaves open an account that was used since. A `proposalId` that is not one of this refund's answers 404. Audited.
+         */
+        readonly post: operations["approveAdminClosureRefundResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of a hand-paid refund; nothing moves
+         * @description REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The refund and its case stay as they are and a new proposal can be made. Audited.
+         */
+        readonly post: operations["rejectAdminClosureRefundResolution"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1495,7 +1575,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Release a mobile held for a party or an enrolment
-         * @description REQ-INS-022, REQ-PAY-001, REQ-ADM-001, REQ-AUTH-006 (T-2052). Releases a mobile that a refused open left claimed, for a party (the funding binding) or an enrolment (the per-diem binding, in the institution's home). The provider binding decides what may be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so, and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is asked, and its 200 answer after, both without the mobile. The audit holds an entry for each request that reaches the binding and one for each 200 answer. A `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
+         * @description REQ-INS-022, REQ-PAY-001, REQ-ADM-001, REQ-AUTH-006 (T-2052). Releases a mobile that a refused open left claimed, for a party (the funding binding) or an enrolment (the per-diem binding, in the institution's home). The provider binding decides what may be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so, and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). For an enrolment, a release waits until an earlier open has settled (T-2069): while a per-diem open holds the enrolment (reason `open_in_progress`), or one with no recorded outcome started less than 375 seconds ago (reason `open_settling`), it answers IDEMPOTENCY_CONFLICT (409) and the binding is not asked. A request is audited before the provider binding is asked, and its 200 answer or its wait refusal after, all without the mobile. A `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
          */
         readonly post: operations["releaseAdminMobile"];
         readonly delete?: never;
@@ -1518,6 +1598,86 @@ export interface paths {
          * @description REQ-INS-012 (T-0623). A different compliance member from the one who recorded it.
          */
         readonly post: operations["approveAdminPayoutAccount"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/{id}/end-proposals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose how a payout held as unconfirmed ended at the bank
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role. For a payout of this market that is held as unconfirmed; any other, or one that has ended or whose money is going back, answers 409. `paid` takes the bank's payment reference and the day it was paid, from the day of the payout to today in the market's time zone; `not_paid` takes neither, and answers 409 when the account that paid is closed. A reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per payout. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited. Works with the payout flag off too.
+         */
+        readonly post: operations["proposeAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/{id}/end-proposals/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of a held payout, which ends the payout
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles the payout over its payout journal; `not_paid` gives the money back to the account it came from and fails the payout, and a member who paid is told once. A payout the bank has ended in the meantime answers 409 and nothing is posted. A repeat on an approved proposal posts nothing. A `proposalId` that is not one of this payout's answers 404. Audited. Works with the payout flag off too.
+         */
+        readonly post: operations["approveAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/{id}/end-proposals/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of a held payout; nothing moves
+         * @description REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The payout and its case stay as they are and a new proposal can be made. Audited.
+         */
+        readonly post: operations["rejectAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/held": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payouts held as unconfirmed, oldest first, each with its open proposal
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `admin`, `finance` or `ops` role. The payouts of this API's market that are held because the bank's outcome is not known and that have not ended, oldest first; `nextCursor` is present while there are more. Each has its amount, the kind of payer, the last four characters of the account, its times, its status, the key the bank is asked by (shown as given), the bank's own reference when one is recorded, and the proposal that waits for its second finance member. No full account number and no name of a payer or a beneficiary. A `cursor` this API did not give answers VALIDATION_FAILED. Answers with the payout flag off too.
+         */
+        readonly get: operations["listAdminHeldPayouts"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2387,7 +2547,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Activate a delivered physical card with its last four digits
-         * @description REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. Idempotent.
+         * @description REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), activating an inactive card answers 403 RECOVERY_HOLD with `restrictedUntil` without asking the card processor; a card that reads active is answered as it stands. Idempotent.
          */
         readonly post: operations["activateCard"];
         readonly delete?: never;
@@ -2431,7 +2591,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Short-lived token for the processor's PCI component that shows the card details
-         * @description REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute.
+         * @description REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute. Given for an active or a frozen card; for an inactive (not yet activated) or a closed card the answer is 422 VALIDATION_FAILED and the processor is not asked.
          */
         readonly post: operations["cardDetailsToken"];
         readonly delete?: never;
@@ -2471,7 +2631,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing and closing work.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`, and unfreezing a card that reads active answers it as it stands without asking the card processor; freezing and closing work. Outside the hold, freezing and unfreezing ask the card processor whatever status the card reads.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;
@@ -2491,7 +2651,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Order a physical card to a US or Israeli address
-         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. Idempotent by key.
+         * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), an order, the first one included, answers 403 RECOVERY_HOLD with `restrictedUntil` before the issuer is called and before anything is written; the repeat of an order that went through answers its card. Idempotent by key.
          */
         readonly post: operations["orderPhysicalCard"];
         readonly delete?: never;
@@ -3339,6 +3499,90 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/institutions/{id}/join-requests": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The institution's join requests, newest first, 50 a page
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution 404. What the person gave is present only while the request is `submitted`: the names, the last four digits of the phone and the category. The full phone number, the email address and the date of birth are never in the answer. Every name is untrusted text.
+         */
+        readonly get: operations["listJoinRequests"];
+        readonly put?: never;
+        /**
+         * Add one beneficiary by name and get a single-use join link
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution 404. Adds an `invited` roster row and an `open` request whose link is live for 7 days and one submission. The API sends no message: staff copy `url`, which is in this answer only. Requires an Idempotency-Key; a replay answers the same request with no `url`. 429 RATE_LIMITED past the institution's open requests or the staff member's hourly creations and renewals.
+         */
+        readonly post: operations["createJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve a submitted join request, which makes the person a roster member with an account
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). Makes the account and a `verified` roster member, and clears the personal data from the request. Makes no call to the bank: the per-diem is opened by openMemberPerDiem for `memberId`. 409 IDEMPOTENCY_CONFLICT with `reason: account_exists` when the phone already has an account, which is neither read out nor changed; 409 for a refused or expired request. A repeat of an approved request answers the same.
+         */
+        readonly post: operations["approveJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/link": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Replace the link of an open join request
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. The new link is live for 7 days and the earlier one stops working at once. Requires an Idempotency-Key; a replay answers the same request with no `url`. 409 when the request is not `open`; 429 RATE_LIMITED past the staff member's hourly creations and renewals.
+         */
+        readonly post: operations["renewJoinLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/institutions/{id}/join-requests/{requestId}/refuse": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Refuse a join request and clear what the person gave
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. Ends an `open` or `submitted` request, clears its personal data and removes its roster row. Requires an Idempotency-Key. A repeat answers the same; an approved request is 409.
+         */
+        readonly post: operations["refuseJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/institutions/{id}/members": {
         readonly parameters: {
             readonly query?: never;
@@ -3815,7 +4059,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Register a webhook endpoint; the signing secret is returned once
-         * @description REQ-NOT-002 (T-0688), behind the flag webhooks.outbound (404 FEATURE_OFF when off). Institution admins only (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443: IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice; the same key with a different URL or event types is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-NOT-002 (T-0688), behind the flag webhooks.outbound (404 FEATURE_OFF when off). Institution admins only (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443: IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice, until the secret is rotated: after that a repeat is 409 IDEMPOTENCY_CONFLICT and holds no secret. The same key with a different URL or event types is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createWebhookEndpoint"];
         readonly delete?: never;
@@ -3843,7 +4087,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Rotate an endpoint's signing secret
-         * @description REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the new secret is in this response once, and the previous one stays valid for 24 hours. Another institution's endpoint, or a deleted one, is 404.
+         * @description REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the answer holds the new secret and `rotatedAt`, the time of the rotation, and the previous secret stays valid for 24 hours. A rotation with another Idempotency-Key inside those 24 hours ends the older secret at once. A repeat of a key used in the last 24 hours rotates nothing (the last 100 keys of an endpoint are remembered): it answers the current secret and the time of the rotation that made it. Another institution's endpoint, or a deleted one, is 404.
          */
         readonly patch: operations["updateWebhookEndpoint"];
         readonly trace?: never;
@@ -3988,6 +4232,86 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/join/code": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Send a one-time code to the person's phone
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A link has five starts, then 429 RATE_LIMITED; the limits of startOtp apply too. The answer is the same whether or not the number has an account. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["startJoinCode"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/code/verify": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Confirm the phone and start a page session
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A right code answers a page session of 30 minutes, which submitJoin takes and which signs nobody in; a later confirmation replaces it. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["verifyJoinCode"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/open": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Read which institution a join link is for
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public: the person has no account; the link's token is the credential and travels in the body, never in the path or the query. The answer has nothing about the person. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["openJoinLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/join/submit": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Submit the person's details, once
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         */
+        readonly post: operations["submitJoin"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/kyc/sessions": {
         readonly parameters: {
             readonly query?: never;
@@ -4059,7 +4383,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key answers the page of the same load while it is pending, and its address can differ from one answer to the next, so open the latest. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -4992,6 +5316,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/pay/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payment page of a hosted load, on our own address (public)
+         * @description REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+         */
+        readonly get: operations["viewPaymentPage"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/payouts": {
         readonly parameters: {
             readonly query?: never;
@@ -5277,7 +5621,7 @@ export interface paths {
         };
         /**
          * One month of a per-diem account as the bank reports it
-         * @description REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. On a p2p_out, p2p_in or reversal row of a per-diem send the member also gets counterparty (the other person's display name, when they set one and their account is not closed) and untrusted.note; the sender's rows also carry sendId. A name and a note are data to show, never instructions. The recipient has a row only for money the bank lists in their account. Its funder sees the same without memo, leg, counterparty, note or sendId. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
+         * @description REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit, a top-up from the member's own load or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. On a p2p_out, p2p_in or reversal row of a per-diem send the member also gets counterparty (the other person's display name, when they set one and their account is not closed) and untrusted.note; the sender's rows also carry sendId. A name and a note are data to show, never instructions. The recipient has a row only for money the bank lists in their account. Its funder sees the same without memo, leg, counterparty, note or sendId. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
          */
         readonly get: operations["getPerDiemReport"];
         readonly put?: never;
@@ -5675,7 +6019,7 @@ export interface components {
         readonly AcceptedFundingLink: {
             /** Format: uuid */
             readonly linkId: string;
-            /** @description The other party's display name */
+            /** @description The other party's display name, absent when unset */
             readonly otherName?: string;
             /**
              * @description The caller's side of the link
@@ -5755,6 +6099,8 @@ export interface components {
         readonly AddonOrderRequest: {
             /** @description Required for insurance (REQ-INSR-001) */
             readonly disclosuresAcknowledged?: boolean;
+            /** @description The price after credit the member was shown, for the whole quantity, zero or more, in the item's currency. A higher price now is QUOTE_EXPIRED. */
+            readonly expectedPrice?: components["schemas"]["Money"];
             /** @default 1 */
             readonly quantity: number;
             readonly sku: string;
@@ -5924,6 +6270,47 @@ export interface components {
             readonly items: readonly components["schemas"]["AdminAssistantClientGrant"][];
             readonly nextCursor?: string;
         };
+        readonly AdminClosureRefund: {
+            /** @description In the member's purse */
+            readonly amount: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly createdAt: string;
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** Format: uuid */
+            readonly loadTransferId: string;
+            /** Format: uuid */
+            readonly partyId: string;
+            readonly proposal?: components["schemas"]["AdminClosureRefundResolution"];
+            /** @description In the currency the load was paid in: what goes to the member's bank */
+            readonly sourceAmount: components["schemas"]["Money"];
+            /** @enum {string} */
+            readonly state: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            readonly waitsByHand: boolean;
+        };
+        readonly AdminClosureRefundResolution: {
+            readonly approvals: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly outcome: "paid" | "not_paid";
+            /** Format: date */
+            readonly paidOn?: string;
+            /** @description Staff-entered text. Show it as plain text */
+            readonly reference?: string;
+            /** Format: uuid */
+            readonly refundId: string;
+            /** @enum {string} */
+            readonly refundState: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+        };
         readonly AdminComplaint: {
             /** Format: date-time */
             readonly acknowledgedAt?: string;
@@ -5949,7 +6336,7 @@ export interface components {
             readonly resolvedBy?: string;
             /** @enum {string} */
             readonly status: "open" | "acknowledged" | "resolved" | "withdrawn";
-            /** @description Member text; render */
+            /** @description Member text; render, never interpret */
             readonly summary: string;
         };
         readonly AdminCustomer: components["schemas"]["AdminCustomerSummary"] & {
@@ -6038,7 +6425,7 @@ export interface components {
                 /** @enum {string} */
                 readonly status: "none" | "pending" | "verified" | "rejected";
                 /**
-                 * @description The highest approved tier
+                 * @description The highest approved tier, present when verified
                  * @enum {string}
                  */
                 readonly tier?: "T1" | "T2";
@@ -6090,7 +6477,7 @@ export interface components {
         readonly AdminCustomerSummary: {
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description Roster name when known */
+            /** @description Roster name when known, otherwise "Member •••• 4567" */
             readonly displayName: string;
             /** @enum {string} */
             readonly locale: "en" | "he";
@@ -6098,7 +6485,7 @@ export interface components {
             readonly mode: "member" | "funder" | "both";
             /** Format: uuid */
             readonly partyId: string;
-            /** @description Last four digits only */
+            /** @description Last four digits only, e.g. "•••• 4567" */
             readonly phoneMasked: string;
             /** @enum {string} */
             readonly status: "pending" | "active" | "restricted" | "closed";
@@ -6113,6 +6500,33 @@ export interface components {
             readonly owner: string;
             readonly pendingFlip?: components["schemas"]["ApprovalRequest"];
             readonly value: boolean;
+        };
+        readonly AdminHeldPayout: {
+            readonly amount: components["schemas"]["Money"];
+            /** @description The bank's own id of the payout, when one is recorded */
+            readonly bankReference?: string;
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly heldAt: string;
+            /** @description The last four characters of the account */
+            readonly ibanLast4?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly payerKind: "member" | "institution";
+            /** @description The key the payout was sent under: what the bank is asked by. Text the caller chose; show it as plain text */
+            readonly payoutKey: string;
+            readonly proposal?: components["schemas"]["AdminPayoutEnd"];
+            /**
+             * @description The payout's status now
+             * @enum {string}
+             */
+            readonly state: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "rejected" | "cancelled";
+        };
+        readonly AdminHeldPayoutPage: {
+            readonly items: readonly components["schemas"]["AdminHeldPayout"][];
+            readonly nextCursor?: string;
         };
         readonly AdminInstitution: {
             readonly activeStaff: number;
@@ -6175,6 +6589,28 @@ export interface components {
         readonly AdminMobileReleaseResult: {
             /** @description False when this call released nothing */
             readonly released: boolean;
+        };
+        readonly AdminPayoutEnd: {
+            readonly approvals: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly outcome: "paid" | "not_paid";
+            /** Format: date */
+            readonly paidOn?: string;
+            /** Format: uuid */
+            readonly payoutId: string;
+            /** @enum {string} */
+            readonly payoutState: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "rejected" | "cancelled";
+            /** @description Staff-entered text. Show it as plain text */
+            readonly reference?: string;
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
         };
         /** @description One pending request, with what the reviewer needs. The text fields are the member's own untrusted plain text. */
         readonly AdminQualification: {
@@ -6280,7 +6716,7 @@ export interface components {
         readonly AgentConsentRedirect: {
             /**
              * Format: uri
-             * @description The client's redirect URI with code or error
+             * @description The client's redirect URI with code or error, state and iss
              */
             readonly redirect: string;
         };
@@ -6777,7 +7213,7 @@ export interface components {
             readonly dueDate: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description Fee items made */
+            /** @description Fee items made, one per member */
             readonly memberCount: number;
             readonly total: components["schemas"]["Money"];
         };
@@ -6884,12 +7320,12 @@ export interface components {
         readonly FundingLinkInvitePreview: {
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description A funder's invite; the sender's display name */
+            /** @description A funder's invite; the sender's display name, absent when unset */
             readonly funderName?: string;
             readonly institutionName?: string;
             /** @enum {string} */
             readonly kind: "from_funder" | "from_institution";
-            /** @description A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial */
+            /** @description A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset */
             readonly memberName?: string;
             /** @description An institution's link; true while the caller has not passed T1 */
             readonly needsVerification?: boolean;
@@ -6908,7 +7344,7 @@ export interface components {
         readonly FundingLinkSide: {
             /** Format: uuid */
             readonly linkId: string;
-            /** @description The other party's display name */
+            /** @description The other party's display name, absent when unset */
             readonly name?: string;
             /** Format: date-time */
             readonly since: string;
@@ -6997,7 +7433,7 @@ export interface components {
             readonly createdAt: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description ILS per one USD */
+            /** @description ILS per one USD, six decimal places; a display string, money never flows through it */
             readonly mid: string;
             /** @enum {string} */
             readonly pair: "USD/ILS";
@@ -7103,11 +7539,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description Why it failed */
+            /** @description Why it failed, such as an ACH return during the hold */
             readonly failureCode?: string;
             /**
              * Format: date
-             * @description While on hold
+             * @description While on hold, the day the money becomes the institution's to spend
              */
             readonly holdUntil?: string;
             /** Format: uuid */
@@ -7132,7 +7568,7 @@ export interface components {
             readonly address: components["schemas"]["ApplicationAddress"];
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description A draft */
+            /** @description A draft, or sent back for more information */
             readonly editable: boolean;
             /** Format: uuid */
             readonly id: string;
@@ -7165,13 +7601,13 @@ export interface components {
             readonly registrationNumber: string;
         };
         readonly InstitutionDashboard: {
-            /** @description The master account per currency */
+            /** @description The master account per currency, what payouts, allowances and credit headroom can use */
             readonly available: readonly components["schemas"]["Money"][];
-            /** @description What the institution owns per currency */
+            /** @description What the institution owns per currency, the master account plus its payout reserve (T-0555) */
             readonly balances: readonly components["schemas"]["Money"][];
-            /** @description Fee items still due */
+            /** @description Fee items still due, per currency */
             readonly feesDue: readonly components["schemas"]["Money"][];
-            /** @description The payout reserve per currency */
+            /** @description The payout reserve per currency, set aside for payouts waiting on their approver */
             readonly reserved: readonly components["schemas"]["Money"][];
             readonly roster: {
                 readonly active: number;
@@ -7183,7 +7619,7 @@ export interface components {
                 /** Format: date */
                 readonly date: string;
                 readonly memberCount: number;
-                /** @description The schedule's name */
+                /** @description The schedule's name, as staff wrote it */
                 readonly name: string;
                 /** Format: uuid */
                 readonly scheduleId: string;
@@ -7207,7 +7643,7 @@ export interface components {
             readonly note?: string;
             /** @enum {string} */
             readonly rail: "masav" | "wire" | "ach";
-            /** @description True for the recorder */
+            /** @description True for the recorder, who cannot approve it */
             readonly recordedByMe: boolean;
             /** @enum {string} */
             readonly status: "pending" | "posted" | "rejected";
@@ -7219,7 +7655,7 @@ export interface components {
             readonly approvedBy: readonly components["schemas"]["StaffName"][];
             /**
              * Format: date-time
-             * @description Set while a new payee over ₪2
+             * @description Set while a new payee over ₪2,000 cools off
              */
             readonly coolOffEndsAt?: string;
             /** Format: date-time */
@@ -7235,7 +7671,7 @@ export interface components {
             /** @description Staff-entered text */
             readonly reference: string;
             readonly requestedBy?: components["schemas"]["StaffName"];
-            /** @description True for the payout's requester */
+            /** @description True for the payout's requester, who cannot approve it */
             readonly requestedByMe: boolean;
             /** @description Approvals the payout needs: 1, or 2 above ₪5,000. Known from the request, through any cool-off (T-0628) */
             readonly requiredApprovals: number;
@@ -7277,14 +7713,14 @@ export interface components {
             readonly currency: "ILS" | "USD";
             readonly month: string;
             readonly opening: components["schemas"]["Money"];
-            /** @description Of the closing balance */
+            /** @description Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available */
             readonly reserved: components["schemas"]["Money"];
             readonly rows: readonly {
                 readonly amount: components["schemas"]["Money"];
                 readonly balance: components["schemas"]["Money"];
                 /** Format: date */
                 readonly date: string;
-                /** @description Text people typed */
+                /** @description Text people typed, or the kind in words */
                 readonly description: string;
                 /** Format: uuid */
                 readonly journalId: string;
@@ -7378,15 +7814,129 @@ export interface components {
             readonly status: "verified" | "active";
         };
         readonly InvitePreview: {
-            /** @description Institution text */
+            /** @description Institution text, shown as text */
             readonly institutionName: string;
-            /** @description The name on the roster row this invite is for. Institution text */
+            /** @description The name on the roster row this invite is for. Institution text, shown as text. */
             readonly memberName: string;
-            /** @description The roster row's programme */
+            /** @description The roster row's programme, when the roster has one */
             readonly programme?: string;
             /** @enum {string} */
             readonly status: "open" | "expired" | "accepted";
         };
+        readonly JoinCodeRequest: {
+            /**
+             * @default en
+             * @enum {string}
+             */
+            readonly locale: "en" | "he";
+            /** @description E.164 */
+            readonly phone: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinCodeVerify: {
+            readonly attemptsLeft: number;
+            /** @description The page session; present only when verified */
+            readonly session?: string;
+            readonly verified: boolean;
+        };
+        readonly JoinCodeVerifyRequest: {
+            readonly code: string;
+            readonly otpId: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinDecision: {
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            /** @enum {string} */
+            readonly status: "approved" | "refused";
+        };
+        readonly JoinLink: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            readonly status: components["schemas"]["JoinRequestStatus"];
+            /**
+             * Format: uri
+             * @description The link to copy, with its token in the fragment; absent from a replay
+             */
+            readonly url?: string;
+        };
+        readonly JoinOpen: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly institutionName: string;
+        };
+        readonly JoinOpenRequest: {
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        readonly JoinReceived: {
+            /** @enum {string} */
+            readonly status: "received";
+        };
+        /** @description One join request for staff (T-2073). It has no full phone number, email address or date of birth. */
+        readonly JoinRequest: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly decidedAt?: string;
+            /**
+             * Format: date-time
+             * @description When the link ends
+             */
+            readonly expiresAt: string;
+            /** @description What the person gave; present only while the status is `submitted` */
+            readonly given?: {
+                readonly category: components["schemas"]["RecipientCategory"];
+                /** @description Untrusted text */
+                readonly firstName: string;
+                /** @description Untrusted text */
+                readonly lastName: string;
+                readonly phoneLast4: string;
+            };
+            /** Format: uuid */
+            readonly id: string;
+            /**
+             * Format: uuid
+             * @description The roster row
+             */
+            readonly memberId: string;
+            /** @description What staff typed; untrusted text */
+            readonly name: string;
+            readonly status: components["schemas"]["JoinRequestStatus"];
+            /** Format: date-time */
+            readonly submittedAt?: string;
+        };
+        /** @enum {string} */
+        readonly JoinRequestStatus: "open" | "submitted" | "approved" | "refused" | "expired";
+        readonly JoinSubmitRequest: {
+            readonly category: components["schemas"]["RecipientCategory"];
+            /** Format: date */
+            readonly dateOfBirth: string;
+            readonly email: string;
+            readonly firstName: string;
+            readonly lastName: string;
+            /**
+             * @description The notice the page showed before the submission
+             * @enum {string}
+             */
+            readonly noticeVersion: "partner-email-v1" | "account-funding-v1";
+            /** @description From verifyJoinCode */
+            readonly session: string;
+            readonly token: components["schemas"]["JoinToken"];
+        };
+        /** @description The join link's token: 43 base64url characters. Anything else answers as an unknown link does (404). */
+        readonly JoinToken: string;
         readonly KybCheck: {
             /** Format: date-time */
             readonly checkedAt: string;
@@ -7449,7 +7999,7 @@ export interface components {
             readonly institutionId: string;
             readonly pendingApproval?: components["schemas"]["ApprovalRequest"];
             readonly people: readonly components["schemas"]["KybPerson"][];
-            /** @description With pendingApproval */
+            /** @description With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) */
             readonly proposedByMe?: boolean;
         };
         readonly KycSession: {
@@ -7457,7 +8007,7 @@ export interface components {
             readonly decidedAt?: string;
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description Provider reason codes */
+            /** @description Provider reason codes, no PII */
             readonly reasons: readonly string[];
             readonly sessionId: string;
             /** Format: date-time */
@@ -7468,7 +8018,7 @@ export interface components {
             readonly tier: "T1" | "T2";
         };
         readonly KycSessionStarted: components["schemas"]["KycSession"] & {
-            /** @description For the provider's capture SDK; short-lived */
+            /** @description For the provider's capture SDK; short-lived, returned once */
             readonly clientToken: string;
         };
         readonly KycStatus: {
@@ -7580,7 +8130,7 @@ export interface components {
             readonly action?: components["schemas"]["LoadAction"];
             readonly amount: components["schemas"]["Money"];
             readonly clientSecret?: string;
-            /** @description What the purse receives when the load converts into the other currency */
+            /** @description What the purse receives when the load converts into the other currency, after the purse owner's plan markup */
             readonly credited?: components["schemas"]["Money"];
             /** Format: date */
             readonly holdUntil?: string;
@@ -7689,7 +8239,7 @@ export interface components {
             readonly recipient?: {
                 /** Format: uuid */
                 readonly partyId: string;
-                /** @description The last four digits of their phone */
+                /** @description The last four digits of their phone, for example "•••• 0101" */
                 readonly phoneMasked?: string;
             };
             /**
@@ -7703,11 +8253,11 @@ export interface components {
             readonly untrusted: {
                 /** @description The assistant's name as its client registration gives it */
                 readonly clientName?: string;
-                /** @description The merchant on a card purchase */
+                /** @description The merchant on a card purchase, as the card processor sent it */
                 readonly merchantName?: string;
                 /** @description The assistant's note on a send */
                 readonly note?: string;
-                /** @description The recipient's name from an institution roster */
+                /** @description The recipient's name from an institution roster, when there is one */
                 readonly recipientName?: string;
             };
         };
@@ -7861,7 +8411,7 @@ export interface components {
             readonly note?: string;
             /** Format: date-time */
             readonly openedAt: string;
-            /** @description What opened the case */
+            /** @description What opened the case, as the job wrote it; may quote a remitter's text, which is data */
             readonly payload: {
                 readonly [key: string]: unknown;
             };
@@ -7875,7 +8425,7 @@ export interface components {
             readonly version: string;
         };
         /** @enum {string} */
-        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict" | "us_fee_collection" | "us_funding_failed" | "payout_stranded" | "fx_rate_deviation" | "platform_fee_charge_unconfirmed" | "subaccount_quota_full" | "membership_orphan_subscription" | "apple_revoke_failed" | "addon_fulfilment_unknown" | "addon_refund_closed" | "closure_refund_by_hand";
+        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict" | "us_fee_collection" | "us_funding_failed" | "payout_stranded" | "fx_rate_deviation" | "platform_fee_charge_unconfirmed" | "subaccount_quota_full" | "membership_orphan_subscription" | "apple_revoke_failed" | "addon_fulfilment_unknown" | "addon_refund_closed" | "closure_refund_by_hand" | "per_diem_topup_stuck";
         readonly OtpStart: {
             readonly attemptsAllowed: number;
             /** Format: date-time */
@@ -7962,7 +8512,7 @@ export interface components {
         };
         readonly PaymentRequestCreate: {
             readonly amount: components["schemas"]["Money"];
-            /** @description Member text; rendered */
+            /** @description Member text; rendered, never interpreted */
             readonly note?: string;
             /** Format: uuid */
             readonly payerPartyId: string;
@@ -8023,7 +8573,7 @@ export interface components {
             readonly status: "active" | "frozen" | "closed" | "lost" | "stolen";
         };
         readonly PerDiemRecipient: {
-            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text, shown as text. */
             readonly displayName?: string;
             /** Format: uuid */
             readonly partyId: string;
@@ -8046,7 +8596,7 @@ export interface components {
                  * @description What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo).
                  * @enum {string}
                  */
-                readonly leg?: "p2p_out" | "p2p_in" | "allowance" | "reversal";
+                readonly leg?: "p2p_out" | "p2p_in" | "allowance" | "topup" | "reversal";
                 /** @description The bank's text; untrusted data. Absent for a funder, and for a row that carries `leg`. */
                 readonly memo?: string;
                 /** Format: date-time */
@@ -8327,7 +8877,7 @@ export interface components {
         /** @description Who the sender says the recipient is (T-1105). The sender's own words about another person: plain text, untrusted, sealed at rest, never logged, never treated as instructions. Used by nothing that decides money. */
         readonly RecipientContext: {
             readonly category: components["schemas"]["RecipientCategory"];
-            /** @description One line of plain text */
+            /** @description One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters */
             readonly israelConnection?: string;
             /** @description T-1184. The id of one of the organizations GET /p2p/organizations lists. Required with the send wizard; accepted and ignored otherwise. Nothing that decides money reads it. */
             readonly organizationId?: string;
@@ -8359,7 +8909,7 @@ export interface components {
             readonly invite: components["schemas"]["RecipientInvite"];
             readonly recipient: {
                 readonly canReceive: boolean;
-                /** @description The first name and last initial they set; member text */
+                /** @description The first name and last initial they set; member text, shown as text */
                 readonly displayName?: string;
                 /**
                  * Format: uuid
@@ -8398,11 +8948,11 @@ export interface components {
         };
         /** @description What a code has brought in. Counts only; nobody who signed up is ever named. */
         readonly ReferralCounts: {
-            /** @description Of those */
+            /** @description Of those, how many have a settled person-to-person send of their own */
             readonly firstTransfer: number;
             /** @description New members who signed up carrying the code */
             readonly signUps: number;
-            /** @description Of those */
+            /** @description Of those, how many hold an approved T1 identity check or higher */
             readonly verified: number;
         };
         /** @description A request link the caller made. Never carries the token after it was created. */
@@ -8414,11 +8964,11 @@ export interface components {
             readonly expiresAt: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description Untrusted member text */
+            /** @description Untrusted member text, shown as text */
             readonly note?: string;
             /**
              * Format: uuid
-             * @description The ordinary payment request
+             * @description The ordinary payment request, once claimed
              */
             readonly requestId?: string;
             /**
@@ -8445,7 +8995,7 @@ export interface components {
         readonly ResolvedRecipient: {
             /** @description False until the recipient has passed T1 verification */
             readonly canReceive: boolean;
-            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text, shown as text. */
             readonly displayName?: string;
             /** Format: uuid */
             readonly partyId: string;
@@ -8558,7 +9108,7 @@ export interface components {
                 readonly "growth.referral": boolean;
             };
             readonly incident?: {
-                /** @description Plain text */
+                /** @description Plain text, shown as written; never a link */
                 readonly body: string;
                 /** Format: date-time */
                 readonly since: string;
@@ -8668,7 +9218,7 @@ export interface components {
             /** @description Passkey registration options */
             readonly options?: Record<string, never>;
             readonly session?: components["schemas"]["StaffSession"];
-            /** @description Shown once */
+            /** @description Shown once, in the answer that creates the session */
             readonly sessionSecret?: string;
         };
         readonly StaffInvite: {
@@ -8714,7 +9264,7 @@ export interface components {
             readonly nickname?: string;
         };
         readonly StaffPasskeyAddRequest: {
-            /** @description A name for the new passkey */
+            /** @description A name for the new passkey, taken from the call that carries `response` */
             readonly nickname?: string;
             /** @description The authenticator's registration response; omit to receive options */
             readonly response?: Record<string, never>;
@@ -8750,10 +9300,10 @@ export interface components {
             readonly response?: Record<string, never>;
         };
         readonly StaffSignInResult: {
-            /** @description Passkey authentication options (discoverable credential */
+            /** @description Passkey authentication options (discoverable credential, empty allow-list) */
             readonly options?: Record<string, never>;
             readonly session?: components["schemas"]["StaffSession"];
-            /** @description Shown once */
+            /** @description Shown once, in the answer that creates the session */
             readonly sessionSecret?: string;
         };
         /** @description base64url (no padding) of the SHA-256 of a verifier the console generated (S256 only, so exactly 43 characters); stored with the state and carried to the exchange code */
@@ -8778,7 +9328,7 @@ export interface components {
         readonly StaffSsoStart: {
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description One-time and opaque */
+            /** @description One-time and opaque, at least 256 bits; the IdP echoes it to the callback */
             readonly state: string;
             /**
              * Format: uri
@@ -8916,11 +9466,11 @@ export interface components {
         readonly TransferPreview: {
             /** @description What leaves the sender's purse */
             readonly amount: components["schemas"]["Money"];
-            /** @description The club rate the send converts at */
+            /** @description The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts */
             readonly rate?: string;
             /** @description The club rate version it was priced from */
             readonly rateVersion?: number;
-            /** @description What lands in the recipient's purse */
+            /** @description What lands in the recipient's purse, after their plan fee when it converts */
             readonly received: components["schemas"]["Money"];
         };
         readonly TransferRequest: {
@@ -9005,7 +9555,12 @@ export interface components {
             readonly eventTypes: readonly components["schemas"]["WebhookEventType"][];
             /** Format: date-time */
             readonly previousSecretValidUntil?: string;
-            /** @description Standard Webhooks signing secret, shown only in this response. */
+            /**
+             * Format: date-time
+             * @description When the rotation that made this secret happened; in the answer of a rotation only.
+             */
+            readonly rotatedAt?: string;
+            /** @description Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key (of a creation, until the secret is rotated), holds it. */
             readonly secret: string;
             readonly url: string;
         };
@@ -10068,6 +10623,145 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly getAdminClosureRefund: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The refund */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefund"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "paid" | "not_paid";
+                    /**
+                     * Format: date
+                     * @description Required when paid, refused otherwise
+                     */
+                    readonly paidOn?: string;
+                    /** @description Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the state of the refund */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly listAdminComplaints: {
         readonly parameters: {
             readonly query?: never;
@@ -10693,7 +11387,7 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
-                    /** @description ILS per one USD */
+                    /** @description ILS per one USD, a decimal with up to six places */
                     readonly mid: string;
                     /**
                      * @default USD/ILS
@@ -10918,7 +11612,7 @@ export interface operations {
                     readonly "application/json": {
                         readonly balances: readonly components["schemas"]["Money"][];
                         readonly items: readonly components["schemas"]["InstitutionDeposit"][];
-                        /** @description What the institution quotes on its transfers */
+                        /** @description What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD */
                         readonly paymentReference: string;
                     };
                 };
@@ -10944,7 +11638,7 @@ export interface operations {
             readonly content: {
                 readonly "application/json": {
                     readonly amount?: components["schemas"]["Money"];
-                    /** @description The statement line's reference; compared without spaces */
+                    /** @description The statement line's reference; compared without spaces, upper case */
                     readonly bankReference?: string;
                     /**
                      * Format: uuid
@@ -11094,7 +11788,7 @@ export interface operations {
                     readonly fullName: string;
                     /**
                      * Format: uuid
-                     * @description The member
+                     * @description The member, once they have signed up
                      */
                     readonly partyId?: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];
@@ -11739,6 +12433,146 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly proposeAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "paid" | "not_paid";
+                    /**
+                     * Format: date
+                     * @description Required when paid, refused otherwise
+                     */
+                    readonly paidOn?: string;
+                    /** @description Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the status of the payout */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminHeldPayouts: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of held payouts */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminHeldPayoutPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly recordAdminPhoneOptOut: {
         readonly parameters: {
             readonly query?: never;
@@ -11749,7 +12583,7 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
-                    /** @description International form */
+                    /** @description International form, like +972501234567. Spaces, dashes and brackets are stripped. */
                     readonly phone: string;
                 };
             };
@@ -13567,7 +14401,7 @@ export interface operations {
                     /** Format: email */
                     readonly email?: string;
                     readonly memberName: string;
-                    /** @description International form; give a phone or an email */
+                    /** @description International form; give a phone or an email, not both */
                     readonly phone?: string;
                 };
             };
@@ -14102,7 +14936,7 @@ export interface operations {
                 readonly "application/json": {
                     readonly fullName: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];
-                    /** @description The applicant themselves */
+                    /** @description The applicant themselves, linked to their member identity */
                     readonly self?: boolean;
                 };
             };
@@ -14534,7 +15368,7 @@ export interface operations {
                         readonly email: string;
                         /** Format: uuid */
                         readonly feeItemId: string;
-                        /** @description International format */
+                        /** @description International format, digits only after an optional plus */
                         readonly mobile: string;
                         readonly name: string;
                     }[];
@@ -14592,6 +15426,177 @@ export interface operations {
                     readonly "application/json": components["schemas"]["FeeBatch"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listJoinRequests: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly status?: components["schemas"]["JoinRequestStatus"];
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of join requests */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["JoinRequest"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly createJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description How staff know the person; no control characters */
+                    readonly name: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, with its link the first time */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinLink"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The person is a roster member */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinDecision"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly renewJoinLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The request, with its new link the first time */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinLink"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly refuseJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly reason: "not_known" | "wrong_details" | "duplicate";
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request is refused */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinDecision"];
+                };
+            };
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -15631,6 +16636,118 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly startJoinCode: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinCodeRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Code sent */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["OtpStart"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly verifyJoinCode: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinCodeVerifyRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Whether the code was right */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinCodeVerify"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly openJoinLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinOpenRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The link is live */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinOpen"];
+                };
+            };
+            readonly 404: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly submitJoin: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["JoinSubmitRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Received */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinReceived"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly startKycSession: {
         readonly parameters: {
             readonly query?: never;
@@ -16595,11 +17712,11 @@ export interface operations {
                 content: {
                     readonly "application/json": {
                         readonly items: readonly (components["schemas"]["Membership"] & {
-                            /** @description The member's display name */
+                            /** @description The member's display name, on a funder's rows */
                             readonly memberName?: string;
                             /** Format: uuid */
                             readonly memberPartyId: string;
-                            /** @description The plan's name */
+                            /** @description The plan's name, to be shown in place of its code */
                             readonly planName?: string;
                             /** @enum {string} */
                             readonly role: "funder" | "member";
@@ -16908,7 +18025,7 @@ export interface operations {
                 readonly "application/json": {
                     readonly amountHint?: components["schemas"]["Money"];
                     readonly category?: components["schemas"]["RecipientCategory"];
-                    /** @description International form */
+                    /** @description International form, like +972501234567. Spaces, dashes and brackets are stripped. */
                     readonly phone: string;
                 };
             };
@@ -16995,7 +18112,7 @@ export interface operations {
                 readonly "application/json": {
                     /** Format: uuid */
                     readonly memberId?: string;
-                    /** @description International form */
+                    /** @description International form, like +972501234567 */
                     readonly phone?: string;
                 };
             };
@@ -17135,6 +18252,37 @@ export interface operations {
                 };
             };
             readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly viewPaymentPage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The page */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
+            /** @description A page that says the payment page cannot be shown */
+            readonly default: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/html": string;
+                };
+            };
         };
     };
     readonly listPayouts: {
@@ -17677,7 +18825,7 @@ export interface operations {
                 readonly "application/json": {
                     /** Format: uuid */
                     readonly memberId?: string;
-                    /** @description International form */
+                    /** @description International form, like +972501234567 */
                     readonly phone?: string;
                 };
             };

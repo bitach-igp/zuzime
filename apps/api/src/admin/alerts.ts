@@ -58,7 +58,7 @@ const statusOf = (r: Row): AlertStatus => r.disposition ?? (r.status === 'open' 
 const summaryOf = (r: Row): string => {
   const s = r.payload['summary'];
   if (typeof s === 'string' && s.trim()) return s.slice(0, 500);
-  if (r.kind === 'recon_break') return [r.payload['provider'], r.payload['externalId'], r.payload['reason']].filter((x) => typeof x === 'string').join(' · ') || 'Reconciliation break';
+  if (r.kind === 'recon_break') return [r.payload['provider'], r.payload['externalId'], r.payload['reason'], r.payload['transferId']].filter((x) => typeof x === 'string').join(' · ') || 'Reconciliation break';
   return r.kind.replace(/_/g, ' ');
 };
 

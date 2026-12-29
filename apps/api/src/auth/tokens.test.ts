@@ -294,19 +294,15 @@ describe('signOut ends one device (T-1742, REQ-AUTH-007)', () => {
         expect([await s.pushOf(s.phone), await s.pushOf(s.phone, other)]).toEqual([undefined, PUSH]);
       });
 
-      it('a push token registered after the sign-out read the row stays', async () => {
+      it('the sign-out clears the push token without reading it (T-2242, TST-AUTH-007, TST-NOT-001)', async () => {
         const s = await stack();
         const pair = await s.signIn();
         await s.addDevice(s.phone, PUSH);
         const read = s.repo.listDevices;
-        s.repo.listDevices = async function (this: IdentityRepository, who) {
-          const rows = await read.call(this, who);
-          await this.setPushToken(who, s.phone, 'ExponentPushToken[newer]');
-          return rows;
-        };
+        s.repo.listDevices = async () => Promise.reject(new Error('a token was read'));
         await s.svc.signOut(pair.refreshToken);
         s.repo.listDevices = read;
-        expect(await s.pushOf(s.phone)).toBe('ExponentPushToken[newer]');
+        expect(await s.pushOf(s.phone)).toBeUndefined();
         expect(await s.reasons()).toEqual(['signed_out']);
       });
 
@@ -376,7 +372,7 @@ describe('signOut ends one device (T-1742, REQ-AUTH-007)', () => {
         const s = await stack();
         const pair = await s.signIn();
         await s.addDevice(s.phone, PUSH);
-        s.repo.clearPushTokenIf = async () => Promise.reject(new Error('store down'));
+        s.repo.dropPushToken = async () => Promise.reject(new Error('store down'));
         await expect(s.svc.signOut(pair.refreshToken)).rejects.toThrow('store down');
         expect(await s.reasons()).toEqual(['live']);
       });
@@ -459,11 +455,20 @@ describe('signOut ends one device (T-1742, REQ-AUTH-007)', () => {
         expect(await s.svc.revokeAll(s.partyId, 'idp_unlink')).toBe(0);
       });
 
-      it('a recovery ends the sessions and leaves the tokens to its own clearing, which tells the devices it cleared', async () => {
+      it.each(['otp_recovery', 'idp_unlink', 'idp_deprovision', 'account_closed'])('ending every session clears the push token whatever the reason: %s (T-2242, TST-AUTH-007)', async (reason) => {
         const s = await stack();
         await s.signIn();
         await s.addDevice(s.phone, PUSH);
-        expect(await s.svc.revokeAll(s.partyId, 'otp_recovery')).toBe(1);
+        expect(await s.svc.revokeAll(s.partyId, reason)).toBe(1);
+        expect(await s.reasons()).toEqual([reason]);
+        expect(await s.pushOf(s.phone)).toBeUndefined();
+      });
+
+      it('the call of a recovery ends the sessions alone and leaves the tokens to the recovery, which tells the devices it cleared', async () => {
+        const s = await stack();
+        await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        expect(await s.svc.revokeSessionsOnly(s.partyId, 'otp_recovery')).toBe(1);
         expect(await s.reasons()).toEqual(['otp_recovery']);
         expect(await s.pushOf(s.phone)).toBe(PUSH);
       });

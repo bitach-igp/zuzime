@@ -78,6 +78,9 @@ import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { adminAddonResolutionHandlers, AddonResolutions } from './admin/addon-resolution.ts';
+import { adminClosureRefundHandlers, ClosureRefunds } from './admin/closure-refunds.ts';
+import { PayoutEnds } from './admin/payout-end.ts';
+import { adminPayoutEndHandlers } from './admin/payout-end-handlers.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -85,11 +88,12 @@ import { cohortHandlers, Cohorts } from './institutions/cohorts.ts';
 import { RosterList, rosterListHandlers } from './institutions/roster-list.ts';
 import { StudentDetail, studentHandlers } from './institutions/student.ts';
 import { statementHandlers } from './institutions/statement.ts';
+import { joinHandlers } from './institutions/join/handlers.ts';
 import { InstitutionTeam, teamHandlers } from './institutions/team.ts';
 import { StaffIdpLinks } from './institutions/staff-idp-link.ts';
 import { SSO_RATE_WINDOW_MS, SSO_STARTS_PER_WINDOW, StaffSso, staffSsoHandlers } from './institutions/staff-sso.ts';
 import { DEPROVISION_PROVIDER, StaffDeprovisioner, directoryInstitutions, directoryResolver } from './institutions/staff-deprovision.ts';
-import { InstitutionUsBanking, usBankingHandlers } from './institutions/us-banking.ts';
+import { InstitutionUsBanking, usBankingHandlers, type UsBankingSandboxLink } from './institutions/us-banking.ts';
 import { UsCollections, usCollectionsHandlers } from './institutions/us-collections.ts';
 import { InstitutionUsFunding, usFundingHandlers } from './institutions/us-funding.ts';
 import { BANK_PROVIDER, bankCreditVerifier, depositHandlers, InstitutionDeposits, paymentReference } from './institutions/deposits.ts';
@@ -129,6 +133,7 @@ import { FundingLinks, fundingLinkHandlers } from './billing/funding-links.ts';
 import { FeeAuthorizationService } from './billing/fee-authorization.ts';
 import { feeAuthorizationHandlers } from './billing/fee-authorization-handlers.ts';
 import { HouseholdService, householdHandlers } from './wallet/household.ts';
+import { PayPageLinks, payPageHandlers, paymentReturn } from './wallet/pay-page.ts';
 import { TransactionService, transactionHandlers } from './wallet/transactions.ts';
 import { EntitlementService } from './billing/entitlements.ts';
 import { MembershipService, type Membership } from './billing/memberships.ts';
@@ -243,12 +248,16 @@ export interface AppOptions {
   crowdedMemberChapterId?: string;
   /** The platform company's provider entity for institutions that bank under it (T-0650), set up and approved by ops. */
   usBankingPlatformEntityRef?: string;
+  /** T-2257: outside production, the existing account one institution's US link attaches. main.ts passes the validated US_BANKING_SANDBOX_LINK config. */
+  usBankingSandboxLink?: UsBankingSandboxLink;
   /** The provider's saved counterparty for Zuz's US collection account, for an institution's ACH funding (T-0653); set up by ops. */
   usCollectionCounterpartyRef?: string;
   /** The one web origin that may read the public request-link preview from a browser (T-1109, CORS). Unset: no CORS header. */
   requestLinkWebOrigin?: string;
   /** Where the member app and the console are served (T-1803): the links in invites are built on them. While `appEnv` is `prod`, a send whose origin is unset or not a bare https origin answers PROVIDER_UNAVAILABLE; elsewhere the example hosts stand in for an unset one. */
   webOrigins?: WebOrigins;
+  /** Where a hosted payment ends (T-2096): the origin of our `/payment/done` and `/payment/not-completed`. main.ts passes the validated PAYMENT_RETURN_ORIGIN. Unset: a payer is sent nowhere. */
+  paymentReturnOrigin?: string;
   /** The release tag of the image this process runs (T-0095, IMAGE_TAG): `GET /status` answers it in `x-zuz-version`. Unset: no header. */
   imageTag?: string;
   /** Distinct senders one phone may be texted for in a rolling 7 days (T-1135). Unset: INVITES_PER_PHONE (3). main.ts passes the validated INVITES_PER_PHONE config. */
@@ -277,7 +286,8 @@ export interface AppOptions {
   usCollectionAccountRef?: string;
   /**
    * The process's PII cipher (T-0024): main.ts and the demo pass theirs, so what one process seals another opens.
-   * Defaults to one with throwaway keys, which suits a test: nothing it seals outlives the process.
+   * Required while `appEnv` is preview, staging or prod (T-2182). Elsewhere it defaults to one with throwaway keys, which suits a test:
+   * nothing it seals outlives the process.
    */
   pii?: PiiCipher;
   /** The MCP authorization server (T-1014, ADR-009). The resource defaults to {issuer}/mcp, consent to the app's zuz://connect link. */
@@ -377,7 +387,7 @@ function buildServices(o: AppOptions) {
   const applications = new InstitutionApplications({ db: o.db, identity, flags, audit, kyb: institutionKyb });
   const webLinks = webLinksOf({ ...o.webOrigins, production: o.appEnv === 'prod' });
   const team = new InstitutionTeam({ db: o.db, identity, approvals, audit, notify: notifyPort, webLinks });
-  const usBanking = new InstitutionUsBanking({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, platformEntityRef: () => o.usBankingPlatformEntityRef });
+  const usBanking = new InstitutionUsBanking({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, platformEntityRef: () => o.usBankingPlatformEntityRef, ...(o.usBankingSandboxLink ? { sandboxLink: o.usBankingSandboxLink } : {}) });
   // Crowded sends batches signed over the raw bytes: its own route stores them; the router only replays the unprocessed ones.
   // An application event is re-read through the port and its current status reaches the US-banking link (T-0650).
   const usCollections = new UsCollections({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, usBanking });
@@ -447,7 +457,7 @@ function buildServices(o: AppOptions) {
   // The processor's token lifecycle events and clearings land on /hooks/card-issuing and are applied at
   // receipt; the worker's token-events job sweeps anything left pending within its cycle (REQ-CRD-007).
   // A clearing settles its authorisation's hold (T-0410).
-  const settlement = new CardSettlementService(o.db, ledger, accounts);
+  const settlement = new CardSettlementService(o.db, ledger, accounts, entitlements);
   const cardEvents = cardIssuingProcessor({ provisioning, settlement, disputes: new CardDisputeService(o.db) });
   webhooks.bind(TOKEN_EVENT_PROVIDER, { verifier: ProvisioningService.verifier(o.registry.bindingFor('card-issuing', o.market)?.mode), process: (e) => cardEvents(e, clock.now()).then(() => undefined) });
   // The KYC provider's decisions arrive on /hooks/kyc; the port verifies and parses, the service applies,
@@ -461,7 +471,9 @@ function buildServices(o: AppOptions) {
   const phoneOptOuts = new PhoneOptOutService({ db: o.db, pii, audit });
   // T-1853: the notices of sends, payouts, payment requests and claimable invites go to a member through the gate. Security messages, sign-in codes and
   // messages to people without an account use the port.
-  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, optOuts: phoneOptOuts, clock: clock.now });
+  // An email goes to the address of the member's funding details (T-2097).
+  const fundingDetails = new FundingDetailsService({ db: o.db, pii, identity, audit });
+  const noticeGate = new NoticeGate({ db: o.db, identity, port: notifyPort, optOuts: phoneOptOuts, emails: fundingDetails, clock: clock.now });
   const recipientInvites = new RecipientInviteService({ db: o.db, pii, identity, kyc, names: displayNames, notify: notifyPort, noticeGate, optOuts: phoneOptOuts, ...(o.invitesPerPhone !== undefined ? { invitesPerPhone: o.invitesPerPhone } : {}) });
   webhooks.bind('kyc', {
     verifier: kyc.webhookVerifier(),
@@ -479,14 +491,16 @@ function buildServices(o: AppOptions) {
   // Hosted loads take the payer from the per-diem owner when a `member-account` binding exists (T-1450); a Crowded funding binding takes hosted loads only.
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const fundingProvider = o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator';
-  const loads = new LoadService({ db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) }) } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
+  const payPageLinks = new PayPageLinks({ issuer: o.issuer, index: (v, c) => pii.index(v, c) });
+  // The institution's home account of the per-diem binding: the payer source reads it, and a load on the per-diem rail is topped up from it (T-2087).
+  const loadHome = accountBinding ? perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) : undefined;
+  const loads = new LoadService({ payPage: payPageLinks, ...(o.paymentReturnOrigin ? { paymentReturn: paymentReturn(o.paymentReturnOrigin) } : {}), db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding && loadHome ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: loadHome }), perDiemRail: { port: o.registry.resolve<MemberAccountPort>('member-account', o.market), provider: accountBinding.provider, homeOf: loadHome } } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
   webhooks.bind(FUNDING_PROVIDER, { verifier: loads.webhookVerifier(), process: (e) => loads.applyWebhook(e, clock.now()).then(() => undefined) });
   const autoReload = new AutoReloadService(o.db, accounts, loads, flags, o.market);
   const p2pLimits = new P2pLimitService(o.db, memberships, entitlements, plans);
   const p2pHolds = new P2pHoldService(o.db, ledger, accounts, transfers);
   const preferences = new PreferenceService(o.db);
   const helpCases = new HelpCases({ db: o.db, port: o.registry.resolve<ConciergePort>('concierge', o.market), provider: o.registry.bindingFor('concierge', o.market)?.provider ?? 'simulator', market: o.market, flags, clock: clock.now, pii });
-  const fundingDetails = new FundingDetailsService({ db: o.db, pii, identity, audit });
   const recipientProfile = new RecipientProfileService({ db: o.db, pii, flags });
   const qualification = new QualificationService({ db: o.db, pii, flags, audit, profiles: recipientProfile, ...(o.qualificationBases ? { bases: o.qualificationBases } : {}) });
   const evidence = new QualificationEvidenceService({
@@ -547,7 +561,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf, pii };
+  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, payPageLinks, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf, pii };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -562,6 +576,8 @@ function simulatorFlipGuard(o: AppOptions): ((key: string) => string | undefined
 export function createApp(o: AppOptions): App {
   // T-1532: the two options describe one fact; a disagreement is a wiring fault and the process must not boot (fail secure).
   if (o.refuseFlagsOnSimulators && o.appEnv !== 'prod') throw new Error('refuseFlagsOnSimulators is production-only: appEnv must be prod');
+  // T-2182: keys made up here end with the process. A deployment brings its own, so that what it seals stays readable.
+  if (!o.pii && (o.appEnv === 'preview' || o.appEnv === 'staging' || o.appEnv === 'prod')) throw new Error('createApp needs pii when appEnv is preview, staging or prod');
   const s = buildServices(o);
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
@@ -603,6 +619,14 @@ export function createApp(o: AppOptions): App {
     ...memberAccountHandlers({ db: o.db, service: memberAccounts, stepUp: s.stepUp, staffOf, audit: s.audit }),
     // T-1370: the institution sends the roster's parent one sealed sign-up link (T-1369 accepts it).
     ...funderLinkHandlers(new InstitutionFunderLink({ db: o.db, webLinks: s.webLinks, notify: o.registry.resolve<NotifyPort>('notify', o.market), flags: s.flags, audit: s.audit, staffOf })),
+    // T-2073: the join page. `appEnv` goes as stated, never defaulted: with none the page is off. The web origin is the one its links are built on.
+    ...joinHandlers({
+      db: o.db, flags: s.flags, appEnv: o.appEnv, pii: s.pii, identity: s.identity, otp: s.otp, audit: s.audit, stepUp: s.stepUp, staffOf, webLinks: s.webLinks,
+      webOrigin: () => new URL(s.webLinks.studentInvite('-')).origin,
+      minuteRate: new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: 30, bucketContext: 'org.join_request.minute' }),
+      hourRate: new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: 20, windowMs: 3_600_000, bucketContext: 'org.join_request.hour' }),
+      fundingDetails: s.fundingDetails, recipientProfile: s.recipientProfile,
+    }),
     ...walletHandlers(s.loads, s.stepUp, s.flags, s.autoReload, s.closure),
     ...p2pHandlers(s.p2p, s.stepUp, s.flags, s.requests, s.recipients, o.sendWizardOrganizations, s.lastRecipientContext),
     ...recipientInviteHandlers(s.recipientInvites, s.flags),
@@ -664,17 +688,20 @@ export function createApp(o: AppOptions): App {
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
     ...fxConversionEndHandlers(new FxConversionEnds(o.db, s.approvals, s.audit, o.market)),
-    ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
+    ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit, s.entitlements)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
     ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...adminAddonResolutionHandlers(new AddonResolutions({ db: o.db, approvals: s.approvals, audit: s.audit, orders: s.orders, pii: s.pii, market: o.market })),
+    ...adminClosureRefundHandlers(new ClosureRefunds({ db: o.db, approvals: s.approvals, audit: s.audit, closure: s.closure, transfers: s.transfers, market: o.market })),
+    ...adminPayoutEndHandlers(new PayoutEnds({ db: o.db, approvals: s.approvals, audit: s.audit, payouts: s.payouts, transfers: s.transfers })),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),
     ...fundingLinkHandlers(s.fundingLinks, o.db, s.displayNames, s.audit),
     ...householdHandlers(s.households),
     ...transactionHandlers(s.transactions),
+    ...payPageHandlers({ links: s.payPageLinks, flags: s.flags, loads: s.loads, ...(o.paymentReturnOrigin ? { returnTo: paymentReturn(o.paymentReturnOrigin).done } : {}) }),
     ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit), { links: new StaffIdpLinks({ db: o.db, audit: s.audit }), identity: s.identity, tokens: s.tokens, audit: s.audit }),
     ...applicationHandlers(s.applications),
     ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf })),
@@ -737,7 +764,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
-    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit, s.identity), alerts: new AlertService(o.db, s.audit) }),
     ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
     ...mobileReleaseHandlers({ db: o.db, audit: s.audit, partyPort: o.registry.resolve<unknown>('funding', o.market), enrolmentPort: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, homeOf: perDiemHomeOf }),
   };

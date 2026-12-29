@@ -25,7 +25,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Subscriptions",
-    "turnOnTrigger": "Not used. Membership fees are Crowded platform charges (ADR-019, T-0737). On only if a later billing decision brings Stripe back and billing is bound to Stripe (T-0043 refuses it on the simulator)"
+    "turnOnTrigger": "Not used. Membership fees are Crowded platform charges (ADR-019, T-0737). On only if a later billing decision brings Stripe back and billing is bound to Stripe (T-0043 refuses it on the simulator); for the funder invite, counsel has approved the sender's address and the opt-out line, and the approved text is in config/notify-copy.json"
   },
   {
     "key": "billing.applePay",
@@ -81,7 +81,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Wallet, balances, loads",
-    "turnOnTrigger": "Program agreement + bank approval"
+    "turnOnTrigger": "Program agreement + bank approval; with `funding` bound to Crowded, only together with wallet.perDiemLoads"
   },
   {
     "key": "card.virtual",
@@ -266,6 +266,13 @@
     "turnOnTrigger": "Meta verification + templates approved"
   },
   {
+    "key": "notify.memberMail",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "The two emails a member gets from Zuz: their per-diem account is open, and a payment on a hosted page was collected (T-2098)",
+    "turnOnTrigger": "T-2097 and T-2098 are deployed to the API and the worker, the email map of the environment has account.per_diem_opened and wallet.load.receipt, and the words are approved"
+  },
+  {
     "key": "notify.projectionNotices",
     "defaultProd": false,
     "owner": "Zvi",
@@ -284,14 +291,21 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Member per-diem accounts inside an institution's home chapter (ADR-019)",
-    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960, T-2041, T-2048 and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released"
+    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960, T-2041, T-2048 and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released; T-2050, T-2051, T-2052, T-2068, T-2069 and T-2070 are merged; the SQL check in docs/runbooks/RUN-18-stuck-phone-number.md answers 0 and 0 on the database of the environment being turned on"
+  },
+  {
+    "key": "wallet.perDiemLoads",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Hosted USD loads that reach the member's per-diem account as one book payment from the institution's home account (REQ-WAL-016)",
+    "turnOnTrigger": "wallet.perDiem is on; T-2085 to T-2091 are merged; migration ledger/0074 is applied on real Postgres; PRV-205 is closed"
   },
   {
     "key": "wallet.funderLink",
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Free funding links (REQ-WAL-015, REQ-INS-030): a funder's invite with no plan or payment method, and the institution's one sign-up link to the roster's parent email. A link only makes the funder one the member may confirm on a per-diem enrolment (REQ-WAL-014); it grants no load, card control, household or money view, membership or dunning",
-    "turnOnTrigger": "T-1367 to T-1378 and T-1385 merged; the funder.link_invite (SMS and email) and funder.link_signup (email) templates in English and Hebrew are in the deployed notify template sets"
+    "turnOnTrigger": "T-1367 to T-1378 and T-1385 merged; the funder.link_invite (SMS and email) and funder.link_signup (email) templates in English and Hebrew are in the deployed notify template sets; for its invite messages, counsel has approved the sender's address and the opt-out line, and the approved text is in config/notify-copy.json"
   },
   {
     "key": "wallet.pass",
@@ -340,7 +354,14 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Invite a person with no account to receive (no money moves until they have joined)",
-    "turnOnTrigger": "p2p.enabled is on; counsel confirms the invite holds no funds (ADR-018); ledger migration 0038 (per-phone cap, opt-out list) is applied on real Postgres and its desktop handoff has passed; INVITES_PER_PHONE is set or its default of 3 accepted; the inbound path that records a STOP reply (a separate card) exists and phase1.phoneOptOut is on, since the staff route is the only way in until then (T-1104 As-built, Before the flag goes on; T-1135)"
+    "turnOnTrigger": "p2p.enabled is on; counsel confirms the invite holds no funds (ADR-018); ledger migration 0038 (per-phone cap, opt-out list) is applied on real Postgres and its desktop handoff has passed; INVITES_PER_PHONE is set or its default of 3 accepted; the inbound path that records a STOP reply (a separate card) exists and phase1.phoneOptOut is on, since the staff route is the only way in until then (T-1104 As-built, Before the flag goes on; T-1135); for its invite messages, counsel has approved the sender's address and the opt-out line, and the approved text is in config/notify-copy.json"
+  },
+  {
+    "key": "phase1.joinPage",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "Institution finance or an admin adds one beneficiary with a single-use link, the person gives their details on a web page, and staff approve or refuse; answers off in production whatever this flag says (not a money flag: no step calls the bank or moves money)",
+    "turnOnTrigger": "T-2073 to T-2082 and T-2092 are merged and deployed, so the expiry job runs before the first person submits; staging only"
   },
   {
     "key": "phase1.requestLink",

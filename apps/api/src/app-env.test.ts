@@ -1,8 +1,10 @@
 // T-1532: the deployment reaches the app explicitly. appEnv defaults to 'test' (never inferred from refuseFlagsOnSimulators),
 // a production-only option with any other appEnv refuses to build, and both mains pass appEnv: config.APP_ENV.
+// T-2182: preview, staging and prod take the personal-data keys from their caller.
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App, type AppOptions } from './app.ts';
@@ -10,6 +12,7 @@ import { StaticFlags } from './billing/capabilities.ts';
 import { FEE_FLAG } from './billing/fee-authorization.ts';
 import { InMemoryIdentityRepository } from './auth/repository.ts';
 import { generateSigningKey } from './auth/tokens.ts';
+import { createPiiCipher } from './crypto/pii.ts';
 import { dispatch } from './server.ts';
 import { createTestDatabase, type TestDatabase } from './test-db.ts';
 
@@ -22,6 +25,8 @@ let hash = '';
 let phones = 0;
 const identity = new InMemoryIdentityRepository();
 const build = (extra: Partial<AppOptions>): App => createApp({ ...opts, ...extra });
+const PII_MESSAGE = 'createApp needs pii when appEnv is preview, staging or prod';
+const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
 
 // Registers a member, enrols a child and posts a grant on the placeholder agreement through dispatch.
 async function grant(app: App): Promise<{ status: number; code: string | undefined }> {
@@ -79,7 +84,7 @@ describe('explicit appEnv (T-1532)', () => {
   });
 
   it('AE4 appEnv prod with refuseFlagsOnSimulators builds as prod: a grant on the placeholder is 404 FEATURE_OFF and writes nothing', async () => {
-    const app = build({ refuseFlagsOnSimulators: true, appEnv: 'prod' });
+    const app = build({ refuseFlagsOnSimulators: true, appEnv: 'prod', pii });
     expect(app.appEnv).toBe('prod');
     const before = await rows();
     const r = await grant(app);
@@ -88,10 +93,25 @@ describe('explicit appEnv (T-1532)', () => {
   });
 
   it('AE5 appEnv staging alone: the placeholder is accepted and the org IdP checks stay lenient', async () => {
-    const app = build({ appEnv: 'staging' });
+    const app = build({ appEnv: 'staging', pii });
     expect(app.appEnv).toBe('staging');
     expect((await grant(app)).status).toBe(201);
-    expect(() => build({ appEnv: 'staging', orgIdp: { consoleUrl: 'http://localhost:5173/sso', callbackUrl: 'http://localhost:3000/v1/sso/callback' } })).not.toThrow();
+    expect(() => build({ appEnv: 'staging', pii, orgIdp: { consoleUrl: 'http://localhost:5173/sso', callbackUrl: 'http://localhost:3000/v1/sso/callback' } })).not.toThrow();
+  });
+
+  it.each(['preview', 'staging', 'prod'] as const)('T-2182 %s builds with the personal-data keys of its caller and refuses without them', (appEnv) => {
+    let app: App | undefined;
+    expect(() => { app = build({ appEnv }); }).toThrow(PII_MESSAGE);
+    expect(app).toBeUndefined();
+    expect(build({ appEnv, pii }).services.pii).toBe(pii);
+  });
+
+  it('T-2182 development, test and an unset appEnv build with or without keys', () => {
+    for (const appEnv of ['development', 'test', undefined] as const) {
+      const extra = appEnv ? { appEnv } : {};
+      expect(() => build(extra), String(appEnv)).not.toThrow();
+      expect(build({ ...extra, pii }).services.pii, String(appEnv)).toBe(pii);
+    }
   });
 
   it('AE6 both mains pass appEnv: config.APP_ENV and app.ts infers nothing from refuseFlagsOnSimulators', () => {

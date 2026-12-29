@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { AdminDataError, type AdminActor, type AdminData, type OpsCase } from '../data/types.ts';
 import { memoryAdminData } from '../data/memory.ts';
-import { actionsFor, depositPrefill, errorWords, filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
+import { actionsFor, caseLink, depositPrefill, errorWords, filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
 
 const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData, actor: undefined as unknown as AdminActor }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
@@ -250,6 +250,34 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
   });
 
+  it('T-2088 (TST-WAL-016): the stuck top-up follows the refund to pay by hand, and its hint says what each decision does and what to read first', () => {
+    const k = 'per_diem_topup_stuck' as const;
+    expect(KINDS[KINDS.indexOf('closure_refund_by_hand') + 1]).toBe(k);
+    const { label, hint } = KIND_WORDS[k];
+    expect(label).toBe('Per-diem top-up stuck');
+    expect(hint).toContain('Resolving lets Zuz send a new attempt after a refusal');
+    expect(hint).toContain('Read the bank before resolving an attempt that is pending or unanswered: such an attempt is never replaced');
+    expect(hint).toContain('Dismissing sends none: no new attempt, and an unanswered one is not asked for again');
+    expect(hint).toMatch(/Dismiss before anyone pays by hand, .*read the bank again/);
+    expect(hint).toContain('a dismissed one never is');
+    expect(`${label} ${hint}`).not.toMatch(/crowded|stripe/i);
+    expect(filterFrom({ kind: k })).toEqual({ kind: k });
+    expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS)).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/after_topup, .*per-diem.*no Zuz wallet was credited/);
+    // T-2270: nothing more is asked of the bank, and where a person reads whether the payment was made.
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/no further payment for that load.*stays pending.*memo that starts with topup:/);
+  });
+
+  it('T-2232: the words of a payment on a failed load cover a load that ended and a load still open with a reversed journal', () => {
+    const { label, hint } = KIND_WORDS.load_paid_after_failure;
+    expect(label).toBe('Payment on an ended load or a reversed journal');
+    expect(hint).toContain('had failed, or was cancelled or reversed');
+    expect(hint).toContain('still open with a reversed journal');
+    expect(hint).toContain('journal_reversed');
+    expect(hint).toContain('deciding this case does not end it');
+    expect(hint).toContain("check the load's journals and the member's wallet");
+  });
+
   it('T-1833: the two eSIM kinds have a label and a hint that says what to check before anything else', () => {
     const { addon_fulfilment_unknown: unknown, addon_refund_closed: closed } = KIND_WORDS;
     expect(unknown.label).toBe('Travel eSIM purchase, outcome unknown');
@@ -273,6 +301,25 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS[k].hint).not.toMatch(/crowded|stripe/i);
     expect(filterFrom({ kind: k })).toEqual({ kind: k });
     expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
+  });
+
+  it('T-2135: the case of a refund to pay by hand links to the refund’s page, and names the runbook', () => {
+    const transferId = '01932e5a-0000-7000-8000-00000000cf01';
+    const c = suspense({ kind: 'closure_refund_by_hand', payload: { transferId } });
+    expect(caseLink(c)).toEqual({ href: `/closure-refunds/${transferId}`, words: 'Open the refund' });
+    expect(caseLink({ ...c, payload: { transferId: '../team' } })).toBeUndefined();
+    expect(caseLink({ ...c, payload: {} })).toBeUndefined();
+    expect(caseLink({ ...c, kind: 'fx_conversion_unclear' })).toBeUndefined();
+    expect(KIND_WORDS.closure_refund_by_hand.hint).toContain('RUN-17');
+  });
+
+  it('T-2165: the case of a payout with an unknown outcome links to the held payouts, and says what to ask the bank by', () => {
+    const c = suspense({ kind: 'payout_outcome_unknown', payload: { transferId: '01932e5a-0000-7000-8000-00000000fa01' } });
+    expect(caseLink(c)).toEqual({ href: '/payouts/held', words: 'Open the held payouts' });
+    expect(caseLink({ ...c, payload: {} })).toEqual({ href: '/payouts/held', words: 'Open the held payouts' });
+    expect(hintOf(c)).toContain('ask the bank named in this case by the payout’s key or its reference');
+    expect(hintOf(c)).toContain('held payouts page');
+    expect(hintOf(c)).not.toMatch(/not.paid|no such payout/i);
   });
 
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
@@ -410,18 +457,39 @@ describe('T-2162: the case of a membership request that got no answer', () => {
     expect(hint).toContain('With more than one, or no answer, the case stays open');
     expect(hint).toContain('a live one that no membership accounts for');
     expect(hint).toContain('In the first half hour after the case opens');
-    expect(hint).toContain('Dismissing changes nothing at the membership');
+    expect(hint).toContain('This case is only resolved: it cannot be dismissed');
+    expect(hint).not.toContain('Dismissing');
     expect(hint).not.toMatch(/crowded|stripe/i);
     expect(hintOf(ended)).toBe(KIND_WORDS.membership_orphan_subscription.hint);
     expect(hintOf(ended)).toContain('by the subscription id in the payload');
     expect(hintOf(suspense())).toBe(KIND_WORDS.suspense.hint);
   });
 
-  it('only finance or an admin is offered Resolve on it', () => {
-    expect(actionsFor(unconfirmed, OPS_ONLY)).toMatchObject({ resolve: false, dismiss: true });
-    expect(actionsFor(unconfirmed, FIN_ONLY)).toMatchObject({ resolve: true });
-    expect(actionsFor(unconfirmed, OPS)).toMatchObject({ resolve: true });
-    expect(actionsFor(ended, OPS_ONLY)).toMatchObject({ resolve: true });
+  it('only finance or an admin is offered Resolve on it, and no one Dismiss (T-2259)', () => {
+    expect(actionsFor(unconfirmed, OPS_ONLY)).toMatchObject({ resolve: false, dismiss: false });
+    expect(actionsFor(unconfirmed, FIN_ONLY)).toMatchObject({ resolve: true, dismiss: false });
+    expect(actionsFor(unconfirmed, OPS)).toMatchObject({ resolve: true, dismiss: false });
+    expect(actionsFor(ended, OPS_ONLY)).toMatchObject({ resolve: true, dismiss: true });
+  });
+
+  it('the case page has no Dismiss button on it, and says who resolves it to one who cannot (T-2259)', async () => {
+    held.data = memoryAdminData();
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    const render = async (c: OpsCase, actor: typeof FIN) => {
+      held.actor = actor;
+      vi.spyOn(held.data, 'getOpsCase').mockResolvedValueOnce(c);
+      return renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: c.id }), searchParams: Promise.resolve({}) }));
+    };
+    const finance = await render(unconfirmed, FIN_ONLY);
+    expect(finance).toContain('value="resolved"');
+    expect(finance).not.toContain('value="dismissed"');
+    const ops = await render(unconfirmed, OPS_ONLY);
+    expect(ops).not.toContain('value="dismissed"');
+    expect(ops).not.toContain('value="resolved"');
+    expect(ops).toContain('Finance or an admin resolves this case.');
+    expect(ops).not.toContain('Only Zuz ops or finance work cases.');
+    expect(await render(ended, OPS_ONLY)).toContain('value="dismissed"');
+    expect(await render(unconfirmed, { subject: 'support-1', roles: ['support'] })).toContain('Only Zuz ops or finance work cases.');
   });
 
   it('the case page shows the hint of its case', async () => {
@@ -445,3 +513,135 @@ describe('T-2162: the case of a membership request that got no answer', () => {
   });
 });
 
+
+// T-2213: what a hint tells a person to read in the payload is what the writers in the API put there.
+describe('T-2213: the hints and the payloads their writers send', () => {
+  const api = (path: string) => readFileSync(new URL(`../../../api/src/${path}`, import.meta.url), 'utf8');
+  const of = (kind: OpsCase['kind'], payload: Record<string, unknown> = {}) => hintOf(suspense({ kind, payload }));
+
+  it('a payout message to check: every reason the API writes, the ids it sends, and what to do with "failed" for a paid payout', () => {
+    const union = /keepForStaff\(reason: ([^,]+),/.exec(api('payouts/service.ts'))![1]!;
+    const reasons = [...union.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]!);
+    expect(reasons).toContain('failed_after_settled');
+    const hint = of('payout_webhook_unmatched');
+    for (const reason of reasons) expect(hint).toContain(`${reason}:`);
+    for (const field of ['transferId', 'payoutId', 'eventId']) expect(hint).toContain(field);
+    expect(hint).toContain('failed_after_settled: it says failed for a payout already paid');
+    expect(hint).toContain('The payout stays paid and nothing is returned by itself');
+    expect(hint).toContain('ask the bank whether the money reached the payee or came back');
+    expect(hint).toContain('if it came back, agree the correction with finance and keep the case open until it is made');
+    expect(hint).toContain('Resolving moves no money');
+  });
+
+  it('a payout with an unknown outcome: the bank is asked by the reference in the payload when there is one, else by the key', () => {
+    expect(api('payouts/service.ts')).toContain('...(reference ? { reference } : {})');
+    expect(of('payout_outcome_unknown')).toContain("ask the bank by the reference in the payload when there is one, and else by the payout's key");
+    expect(of('payout_outcome_unknown')).toContain('transferId');
+  });
+
+  it('a payout ended by hand that the bank answers otherwise: the case is escalated and kept open, whatever the payout reads', () => {
+    expect(api('payouts/service.ts')).toContain('byHand: { outcome: hand.outcome, approvalId: hand.id }');
+    const hint = of('payout_outcome_unknown');
+    expect(hint).toContain('With byHand in the payload, the payout was ended by hand and the bank now answers otherwise');
+    expect(hint).toContain("do not close the case on the payout's status; escalate to finance and the engineer and keep it open");
+    expect(hint).toContain('Otherwise keep the case open until the payout reads settled, failed or cancelled');
+  });
+
+  it('a subscription with no membership: the hint of each writer names the ids that writer sends', () => {
+    const writers = [...api('billing/memberships.ts').matchAll(/kind: ORPHAN_SUBSCRIPTION_CASE,.*?payload: \{([^}]*)\}/g)].map((m) => m[1]!.split(',').map((p) => p.split(':')[0]!.trim()));
+    expect(writers.map((keys) => keys.filter((k) => k.endsWith('Id')))).toEqual([
+      ['membershipId', 'memberPartyId', 'funderPartyId'],
+      ['memberPartyId', 'subscriptionId'],
+    ]);
+    const [unconfirmed, ended] = writers;
+    const unconfirmedHint = of('membership_orphan_subscription', { reason: 'REQUEST_UNCONFIRMED' });
+    for (const id of unconfirmed!.filter((k) => k.endsWith('Id'))) expect(unconfirmedHint).toContain(id);
+    const endedHint = of('membership_orphan_subscription', { reason: 'PROVIDER_UNAVAILABLE' });
+    for (const id of ended!.filter((k) => k.endsWith('Id'))) expect(endedHint).toContain(id);
+    expect(endedHint).toContain('(subscriptionId); the payload also names the member (memberPartyId)');
+  });
+});
+
+describe('T-2221 (TST-BIL-002, TST-ADM-005): the answers to the resolution of an unanswered membership request', () => {
+  const orphan = (reason: string) => suspense({ id: 'case-m', kind: 'membership_orphan_subscription', payload: { membershipId: 'm-1', memberPartyId: 'p-1', funderPartyId: 'p-2', reason } });
+  const unconfirmed = orphan('REQUEST_UNCONFIRMED');
+  const STILL_OPEN = 'The case is still open and nothing changed. It can only be resolved, not dismissed.';
+  const GENERAL = 'Something went wrong. Nothing changed; try again.';
+  beforeEach(() => {
+    held.data = memoryAdminData();
+    held.actor = FIN;
+  });
+  const pageWords = async (c: OpsCase, searchParams: Record<string, string>) => {
+    vi.spyOn(held.data, 'getOpsCase').mockResolvedValue(c);
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    const html = renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: c.id }), searchParams: Promise.resolve(searchParams) }));
+    return /<p class="tag red" role="alert">([^<]*)<\/p>/.exec(html)?.[1]?.replaceAll('&#x27;', "'");
+  };
+  /** The action is refused with `refusal`: the query of the redirect, and the words the page then shows. */
+  const refused = async (c: OpsCase, fields: Record<string, string>, refusal: AdminDataError) => {
+    vi.spyOn(held.data, 'getOpsCase').mockResolvedValue(c);
+    vi.spyOn(held.data, 'decideOpsCase').mockRejectedValue(refusal);
+    vi.spyOn(held.data, 'recordDeposit').mockRejectedValue(refusal);
+    const { POST } = await import('../../app/ops/[caseId]/actions/route.ts');
+    const r = await POST(new Request('https://admin.example/x', { method: 'POST', body: new URLSearchParams(fields) }), { params: Promise.resolve({ caseId: c.id }) });
+    const query = Object.fromEntries(new URL(r.headers.get('location')!, 'https://admin.example').searchParams);
+    return { query, words: await pageWords(c, query) };
+  };
+  const resolve = { action: 'decide', decision: 'resolved', note: 'Checked at the provider', version: 'a1'.repeat(16) };
+  const dismiss = { ...resolve, decision: 'dismissed' };
+  const unavailable = () => new AdminDataError('UNAVAILABLE', 'x');
+  const forbidden = () => new AdminDataError('FORBIDDEN', 'x');
+
+  it.each([
+    ['request_settling', 'A call to the billing provider for this request may still be on its way. Resolve it again a little later.'],
+    ['unaccounted_subscription', 'The billing provider holds a live subscription of this customer that carries no requestKey in its metadata and that no membership accounts for. Look up the customer of the payer (funderPartyId) there, end only what should not be there among those with no requestKey, then resolve again. A subscription that carries a requestKey may belong to this request or to another open one: do not end it for lacking a membership.'],
+    ['more_than_one_subscription', 'The billing provider holds more than one live subscription for this request: they carry the same requestKey in their metadata. Look up the customer of the payer (funderPartyId) there, end only the ones of these that should not be there, then resolve again. A subscription with another requestKey may belong to another open request: do not end it for lacking a membership.'],
+  ])('%s has words of its own', async (reason, words) => {
+    const answer = await refused(unconfirmed, resolve, new AdminDataError('CONFLICT', 'x', reason));
+    expect(answer).toEqual({ query: { error: reason }, words: `${words} ${STILL_OPEN}` });
+  });
+
+  it('a refused dismissal says the case is only resolved (T-2259)', async () => {
+    const answer = await refused(unconfirmed, dismiss, new AdminDataError('CONFLICT', 'x', 'request_resolve_only'));
+    expect(answer).toEqual({ query: { error: 'request_resolve_only' }, words: STILL_OPEN });
+  });
+
+  it('a 503 says the billing provider could not be read, and a 403 who resolves the case', async () => {
+    expect((await refused(unconfirmed, resolve, unavailable())).words).toBe(`The billing provider could not be read. Try again. ${STILL_OPEN}`);
+    expect((await refused(unconfirmed, resolve, forbidden())).words).toBe(`Finance or an admin resolves this case. ${STILL_OPEN}`);
+  });
+
+  it('the same 503 and 403 keep their words on another kind of case, on a dismissal and on recording a deposit', async () => {
+    for (const refusal of [unavailable(), forbidden()]) {
+      const words = errorWords(refusal.code);
+      expect(words).not.toBe(GENERAL);
+      for (const c of [orphan('PROVIDER_UNAVAILABLE'), suspense({ id: 'case-b', kind: 'balance_break' })]) expect((await refused(c, resolve, refusal)).words).toBe(words);
+      expect(await refused(unconfirmed, dismiss, refusal)).toEqual({ query: { error: refusal.code }, words });
+      const record = { action: 'record', institutionId: 'inst-1', key: 'form-key-1', decision: 'resolved' };
+      expect(await refused(suspense(), record, refusal)).toEqual({ query: { error: refusal.code }, words });
+    }
+  });
+
+  it('the words of a refused resolution are for this case while it is open: any other case shows the general words of the answer', async () => {
+    const answers = [
+      ['request_settling', 'CONFLICT'],
+      ['unaccounted_subscription', 'CONFLICT'],
+      ['more_than_one_subscription', 'CONFLICT'],
+      ['request_resolve_only', 'CONFLICT'],
+      ['resolve_UNAVAILABLE', 'UNAVAILABLE'],
+      ['resolve_FORBIDDEN', 'FORBIDDEN'],
+    ] as const;
+    const others = [orphan('PROVIDER_UNAVAILABLE'), suspense({ id: 'case-b', kind: 'balance_break' }), { ...unconfirmed, status: 'resolved' as const }, { ...unconfirmed, status: 'dismissed' as const }];
+    for (const [code, general] of answers) {
+      for (const c of others) expect(await pageWords(c, { error: code }), `${code} on ${c.kind}, ${c.status}`).toBe(errorWords(general));
+      for (const status of ['open', 'investigating'] as const) expect(await pageWords({ ...unconfirmed, status }, { error: code }), `${code}, ${status}`).toContain(STILL_OPEN);
+    }
+  });
+
+  it('a conflict with another field keeps its words, and a made-up code in the address shows the general ones', async () => {
+    for (const field of [undefined, 'rate', 'made_up']) {
+      expect(await refused(unconfirmed, resolve, new AdminDataError('CONFLICT', 'x', field))).toEqual({ query: { error: 'CONFLICT' }, words: errorWords('CONFLICT') });
+    }
+    expect(await pageWords(unconfirmed, { error: 'made_up' })).toBe(GENERAL);
+  });
+});

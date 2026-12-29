@@ -116,6 +116,7 @@ describe('the KYB gate (T-0621, TST-INS-010)', () => {
   it('needs_more_info and rejected refuse allowance runs and payouts; approved opens them', async () => {
     const inst = await institution(500_000n);
     await verifiedPayoutAccount(db, inst);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [FINANCE, inst]);
     const sched = await schedule(inst, 10_000n, 1);
     expect(await refusal(run(activities, sched, '2026-11-10', FINANCE))).toMatchObject({ code: 'FEATURE_OFF', extra: { kyb: 'needs_more_info', capability: 'allowances' } });
     const payout = (key: string) => app.services.payouts.request(inst, { payee: { iban: 'IL620108000000099999999', name: 'Building Supplies Ltd' }, amount: { minor: '10000', currency: 'ILS' }, reference: 'roof' }, key, NOW, { kind: 'institution', requestedBy: FINANCE, requesterRole: 'finance' });

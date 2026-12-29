@@ -211,6 +211,8 @@ export class FakeCrowded {
   failIntents = 0;
   /** The host the hosted payment pages are on; a test sets another scheme to see a bad page refused. */
   paymentUrlBase = 'https://pay.fake.invalid';
+  /** The query of a payment page on its collection's path (`/collection/<collection>?<query>`, T-2083); unset: the page is `/<intent>`. */
+  collectionPage: ((intentId: string) => string) | undefined = undefined;
   /** Quotes carry no fee (a malformed quote). */
   quoteWithoutFee = false;
   /** Sub-accounts the tenant may hold; a create past it answers 429 SubscriptionQuotaExceededError (before the key is looked at). */
@@ -360,7 +362,7 @@ export class FakeCrowded {
       ...(i.firstName === undefined ? {} : { firstName: i.firstName }),
       ...(i.lastName === undefined ? {} : { lastName: i.lastName }),
       email: i.email,
-      paymentUrl: `${this.paymentUrlBase}/${i.id}`,
+      paymentUrl: this.collectionPage ? `${this.paymentUrlBase}/collection/${i.collectionId}?${this.collectionPage(i.id)}` : `${this.paymentUrlBase}/${i.id}`,
       ...(i.contactId === undefined ? {} : { contactId: i.contactId }),
       ...(i.successUrl ? { successUrl: i.successUrl } : {}),
       ...(i.failureUrl ? { failureUrl: i.failureUrl } : {}),

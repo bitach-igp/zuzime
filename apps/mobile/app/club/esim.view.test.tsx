@@ -1718,3 +1718,99 @@ describe('TST-ESIM-002 the plan screen says what is known of an order (T-2208, R
     expect(screen.queryByTestId('esim-mine') !== null).toBe(linked);
   });
 });
+
+describe('TST-ESIM-002 a price that rose is shown on the checkout (T-2226, REQ-ESIM-002, REQ-MKT-001)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  function rig(locale: Locale, afterCredit: string | undefined, refused: object) {
+    let at = 0;
+    let listed = '1500';
+    const sent: bigint[] = [];
+    const club = {
+      listCatalogue: async () => ({ items: [{ ...plan, price: usd(listed), ...(afterCredit !== undefined ? { creditApplies: true, priceAfterCredit: usd(afterCredit) } : {}) }] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async ({ expectedPrice }: { expectedPrice: { minor: bigint } }) => {
+        sent.push(expectedPrice.minor);
+        if (sent.length === 1) {
+          listed = '2000';
+          throw new ApiError(409, { type: 'about:blank', title: 'QUOTE_EXPIRED', status: 409, code: 'QUOTE_EXPIRED', ...refused });
+        }
+        return { id: 'o1', sku: plan.sku, state: 'fulfilled', price: usd('2000'), creditApplied: usd('0'), fulfilment: { iccid: '899', installUrl: 'LPA:1$a$b' } };
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const open = async () => {
+      const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => 'key-1' });
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>
+            <EsimPlansView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      await act(async () => void fireEvent.click(screen.getByTestId(`plan-${plan.sku}`)));
+    };
+    const press = () => act(async () => void fireEvent.click(screen.getByTestId('esim-buy')));
+    return { open, press, router, sent, read: () => void (at += READ_MS) };
+  }
+  const text = () => document.body.textContent ?? '';
+  const sum = (locale: Locale, minor: string) => format(fromWire(usd(minor)), intlLocale(locale));
+  const totalLine = (locale: Locale, minor: string) => `${t('checkout.total', locale)}${sum(locale, minor)}`;
+  beforeEach(() => {
+    forgetEsimPurchase();
+    unansweredAsks.clear();
+  });
+
+  it.each(['en', 'he'] as const)('the total is the price now, with the words, and the plan stays (%s)', async (locale) => {
+    const r = rig(locale, undefined, { price: '2000', currency: 'USD' });
+    await r.open();
+    expect(text()).toContain(totalLine(locale, '1500'));
+    await r.press();
+    expect(screen.getByTestId('screen-esim-checkout')).toBeTruthy();
+    expect(text()).toContain(t('esim.price.refused', locale));
+    expect(text()).toContain(totalLine(locale, '2000'));
+    expect(text()).toContain(`${t('checkout.price', locale)}${sum(locale, '2000')}`);
+    expect(text()).not.toContain(sum(locale, '1500'));
+    expect(r.router.current()).toBe('/club/esim');
+    r.read();
+    await r.press();
+    expect([r.sent, r.router.current()]).toEqual([[1500n, 2000n], '/club/esim/install?order=o1']);
+  });
+
+  it.each(['en', 'he'] as const)('a plan the credit covered says it now covers part (%s)', async (locale) => {
+    const r = rig(locale, '0', { price: '500', currency: 'USD' });
+    await r.open();
+    expect(text()).toContain(t('esim.credit.badge', locale));
+    await r.press();
+    expect(text()).toContain(totalLine(locale, '500'));
+    expect(text()).toContain(t('esim.credit.part', locale));
+    expect(text()).not.toContain(t('esim.credit.badge', locale));
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', locale));
+  });
+
+  it.each(['en', 'he'] as const)('a credit that covers nothing now has no line (%s)', async (locale) => {
+    const r = rig(locale, '500', { price: '1500', currency: 'USD' });
+    await r.open();
+    expect(text()).toContain(t('esim.credit.part', locale));
+    await r.press();
+    expect(text()).toContain(totalLine(locale, '1500'));
+    expect(text()).not.toContain(t('esim.credit.part', locale));
+    expect(text()).not.toContain(t('esim.credit.badge', locale));
+    expect(text()).not.toContain(t('checkout.fullPrice', locale));
+  });
+
+  it.each(['en', 'he'] as const)('without a price that can be read the plans show again with the general words (%s)', async (locale) => {
+    const r = rig(locale, undefined, {});
+    await r.open();
+    await r.press();
+    expect(screen.queryByTestId('esim-buy')).toBeNull();
+    expect(screen.getByTestId('screen-esim-plans')).toBeTruthy();
+    expect(text()).toContain(t('common.error.generic', locale));
+    expect(screen.getByTestId(`plan-${plan.sku}`).textContent).toContain(sum(locale, '2000'));
+  });
+
+  it('the words say the price changed and nothing was charged', () => {
+    expect(COPY.en['esim.price.refused']).toMatch(/price changed.*Nothing was charged/);
+    expect(COPY.he['esim.price.refused']).toMatch(/המחיר השתנה.*לא ירד כסף/);
+  });
+});

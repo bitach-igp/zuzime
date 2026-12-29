@@ -15,6 +15,9 @@
 // key, to the accounts of a refund at the provider, and the refund settles; the closing step follows. Not paid: the set-aside goes back to the
 // wallet, the refund ends `failed`, and its load is refunded again by the next Close. Neither is done while the provider may still pay it, and a
 // provider that says it has such a refund afterwards is a case.
+// A call of the provider is written down under the refund's row before it is made (T-2230, load-refunds.ts). While one has no answer the refund is
+// not ended by hand and is asked again under its key. The amount of a refund returned by hand that the provider may still pay stays out of every new
+// refund of the member in its currency: while it is in the wallet the closure reads `blocked`, until the provider reads that refund as failed.
 // A load is refunded only while each of its journals is in force (T-2013), read at the create and at the submit under the lock of the load's row,
 // where a ledger correction of the load looks for the refund. A refund refused at the submit gets its set-aside back and ends `cancelled`.
 // No refund is begun and the account is not closed while a payout of the member has no final state (T-1925, REQ-PO-002): the bank may still
@@ -53,12 +56,13 @@ import { TransferService, type Transfer, type TransferConversion } from '../tran
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { reopenableCase } from './load-cases.ts';
-import { BY_HAND_CASE, BY_HAND_MARKER, byHandCaseKey, closureRefundPrefix, endedByHand, loadOfRefund, paidByHand, PROVIDER_AFTER_HAND, refundCaseKey, refundKey } from './load-refunds.ts';
+import { BY_HAND_CASE, BY_HAND_MARKER, byHandCaseKey, CALL_MARKER, callUnanswered, closureRefundPrefix, endedByHand, loadOfRefund, paidByHand, PROVIDER_AFTER_HAND, REFUSED_MARKER, refundCaseKey, refundKey } from './load-refunds.ts';
 import { openCase } from '../ops/cases.ts';
 import { OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_UNCONFIRMED_CASE, perDiemOpenUnconfirmedKey, unresolvedOpenAttempts } from './member-accounts.ts';
 import { RAIL_CASE, railCaseKey as creditRailCaseKey, STUCK_CASE as CREDIT_STUCK_CASE, stuckCaseKey as creditStuckCaseKey } from './per-diem-credit.ts';
 import { NOTE_PREFIX, legKey, parseMoveNote, STUCK_CASE as MOVE_STUCK_CASE, stuckCaseKey as moveStuckCaseKey } from './per-diem-move.ts';
 import { RESUME_BLOCKED_CASE, resumeBlockedKey } from './per-diem-move-resume.ts';
+import { perDiemRailSql, TOPUP_STUCK_CASE, topUpCaseKey } from './per-diem-topup.ts';
 
 export { refundKey };
 export const REFUND_JOURNAL_KIND = 'refund';
@@ -121,6 +125,19 @@ export const UNRESOLVED_PER_DIEM_SQL = `select ${TRANSFER_COLUMNS}, i.state::tex
       where o.kind = 'allowance' and o.to_party_id = $5`;
 
 /**
+ * T-2089 (REQ-WAL-016): the member's loads on the per-diem rail and the top-ups that have not ended; `$1` is the member's party id. A row that `blocks`
+ * is money not proven to be in the per-diem: a rail load that was collected (`pending_hold`, `pending`; one still `submitted` was not), or a `topup`
+ * that is neither `settled` nor `failed` (an attempt with no transfer yet has its load `pending`). The other rail loads are returned for their cases.
+ * `(to_party_id, created_at desc)` (0003) serves each arm (closure-money-index.test.ts): a load's `to_party_id` is the member, whoever pays it. A
+ * statement of its own, so UNRESOLVED_PER_DIEM_SQL stays the text its desktop plan was read for.
+ */
+export const UNRESOLVED_TOP_UP_SQL = `select t.id, t.state in ('pending_hold', 'pending') as blocks from ops.transfer t
+      where t.to_party_id = $1 and t.kind = 'load' and ${perDiemRailSql('t.id')}
+     union all
+     select t.id, true from ops.transfer t
+      where t.to_party_id = $1 and t.kind = 'topup' and t.state not in ('settled', 'failed')`;
+
+/**
  * T-1333 (REQ-WAL-011): true while per-diem money to or from one of the member's enrolments is not proven ended, read from Zuz's own rows
  * (`ops.transfer`, `ops.case`) only, so a bank outage cannot hide it. A SQL client in (T-1335 passes its transaction), a boolean out; no
  * enrolment, no query. Two-party ledger sends are never per-diem legs: a move's first leg has no `to_party_id`, a credit has no `from_party_id`.
@@ -132,15 +149,19 @@ export const UNRESOLVED_PER_DIEM_SQL = `select ${TRANSFER_COLUMNS}, i.state::tex
  *  - A CREDIT (kind `allowance`, to the member, a `PER_DIEM_NOTE` note naming one of the enrolments) ends only when `settled` or `failed`.
  *  - An open or investigating case on a move (stuck, resume-blocked) or on a credit (stuck, rail conflict) blocks even when the leg reads ended.
  *    The rail arm reads every `allowance` to the member, whatever its note: `railConflict` opens its case on the ledger-made row under the key.
+ *  - A TOP-UP (T-2089) as UNRESOLVED_TOP_UP_SQL reads it, or an open or investigating stuck case on a rail load, whatever the load's state. A rail load
+ *    is admitted through an enrolment of the member, and an enrolment is never taken from them, so no enrolment means no rail load.
  */
 export async function unresolvedPerDiemMoney(db: Pick<SqlClient, 'query'>, partyId: string, enrolmentIds: readonly string[]): Promise<boolean> {
   if (enrolmentIds.length === 0) return false;
+  const topUps = (await db.query<{ id: string; blocks: boolean }>(UNRESOLVED_TOP_UP_SQL, [partyId])).rows;
+  if (topUps.some((t) => t.blocks)) return true;
   const mine = new Set(enrolmentIds);
   const out = legKey('', 'out');
   // The statement is UNRESOLVED_PER_DIEM_SQL; the enrolment ids are read from the note by `parseMoveNote` / `STORED_NOTE` below, the SQL only
   // narrows to rows naming one of them.
   const rows = await db.query<TransferRow>(UNRESOLVED_PER_DIEM_SQL, [[...mine], out, legKey('', 'in'), legKey('', 'undo'), partyId]);
-  const caseKeys: string[] = [];
+  const caseKeys = topUps.map((t) => topUpCaseKey(t.id));
   for (const r of rows.rows) {
     if (r.kind === 'allowance') {
       // A ledger-path allowance under a key a per-diem credit then used (no per-diem note) is the one an `allowance_rail_conflict` case names:
@@ -168,7 +189,7 @@ export async function unresolvedPerDiemMoney(db: Pick<SqlClient, 'query'>, party
     if (workflowId !== undefined) caseKeys.push(moveStuckCaseKey(workflowId));
   }
   if (caseKeys.length === 0) return false;
-  const open = await db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and kind = any($2::text[]) and status in ('open', 'investigating') limit 1`, [caseKeys, [MOVE_STUCK_CASE, RESUME_BLOCKED_CASE, CREDIT_STUCK_CASE, RAIL_CASE]]);
+  const open = await db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and kind = any($2::text[]) and status in ('open', 'investigating') limit 1`, [caseKeys, [MOVE_STUCK_CASE, RESUME_BLOCKED_CASE, CREDIT_STUCK_CASE, RAIL_CASE, TOPUP_STUCK_CASE]]);
   return open.rows.length > 0;
 }
 
@@ -258,7 +279,7 @@ export class ClosureService {
       if (leftToRefund(found, currency) <= 0n) continue;
       for (const load of await this.refundableLoads(partyId, currency)) {
         if (cancelled.has(load.transferId)) continue;
-        const left = leftToRefund(await this.balances(partyId), currency);
+        const left = await this.leftForNew(partyId, currency, await this.balances(partyId));
         if (left <= 0n) break;
         const amount = money(left < load.refundable ? left : load.refundable, currency);
         // A key another Close used first answers with its transfer: the amount is that transfer's.
@@ -342,13 +363,18 @@ export class ClosureService {
       if (await paidByHand(this.d.db, t.id)) await this.tellFinance(t);
       return this.applyRefund(t, await this.readRefund(known), now);
     }
-    if (await paidByHand(this.d.db, t.id)) return t;
+    // T-2230: a marked refund is sent again only while a call of it has no answer.
+    if ((await paidByHand(this.d.db, t.id)) && !(await callUnanswered(this.d.db, t.id))) return t;
+    const call = await this.recordCall(t);
+    if (call === undefined) return (await this.d.transfers.get(t.id))!;
     let answer: Refund;
     try {
       // The vendor refunds in the instrument's currency: for a converted load, that is the conversion's leg.
       answer = await this.d.port.refund({ loadId, amount: t.conversion?.received ?? t.amount }, t.idempotencyKey);
     } catch (e) {
       if (e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE') throw unavailable();
+      // T-2230: any other refusal is final, and is kept before it is acted on.
+      if (e instanceof FundingError) await putMarker(this.d.db, { kind: REFUSED_MARKER, subjectId: t.id, seq: call, value: e.code });
       // T-2132: only a refund whose amount is aside can wait for finance; one without (made before T-2011) ends as any refusal ends it.
       if (e instanceof FundingError && e.code === 'UNSUPPORTED_METHOD' && (await this.journalsOf(t)).held) return this.leaveToFinance(t, now);
       if (e instanceof FundingError) return this.giveBack(t, e.code, e.message.slice(0, 200), now);
@@ -358,6 +384,24 @@ export class ClosureService {
     // A refund the provider failed pays nobody, so there is nothing to check before paying by hand.
     if (answer.status !== 'failed') await this.tellFinance(t, { answer, now });
     return this.applyRefund(t, answer, now);
+  }
+
+  /**
+   * T-2230: before the provider is asked, the call is written down under the lock of the refund's row, where finance's end of it reads it: the refund
+   * is `submitted`, neither paid nor returned. Its number, or undefined when the refund has moved on and the provider is not asked.
+   */
+  private async recordCall(t: Transfer): Promise<number | undefined> {
+    try {
+      return await this.d.db.transaction(async (tx) => {
+        await this.stillAt(t, 'submitted', (j) => !j.returned && !j.settled)(tx);
+        const { seq } = (await tx.query<{ seq: number }>('select coalesce(max(seq), 0)::int + 1 as seq from ops.workflow_marker where kind = $1 and subject_id = $2', [CALL_MARKER, t.id])).rows[0]!;
+        await putMarker(tx, { kind: CALL_MARKER, subjectId: t.id, seq, value: t.idempotencyKey });
+        return seq;
+      });
+    } catch (e) {
+      if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
+      return undefined;
+    }
   }
 
   /**
@@ -414,11 +458,12 @@ export class ClosureService {
 
   /**
    * Under the lock of the refund's row, which it takes: the refund waits to be paid by hand, with its set-aside in force and neither paid nor
-   * returned, and it has no reference but those `byHandReferences` read.
+   * returned, every call of the provider for it has an answer (T-2230), and it has no reference but those `byHandReferences` read.
    */
   async requireByHand(tx: SqlClient, refund: Transfer, references: readonly string[]): Promise<void> {
     await this.stillAt(refund, 'submitted', (j) => j.held !== undefined && !j.settled && !j.returned)(tx);
     if (!(await paidByHand(tx, refund.id))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The refund does not wait to be paid by hand');
+    if (await callUnanswered(tx, refund.id)) throw stillPayable();
     const now = await tx.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'refund' and entity_id = $1`, [refund.id]);
     if (now.rows.some((r) => !references.includes(r.external_id))) throw stillPayable();
   }
@@ -471,10 +516,28 @@ export class ClosureService {
 
   /**
    * The closing step after a refund that was paid by hand, with all its gates: a Close asked for before the member's latest account recovery
-   * leaves the account open. A second run of it posts nothing.
+   * leaves the account open, and so does an account that was used since the payment was recorded. A second run of it posts nothing.
    */
   async closeByHand(refund: Transfer, now: Date): Promise<void> {
-    await this.settle(refund.fromPartyId!, now, refund);
+    await this.settle(refund.fromPartyId!, now, refund, false, true);
+  }
+
+  /**
+   * T-2134: whether the member's account was used since this refund was settled: a posting on an account of theirs, or an event of a transfer
+   * from or to them, that came after it and is not of a refund of their closure. Ordered by the ids of the settle's own posting and event.
+   */
+  private async usedSince(tx: SqlClient, refund: Transfer): Promise<boolean> {
+    const r = await tx.query(
+      `select 1 from ledger.account a join ledger.posting p on p.account_id = a.id join ledger.journal j on j.id = p.journal_id left join ops.transfer t on t.id = j.transfer_id
+        where a.owner_party_id = $1 and coalesce(t.idempotency_key, '') not like $2
+          and p.id > (select max(s.id) from ledger.posting s join ledger.journal sj on sj.id = s.journal_id where sj.idempotency_key = $3)
+       union all
+       select 1 from ops.transfer t join ops.transfer_event e on e.transfer_id = t.id
+        where (t.from_party_id = $1 or t.to_party_id = $1) and t.idempotency_key not like $2 and e.id > (select max(id) from ops.transfer_event where transfer_id = $4)
+       limit 1`,
+      [refund.fromPartyId, `${closureRefundPrefix(refund.fromPartyId!)}%`, refundSettleKey(refund.idempotencyKey), refund.id],
+    );
+    return r.rows.length > 0;
   }
 
   private async readRefund(refundId: string): Promise<Refund> {
@@ -711,91 +774,15 @@ export class ClosureService {
    * A block writes NOTHING inside the transaction: it records what it found, commits, and only then, holding no lock, writes the case. If the
    * process dies in between, the member's next try blocks again and writes it. The end of the sessions and of a staff membership, the audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
-   * Lock order (every path takes its locks left to right):
-   *  - a team change that removes or demotes an admin (`institutions/team.ts`, T-2120): the institution's admin lock, the person's
-   *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row. An approval also
-   *    locks the `org.staff` rows of its approvers and of the person, after the grant's row (`approvals/standing.ts`, T-2124).
-   *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session and passkey rows, Apple and Google link, token and flow rows, the new `identity.social_revocation` row of each revoke (T-2169), the
-   *    member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
-   *    first, then the intents in id order), the new passkey row, and the member's device rows (T-2008). An approval and a card
-   *    authorisation take one intent row alone and no user row, so they take turns with it.
-   *  - a member's sign-out (`auth/tokens.ts`, T-1742): `identity.user_account` `for update`, then the device's session rows, then its device row.
-   *  - the assistants' token endpoint (`oauth/token.ts`): the `agent.authorization_request` or `agent.refresh_token` row, then the `agent.grant` row.
-   *    It takes no user row, and a recovery takes no request or token row, so the two cannot cross. A member's own revoke takes one grant row alone.
-   *  - linking Apple or Google (`auth/social-link-handlers.ts`, T-1918): `identity.user_account` `for share`, the `identity.session` row `for
-   *    share`, then the link and token rows and the new `ops.auth_event` row. Its removal is the same with the account row `for update`. The
-   *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
-   *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
-   *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `identity.social_revocation` rows of their revokes, nothing else.
-   *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
-   *    rows, the step-up rows of the member's other sessions, the one device row, the new `ops.auth_event` row (T-2008), and the audit chain last.
-   *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
-   *    device row, and the audit chain last.
-   *  - an unlink of a staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816, T-2110), two transactions: the party's link key (an
-   *    advisory lock), its `org.staff_idp_link` row, then the audit chain; then the party's link key again, `identity.user_account` `for update`,
-   *    a link row written since, the member's session rows, and the audit chain last. A sign-in through the link only reads that row, behind the
-   *    user row it shares.
-   *  - a staff link completion (`institutions/staff-sso.ts`, T-1131, T-2110): the subject's and the party's link keys in key order,
-   *    `identity.user_account` `for share`, the `identity.session` row `for share`, then the invite's acceptance, the staff and link rows and the
-   *    audit chain. It refuses a live link of the account or of the subject first, so it waits on no other link's row while it holds the chain.
-   *  - a directory removal (`institutions/staff-deprovision.ts`, T-2110): the subject's link key in a transaction of its own, holding nothing
-   *    else; then its `org.staff_idp_link` row, the `institution-staff:` advisory lock, the staff and open grant rows and the audit chain; then,
-   *    after that commit, `identity.user_account` `for update` and the member's session rows.
-   *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
-   *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
-   *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
-   *  - a step-up (`auth/step-up.ts`, T-2009): `identity.user_account` `for share`, the one passkey row, the session's own step-up row, and last the
-   *    expired step-up rows of any session (`skip locked`, so it waits for none).
-   *  - a push token set or cleared by its device (`auth/push-token.ts`, T-2009): `identity.user_account` `for share`, the member's device row, then
-   *    the rows other members have for the same device id.
-   *  - `decide` (ops queue): the `ops.case` row, then `org.member` `for update`.
-   *  - a risk tier change (`p2p/risk-tier-change.ts`): `identity.user_account` `for update`, then the proposal's `ops.approval_request` row, then,
-   *    for an approval, the `member-send-limit:` advisory lock of both send rails, and the audit chain last. It takes no balance row, and nothing
-   *    that holds one of the later three takes the user row, so it takes turns with this closure, a recovery and a send.
-   *  - `MemberAccountService.open`: `org.member` `for update`, then `identity.user_account` `for share`.
-   *  - the per-diem leg claim: the advisory lock on the leg key, then `identity.user_account` `for share`.
-   *  - this closure: the institution's admin lock (a member with an admin seat only), then the member's `institution-staff:` advisory lock
-   *    (T-2120), then `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows `for share` in account-id order, and
-   *    nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only this path writes, serialised by the
-   *    user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It waits for nothing else, makes no port call and writes no case while holding them.
-   *  - this closure after its commit (T-2121), two transactions of their own: the sessions, `identity.user_account` `for update` then the
-   *    member's session rows; then the staff membership, the party's link key, its live `org.staff_idp_link` row, the `institution-staff:`
-   *    advisory lock, the open grant rows, the staff row and the audit chain last (the order of a directory removal). No user row is held there.
-   *  - a staff grant, its approval and an accepted invite (`admin/institutions.ts`, `institutions/team.ts`, T-2121): the `institution-staff:`
-   *    lock, then a plain read of the account's status. A link completion accepts behind the account row it shares, and takes no such lock.
-   *  - a ledger posting (`post`, `postNoOverdraft`, `reverse`): the advisory `wallet:{id}` locks of debited wallets (no-overdraft only), then a
-   *    guard's row lock if any (an `ops.transfer` row), then the `ops.account_balance` rows in account-id order. The ledger core NEVER takes
-   *    `identity.user_account` (a source guard in closure-balance-race.test.ts fails on it). A caller's guard may take it, but only `for share`
-   *    and before the balance rows: T-1351 adds exactly that to the load credit journals (`load`, `load_hold`, `load_release`; load-closed.ts).
-   *  - a refund of this closure (T-2011, T-2013), each step a transaction of its own: its create takes the row of the load it is of and inserts the
-   *    refund; its set-aside takes the `wallet:{id}` advisory lock, the refund's `ops.transfer` row, then the balance rows; its settle and its
-   *    return take the refund's row, then the balance rows; its submit takes the refund's row, then the load's; its cancel and its end the refund's
-   *    row alone; its mark to be paid by hand (T-2132) takes the refund's row, then writes its marker and `ops.case` rows, and the note on that case
-   *    that the provider has the refund takes the refund's row, then the case's. Its end by finance (T-2133, admin/closure-refunds.ts) is one
-   *    transaction: the refund's row, the approval request's row (and its approvers' staff rows), the case's row, the balance rows, then the audit
-   *    chain. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
-   *    steps, then this closing; the case of a refund that stays under way (refund-follow.ts) takes the refund's row, then writes its `ops.case` row.
-   *  - a payout's reversal (`payouts/service.ts` `end`, T-1925): its guard takes the payer's `identity.user_account` `for share`, then the payout's
-   *    `ops.transfer` row, then the balance rows, so it reads `closed` and posts nothing, or this closure waits for it. Nothing that holds a payout's
-   *    row takes the user row.
-   *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
-   *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
-   *    that holds a card hold's lock waits for a transfer row. Ahead of these it takes the `wallet:{id}` locks of the wallets it takes from, and
-   *    the second approval holds its `ops.approval_request` row before all of them (T-2150). Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
-   *    load's row never waits for the row of a refund, so the submit of a refund, here and in load-closed.ts, may wait for the load's.
+   * Lock order of this closure, left to right. The shared list of paths that take these or other locks: docs/ops/lock-order.md.
+   *  - the institution's admin lock (a member with an admin seat only), then the member's `institution-staff:` advisory lock (T-2120), then
+   *    `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows
+   *    `for share` in account-id order, and nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only
+   *    this path writes, serialised by the user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It
+   *    waits for nothing else, makes no port call and writes no case while holding them.
    *  - a load credit journal takes the member's `identity.user_account` `for share` (its guard), THEN the `ops.account_balance` rows in account-id
-   *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so
-   *    they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks. The three then lock
-   *    the load's `ops.transfer` row (T-1460, T-1996), still before the balance rows; the reversals of `fail` lock it too, and no user row.
-   * So of the rows the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
-   * two of them cannot cross. A load credit journal may wait for its load's `ops.transfer` row while holding the user row `for share`; there is
-   * still no cycle, because nothing that holds a load row waits on the user row, and a reversal takes the balance rows in the closure's order. The three journals
-   * take the user row before the load row, never after it; the guard transactions that lock a load row (`failGuard`, `returnGuard`, `liveGuard`,
-   * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
-   * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
-   * path waits for a lock while holding a balance row it is not about to release. Those are row locks. The two advisory locks of this closure
-   * come before every row and use the `institution-staff:` prefix, so the T-1204 P8 table does not change.
+   *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first,
+   *    so they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks.
    *
    * Step 1c (T-1925): then the member's payouts are read on `tx`, with no lock. One with no final state leaves the account open. An ending reverses
    * the payout's journals before it records the state, so one that reads ended here has its money in the purses already, which step 1b saw.
@@ -812,13 +799,13 @@ export class ClosureService {
    *
    * `followed` (T-2014) is the refund that the worker settled, or the oldest that the member's read found under way: a closing that is not the member's
    * Close. Under the user row, which a recovery takes before it writes its hold, a recovery since that refund was made leaves the account open, also
-   * after its hold. `byWorker` is for the audit entry alone.
+   * after its hold. `byWorker` is for the audit entry alone. `byHand` (T-2134): `followed` was paid by hand, and an account used since stays open.
    *
    * Why the pair is race-free: a start that reaches the bank holds `for share` on the member's row from before its bank call until the call's
    * outcome is written, and its leg row (or ref) is written before that. If it commits first, step 2 or 3 sees its ref or unended leg and blocks.
    * If this commit comes first, the start's `for share` read sees `closed` and refuses before any bank call (T-1336).
    */
-  private async settle(partyId: string, now: Date, followed?: Transfer, byWorker = false): Promise<ClosureView> {
+  private async settle(partyId: string, now: Date, followed?: Transfer, byWorker = false, byHand = false): Promise<ClosureView> {
     const refunds = await this.refundTransfers(partyId);
     if (refunds.some(isOpen)) return this.view(partyId, 'refunding', now);
     const found = await this.balances(partyId);
@@ -836,6 +823,7 @@ export class ClosureService {
         if (!row) throw new DomainError('NOT_FOUND', 'Account not found');
         if (row.status === 'closed') return 'already';
         if (followed && (await this.recoveredSince(tx, followed))) return 'left_open';
+        if (followed && byHand && (await this.usedSince(tx, followed))) return 'left_open';
         const held = await this.adminSeat(tx, partyId, ' for share');
         if (held && held !== seat) return 'left_open';
         if (held && !(await otherActiveAdmins(tx, held, partyId))) return 'last_admin';
@@ -877,7 +865,7 @@ export class ClosureService {
     const underWay = await this.underWay(partyId, found, now);
     if (underWay) return underWay;
     // A load can still take what is left (its refund was cancelled in this run): the next Close refunds it.
-    for (const currency of CURRENCIES) if (leftToRefund(found, currency) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
+    for (const currency of CURRENCIES) if ((await this.leftForNew(partyId, currency, found)) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
     return this.blocked(partyId, 'NO_REFUND_SOURCE', now);
   }
 
@@ -1059,7 +1047,8 @@ export class ClosureService {
    * from the instrument; its refunds so far, under every key of the load, are counted on both sides. A load is refunded once: only one whose
    * refunds were all cancelled, never sent, or ended by finance with the amount back in the wallet (T-2133), is refunded again, under its key
    * with the next number. A load with a journal out of force is left out
-   * (T-2013): a correction gave its money back.
+   * (T-2013): a correction gave its money back. So is one with a refund returned by hand that the provider may still pay (T-2134), and one on the
+   * per-diem rail (T-2089): its money went to the per-diem and was never in the purse.
    */
   private async refundableLoads(partyId: string, currency: Currency): Promise<RefundableLoad[]> {
     const r = await this.d.db.query<{ id: string; amount_minor: string; currency: Currency; received_minor: string | null; fx_rate_id: string | null; fx_rate_version: number | null; fx_rate_scaled: string | null; refunded: string; refunded_source: string; tries: number; final: boolean }>(
@@ -1073,14 +1062,15 @@ export class ClosureService {
                   coalesce(bool_or(f.state <> 'cancelled' and not exists (select 1 from ledger.journal n where n.transfer_id = f.id and n.kind = 'reversal' and n.metadata->>'byHand' = 'true')), false) as final
              from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and (f.idempotency_key = $3 || t.id or f.idempotency_key like $3 || t.id || ':%')
          ) r
-        where t.kind = 'load' and t.to_party_id = $1 and coalesce(t.received_currency, t.currency) = $2 and t.state = 'settled'
+        where t.kind = 'load' and t.to_party_id = $1 and coalesce(t.received_currency, t.currency) = $2 and t.state = 'settled' and not ${perDiemRailSql('t.id')}
         order by (select max(e.id) from ops.transfer_event e where e.transfer_id = t.id) desc`,
       [partyId, currency, closureRefundPrefix(partyId), this.d.provider],
     );
     const open = r.rows.filter((x) => !x.final);
     const corrected = await this.corrected(open.map((x) => x.id));
+    const payable = new Set((await this.returnedStillPayable(partyId)).map((x) => x.load));
     return open
-      .filter((x) => !corrected.has(x.id))
+      .filter((x) => !corrected.has(x.id) && !payable.has(x.id))
       .map((x): RefundableLoad => {
         const credited = BigInt(x.received_minor ?? x.amount_minor);
         const first = refundKey(partyId, x.id);
@@ -1089,6 +1079,37 @@ export class ClosureService {
         return { ...base, converted: { credited, paid: money(BigInt(x.amount_minor), x.currency), paidRemaining: BigInt(x.amount_minor) - BigInt(x.refunded_source), rateId: x.fx_rate_id, rateVersion: x.fx_rate_version, rateScaled: BigInt(x.fx_rate_scaled) } };
       })
       .filter((l) => l.refundable > 0n);
+  }
+
+  /**
+   * What the wallet can give to new refunds. The amount of a refund returned by hand that the provider may still pay stays out of it (T-2230).
+   * `balances` are read before the provider is asked, so an amount finance return in between is not in them without being counted.
+   */
+  private async leftForNew(partyId: string, currency: Currency, balances: readonly PurseBalance[]): Promise<bigint> {
+    const left = leftToRefund(balances, currency);
+    if (left <= 0n) return left;
+    return (await this.returnedStillPayable(partyId)).filter((r) => r.currency === currency).reduce((n, r) => n - r.minor, left);
+  }
+
+  /**
+   * T-2134: the member's refunds returned by hand that hold a provider reference not read as `failed`, such as one kept after finance's approval by a
+   * call that was in flight: the load of each and its amount in the purse. It asks the provider, so no lock or transaction is held.
+   */
+  private async returnedStillPayable(partyId: string): Promise<{ load: string; currency: Currency; minor: bigint }[]> {
+    const r = await this.d.db.query<{ id: string; key: string; currency: Currency; amount_minor: string }>(
+      `select f.id, f.idempotency_key as key, f.currency::text as currency, f.amount_minor::text from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and f.idempotency_key like $2
+          and exists (select 1 from ledger.journal n where n.transfer_id = f.id and n.kind = 'reversal' and n.metadata->>'byHand' = 'true')
+          and exists (select 1 from ops.external_ref x where x.entity_type = 'refund' and x.entity_id = f.id)`,
+      [partyId, `${closureRefundPrefix(partyId)}%`],
+    );
+    const out: { load: string; currency: Currency; minor: bigint }[] = [];
+    for (const refund of r.rows) {
+      await this.byHandReferences(refund.id).catch((e: unknown) => {
+        if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
+        out.push({ load: loadOfRefund(refund.key), currency: refund.currency, minor: BigInt(refund.amount_minor) });
+      });
+    }
+    return out;
   }
 
   /** The member's closure refunds, without the cancelled ones: those were never sent. */

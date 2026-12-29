@@ -69,6 +69,27 @@ const LOADS = Object.keys(KIND).filter((k) => KIND[k] === 'load');
 const CORRECTABLE = [...LOADS, 'auth_hold'];
 
 /**
+ * The journal `j` (SQL alias from the caller's own query) is out of force: the chain of reversals on it is of odd length, so a reversal
+ * taken back puts it in force again, and, of a card hold, no late claim is in force (T-2170).
+ */
+const outOfForce = (j: string): string => `((with recursive line(id, n) as (select ${j}.id, 0 union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id) select max(n) % 2 = 1 from line)
+  and not ${lateClaimed(j)})`;
+
+/**
+ * The journal `j` only makes again a movement its chain already counts: some journal an even number of reversals behind it, which moved
+ * the money the same way, is counted itself, so of those only the earliest countable one counts. A journal is not countable when it is
+ * older than `since`, or is a send whose transfer reads reversed (its cancel taken back). `since`, `sends` (the P2P kinds) and `dead`
+ * (the transfer states that read reversed) are SQL from the caller's own query.
+ */
+const onlyPutsBack = (j: string, since: string, sends: string, dead: string): string => `exists (
+  with recursive back(reverses_id, transfer_id, kind, effective_at, n) as (select ${j}.reverses_id, ${j}.transfer_id, ${j}.kind, ${j}.effective_at, 0
+    union all select h.reverses_id, h.transfer_id, h.kind, h.effective_at, b.n + 1 from back b join ledger.journal h on h.id = b.reverses_id)
+  select 1 from back b left join ops.transfer t on t.id = b.transfer_id
+   where b.n >= 2 and b.n % 2 = 0
+     and (${since}::timestamptz is null or b.effective_at >= ${since}::timestamptz)
+     and not coalesce(b.kind = any(${sends}::text[]) and t.state = any(${dead}::text[]), false))`;
+
+/**
  * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
  * released, what those journals posted to the account `wallet` (both are SQL from the caller's own query), and of that what a
  * late claim posted (`late`). They are the journals settlement keys `{hold key}:end` and `{hold key}:late`, so each is found
@@ -140,6 +161,7 @@ const P2P_STATE: Readonly<Record<TransferState, TransactionRow['state']>> = {
   failed: 'reversed',
   reversed: 'reversed',
 };
+const DEAD_SENDS = Object.entries(P2P_STATE).flatMap(([state, reads]) => (reads === 'reversed' ? [state] : []));
 
 interface Row {
   id: string;
@@ -296,10 +318,16 @@ export class TransactionService {
     if (!owned.rowCount) throw new DomainError('NOT_FOUND', 'Purse not found');
   }
 
-  /** Which of these journals another journal reverses. The ids come from a page its reader was already allowed. */
-  async reversedAmong(ids: string[]): Promise<Set<string>> {
-    const r = await this.db.query<{ reverses_id: string }>('select reverses_id from ledger.journal where reverses_id = any($1::uuid[])', [ids]);
-    return new Set(r.rows.map((x) => x.reverses_id));
+  /**
+   * Which of these journals, of any kind, add nothing to what was spent from `since` on: those out of force, and those that only put a
+   * correction back. The ids come from a page its reader was already allowed.
+   */
+  async reversedAmong(ids: string[], since?: Date): Promise<Set<string>> {
+    const r = await this.db.query<{ id: string }>(
+      `select j.id from ledger.journal j where j.id = any($1::uuid[]) and (${outOfForce('j')} or ${onlyPutsBack('j', '$2', '$3', '$4')})`,
+      [ids, since ?? null, P2P, DEAD_SENDS],
+    );
+    return new Set(r.rows.map((x) => x.id));
   }
 
   /** One wallet account's rows, for the member or for their funder (T-0537), who has already been checked. */
@@ -312,13 +340,9 @@ export class TransactionService {
   private async read<R extends Row>(accountId: string, cursor: string | undefined, limit: number, since?: Date, columns = ''): Promise<Page<R>> {
     const after = decodeCursor(cursor);
     // One query whatever the page holds: the page's rows first, then the card, transfer and correction lookups for those rows alone.
-    // A journal is out of force when the chain of reversals on it is of odd length: a reversal taken back puts it in force again.
     const r = await this.db.query<R>(
       `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state,
-              case when p.kind = any($8::text[]) and p.reverses_id is null then
-                (with recursive line(id, n) as (select p.id, 0 union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id) select max(n) % 2 = 1 from line)
-                and not ${lateClaimed('p')}
-              else false end as corrected${columns}
+              case when p.kind = any($8::text[]) and p.reverses_id is null then ${outOfForce('p')} else false end as corrected${columns}
          from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.transfer_id, j.effective_at, j.metadata, p.amount_minor, p.currency
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id
                 where p.account_id = $1 and j.kind <> all($2::text[])
