@@ -28,6 +28,12 @@ const MONEY_EXTRA: readonly ReleaseGate[] = [
 
 export const APPROVALS_REQUIRED = 2;
 
+/** The console environments (`ADMIN_ENVIRONMENT`) where the checklist is information only (T-2273). */
+const INFORMATIONAL_IN: ReadonlySet<string | undefined> = new Set(['local', 'preview', 'staging']);
+/** Whether the checklist holds a flip to on: everywhere but the environments named above, so a value not known here holds as production does. */
+export const checklistEnforced = (environment: string | undefined): boolean => !INFORMATIONAL_IN.has(environment);
+export const CHECKLIST_INFO_COPY = 'The checklist is information only in this environment: it is not enforced and not saved here.';
+
 /** Gates that apply to a flag. The last gate (two admins approve) is enforced by the approval flow, not a tick. */
 export function gatesFor(flagKey: string): readonly ReleaseGate[] {
   return isMoneyFlag(flagKey) ? [...COMMON, ...MONEY_EXTRA] : COMMON;
@@ -41,10 +47,10 @@ export interface FlipEvaluation {
   ready: boolean;
 }
 
-/** Turning a flag ON needs every gate ticked and two distinct approvers. Turning OFF never waits on gates. */
-export function evaluateFlip(flagKey: string, ticked: readonly string[], approvers: readonly string[], to = true): FlipEvaluation {
+/** Turning a flag ON needs every gate ticked (where the checklist is `enforced`) and two distinct approvers. Turning OFF never waits on gates. */
+export function evaluateFlip(flagKey: string, ticked: readonly string[], approvers: readonly string[], to = true, enforced = true): FlipEvaluation {
   const distinct = new Set(approvers).size;
-  if (!to) return { gatesComplete: true, missing: [], approvals: distinct, approvalsRequired: APPROVALS_REQUIRED, ready: distinct >= APPROVALS_REQUIRED };
+  if (!to || !enforced) return { gatesComplete: true, missing: [], approvals: distinct, approvalsRequired: APPROVALS_REQUIRED, ready: distinct >= APPROVALS_REQUIRED };
   const missing = gatesFor(flagKey).filter((g) => !ticked.includes(g.id)).map((g) => g.id);
   return { gatesComplete: missing.length === 0, missing, approvals: distinct, approvalsRequired: APPROVALS_REQUIRED, ready: missing.length === 0 && distinct >= APPROVALS_REQUIRED };
 }
