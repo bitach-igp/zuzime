@@ -2,7 +2,7 @@
 // Idempotency-Key that names it. The catalogue lists what a new order may buy: an active item whose flag is on (T-1830). An item the member's
 // plan credit covers says what an order of one would charge now, by the quote the order itself uses (T-1835, REQ-ESIM-002). The two reads
 // of a member's own orders need the bearer alone and follow no flag (T-1834).
-import { money, toWire } from '@zuz/domain';
+import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
@@ -12,6 +12,17 @@ import type { CreditService } from './credit.ts';
 import { AddonOrderReads } from './order-reads.ts';
 import type { AddonOrderService } from './orders.ts';
 import { addonOnSale } from './provider-flag.ts';
+
+/** The body's `expectedPrice` (T-2225) as Money; whether it fits the item is the order's to judge. */
+function parseExpectedPrice(v: unknown): Money {
+  try {
+    const w = v as { minor: string; currency: string };
+    if (typeof w.minor === 'string') return fromWire(w);
+  } catch {
+    // The answer below.
+  }
+  throw new DomainError('VALIDATION_FAILED', 'expectedPrice must be { minor, currency } in USD or ILS');
+}
 
 export function addonHandlers({ db, orders, memberships, credit, stepUp, flags }: { db: Database; orders: AddonOrderService; memberships: MembershipService; credit: Pick<CreditService, 'quote'>; stepUp: StepUpService; flags: Pick<FeatureFlags, 'isOn'> }): Record<string, Handler> {
   const reads = new AddonOrderReads(db);
@@ -43,9 +54,10 @@ export function addonHandlers({ db, orders, memberships, credit, stepUp, flags }
     createAddonOrder: route(async (req) => {
       const p = requirePrincipal(req);
       await requireStepUp(stepUp, req);
-      const b = req.body as { sku: string; quantity?: number; disclosuresAcknowledged?: boolean };
+      const b = req.body as { sku: string; quantity?: number; disclosuresAcknowledged?: boolean; expectedPrice?: unknown };
+      const expectedPrice = b.expectedPrice === undefined ? undefined : parseExpectedPrice(b.expectedPrice);
       const membership = await memberships.forMember(p.partyId);
-      const order = await orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
+      const order = await orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}), ...(expectedPrice ? { expectedPrice } : {}) }, req.now);
       return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
     }),
   };

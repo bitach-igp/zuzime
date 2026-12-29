@@ -1,9 +1,11 @@
 // The member's funding details (T-0738, REQ-WAL-002, ADR-018 option 2). TST-WAL-002: legal first and last name, email and an optional date of
 // birth (or an invitation email only) are asked once and kept sealed; only the caller reads them back; the reader gives SubAccountService
 // `{ owner }` (the mobile unsealed from the account row) or `{ inviteEmail }`, and nothing when no row exists. Fixture data only.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
@@ -83,6 +85,26 @@ describe('TST-WAL-002: the funding details', () => {
     expect(await app.services.fundingDetails.read(lone)).toBeUndefined();
   });
 
+  it("`emailOf` opens the member's own email alone; an invitation email, an erased row and no row are `undefined` (T-2097)", async () => {
+    const [own, invited, erased] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    const { fundingDetails, pii } = app.services;
+    for (const p of [own, erased]) await fundingDetails.set(p, OWNER, NOW);
+    await fundingDetails.set(invited, { inviteEmail: 'sarah.parent@example.test' }, NOW);
+    const open = vi.spyOn(pii, 'open');
+    expect(await fundingDetails.emailOf(own)).toBe(OWNER.email);
+    expect(open.mock.calls.map(([, column]) => column)).toEqual(['identity.member_funding_details.email']);
+    expect(await fundingDetails.emailOf(invited)).toBeUndefined();
+    // The app here keeps its accounts in memory; the erasure needs a row.
+    const accounts = new PostgresIdentityRepository(db, pii);
+    await accounts.createUser({ partyId: erased, phone: '+14155550129', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await accounts.setUserStatus(erased, 'closed');
+    await db.query('select identity.erase_closed_party($1::uuid, $2::bytea, $3::bytea)', [erased, randomBytes(32), pii.seal('', 'identity.user_account.phone')]);
+    expect(await fundingDetails.emailOf(erased)).toBeUndefined();
+    expect(await fundingDetails.emailOf(uuidv7(NOW))).toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(1);
+    open.mockRestore();
+  });
+
   it('refuses bad input naming the field, changes nothing, and echoes no value', async () => {
     const ok = { firstName: 'Sarah', lastName: 'Cohen', email: 'sarah.cohen@example.test' };
     const cases: Array<[Record<string, unknown>, string]> = [
@@ -125,6 +147,43 @@ describe('TST-WAL-002: the funding details', () => {
     expect(rows.length).toBeGreaterThan(0);
     expect(JSON.stringify(rows)).not.toMatch(/Sarah|Cohen|example\.test|1991|Dana|Mizrahi/);
     expect(rows[0]!.payload).toMatchObject({ fields: expect.any(Array) });
+  });
+
+  describe('`write`, for a caller that has its own transaction and audit entry (T-2078)', () => {
+    const entries = async () => (await db.query<{ seq: number; actor_id: string; actor_role: string; action: string; subject: string; reason: string; payload: unknown }>('select seq, actor_id, actor_role, action, subject, reason, payload from audit.entry order by seq')).rows;
+
+    it('`set` stores and writes its one entry as before', async () => {
+      const party = uuidv7(NOW);
+      const before = await entries();
+      expect(await app.services.fundingDetails.set(party, OWNER, NOW)).toEqual({ ...OWNER, updatedAt: NOW.toISOString() });
+      expect(await app.services.fundingDetails.get(party)).toEqual({ ...OWNER, updatedAt: NOW.toISOString() });
+      const added = (await entries()).slice(before.length);
+      expect(added).toMatchObject([{ actor_id: party, actor_role: 'member', action: 'member.funding_details.update', subject: party, reason: 'member set their funding details', payload: { fields: ['firstName', 'lastName', 'email', 'dateOfBirth'] } }]);
+      expect(added).toHaveLength(1);
+    });
+
+    it('`write` stores the same row, sealed under the same columns, replaces an earlier one, and adds no entry', async () => {
+      const party = uuidv7(NOW);
+      const before = await entries();
+      const write = (input: Record<string, unknown>) => db.transaction((tx) => app.services.fundingDetails.write(tx, party, parseFundingDetails(input, NOW), NOW));
+      await write({ inviteEmail: 'sarah.parent@example.test' });
+      expect(await app.services.fundingDetails.get(party)).toEqual({ inviteEmail: 'sarah.parent@example.test', updatedAt: NOW.toISOString() });
+      await write(OWNER);
+      expect(await app.services.fundingDetails.get(party)).toEqual({ ...OWNER, updatedAt: NOW.toISOString() });
+      const raw = bytes(await stored(party));
+      for (const v of ['Sarah', 'Cohen', 'example.test', '1991']) expect(raw).not.toContain(v);
+      expect(await entries()).toEqual(before);
+    });
+
+    it('`write` is undone with its transaction', async () => {
+      const party = uuidv7(NOW);
+      const write = db.transaction(async (tx) => {
+        await app.services.fundingDetails.write(tx, party, parseFundingDetails(OWNER, NOW), NOW);
+        throw new Error('undo');
+      });
+      await expect(write).rejects.toThrow('undo');
+      expect(await stored(party)).toBeUndefined();
+    });
   });
 
   it('migration grants: club_app may select, insert and update the table and nothing else', async () => {

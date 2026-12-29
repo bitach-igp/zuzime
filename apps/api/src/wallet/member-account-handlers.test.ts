@@ -15,6 +15,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import type { OwnerDetailsReader, SubAccountOwnerDetails } from './sub-accounts.ts';
+import { testPii } from '../test-accounts.ts';
 import { decideKyb } from '../test-institution.ts';
 import { PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF } from './member-accounts.ts';
 import { openKeySubject, PER_DIEM_OPEN_KEY_KIND } from './member-account-handlers.ts';
@@ -420,7 +421,7 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
 describe('per-diem for enrolments named in configuration (T-1902, TST-WAL-002)', () => {
   const ADULT = '1990-05-05';
   const named = (ids: string[], o: { appEnv?: 'staging' | 'prod'; crowdedBinding?: 'sandbox' | 'live' } = {}) =>
-    build(true, signing, false, { appEnv: o.appEnv ?? 'staging', perDiemTest: { enrolments: ids, crowdedBinding: o.crowdedBinding ?? 'sandbox' } });
+    build(true, signing, false, { appEnv: o.appEnv ?? 'staging', pii: testPii, perDiemTest: { enrolments: ids, crowdedBinding: o.crowdedBinding ?? 'sandbox' } });
   /** Refused with the answer the app gives with no rule wired, the trace id apart. */
   const refused = async (app: App, id: string) => {
     sim.calls = [];

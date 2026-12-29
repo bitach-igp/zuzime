@@ -1,16 +1,22 @@
 // Complaints through /admin/complaints (T-0908, REQ-CMP-002), end to end over the dispatcher and
 // PGlite. TST-CMP-002: acknowledge and resolve stamp the acting staff subject and the API clock, the
 // SLA clocks run from openedAt (which a back-dated log keeps honest), and the export rows are the table.
+// T-2182: a complaint is logged for a person with an account, whatever the account's state.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
-import { uuidv7 } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { AuditService } from '../audit/service.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { ErasureService } from '../identity/erasure.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
-import type { Complaint } from './complaints.ts';
+import { ComplaintService, type Complaint } from './complaints.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -32,6 +38,7 @@ beforeAll(async () => {
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
   app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
+  await signedUp(app.services.identity, noa);
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -72,6 +79,45 @@ describe('logging a complaint', () => {
     expect((await call('GET', '/v1/admin/complaints')).status).toBe(401);
     const member = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, noa), roles: ['member'], deviceId: 'd1' });
     expect((await call('GET', '/v1/admin/complaints', undefined, member.accessToken)).status).toBe(403);
+  });
+});
+
+describe('the person of a complaint (T-2182, TST-CMP-002)', () => {
+  const written = async () => (await db.query<{ complaints: number; audits: number }>(`select (select count(*)::int from ops.complaint) as complaints, (select count(*)::int from audit.entry where action = 'complaint.opened') as audits`)).rows[0]!;
+  const account = (partyId: string, status: 'active' | 'closed') => app.services.identity.createUser({ partyId, phone: `+999${partyId.slice(-10)}`, status, roles: ['member'], createdAt: NOW.toISOString() });
+
+  it('answers 422 naming partyId for an id that is no person we know, and writes nothing', async () => {
+    const before = await written();
+    for (const partyId of [uuidv7(NOW), 'noa']) {
+      const r = await log('ops-1', { partyId });
+      expect([r.status, r.body], partyId).toEqual([422, expect.objectContaining({ code: 'VALIDATION_FAILED', field: 'partyId' })]);
+    }
+    expect(await written()).toEqual(before);
+  });
+
+  it('accepts a closed person', async () => {
+    const partyId = uuidv7(NOW);
+    await account(partyId, 'closed');
+    const r = await log('ops-1', { partyId });
+    expect([r.status, (r.body as Complaint).partyId]).toEqual([201, partyId]);
+  });
+
+  it('accepts an erased person', async () => {
+    const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+    const identity = new PostgresIdentityRepository(db, pii);
+    const audit = new AuditService(db);
+    const partyId = uuidv7(NOW);
+    await identity.createUser({ partyId, phone: '+999000000001', status: 'closed', roles: ['member'], createdAt: NOW.toISOString() });
+    expect(await new ErasureService({ db, pii, audit }).eraseClosed(partyId, NOW)).toBe(true);
+    const c = await new ComplaintService(db, audit, identity).open({ partyId, channel: 'bank', category: 'closure', summary: 'Asked after closing' }, { subject: 's-1', partyId: uuidv7(NOW), role: 'ops' }, NOW);
+    expect(c.partyId).toBe(partyId);
+  });
+
+  it('takes the id in either letter case and stores it lowercased', async () => {
+    const partyId = uuidv7(NOW);
+    await account(partyId, 'active');
+    const r = await log('ops-1', { partyId: partyId.toUpperCase() });
+    expect([r.status, (r.body as Complaint).partyId]).toEqual([201, partyId]);
   });
 });
 

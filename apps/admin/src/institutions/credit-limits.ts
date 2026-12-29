@@ -48,7 +48,7 @@ const ERROR_WORDS: Record<string, string> = {
   RATE_LIMITED: 'Too many requests. Wait a minute, then look at the limits and proposals below before trying again.',
   PROPOSE_CONFLICT: 'This form already proposed a different limit. Look at the proposals below, then reload the page.',
   PROPOSE_SETTLED: 'That proposal was already decided or has expired, so nothing new is waiting. Look at the limits below.',
-  PROPOSE_UNKNOWN: 'No answer came back, so we do not know whether the limit was proposed. Look at the proposals below before trying again.',
+  PROPOSE_UNKNOWN: 'No answer came back, so we do not know whether the limit was proposed. Press Propose limit again without changing anything: the same press, with nothing changed, cannot make a second proposal. If you reload the page, look at the proposals before trying again.',
   APPROVE_CONFLICT: 'The approval was refused: the proposal was already decided or has expired, or you already decided it. Look at the limits below.',
   APPROVE_UNKNOWN: 'No answer came back, so we do not know whether the limit was approved. Look at the limits below before trying again.',
   APPROVE_NOT_SENT: 'The proposals could not be read, so the approval was not sent. Look at the limits below before trying again.',
@@ -63,4 +63,32 @@ const ERROR_WORDS: Record<string, string> = {
 export function creditErrorWords(code: string | undefined): string | undefined {
   if (code === undefined) return undefined;
   return Object.hasOwn(ERROR_WORDS, code) ? ERROR_WORDS[code] : 'Something went wrong. Look at the limits and proposals below before trying again.';
+}
+
+/** A refused proposal is answered on the form that made it (T-2212), so these words do not point at a list on the page. */
+const PROPOSE_WORDS: Record<string, string> = {
+  INVALID: 'The API refused the entry, so this press proposed nothing. Check the amount and the reason, then press Propose limit again.',
+  RATE_LIMITED: 'Too many requests, so this press proposed nothing. Wait a minute, then press Propose limit again.',
+};
+const PROPOSE_STATUS: Record<string, number> = { INVALID: 422, KYB_CLOSED: 409, RATE_LIMITED: 429, FORBIDDEN: 403, NOT_FOUND: 404 };
+export const proposeRefusal = (code: string): { status: number; words: string } => ({ status: PROPOSE_STATUS[code] ?? 503, words: PROPOSE_WORDS[code] ?? creditErrorWords(code)! });
+
+const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c]!);
+
+export interface LimitTyped {
+  currency?: string | undefined;
+  amount?: string | undefined;
+  reason?: string | undefined;
+  key?: string | undefined;
+}
+
+/**
+ * The proposal form given back to a plain post that was refused: the same attempt key and what was typed, in the answer's body and
+ * never in an address. `back` is the credit limits page's path.
+ */
+export function proposeRetryPage(back: string, typed: LimitTyped, words: string): string {
+  const v = (s: string | undefined) => escapeHtml(s ?? '');
+  const option = (c: 'ILS' | 'USD') => `<option value="${c}"${typed.currency === c ? ' selected' : ''}>${c}</option>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Propose a limit</title></head><body><main><h1>Propose a limit</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${v(back)}/actions"><input type="hidden" name="action" value="propose"><input type="hidden" name="key" value="${v(typed.key)}"><p><label>Currency<br><select name="currency">${option('ILS')}${option('USD')}</select></label></p><p><label>Limit<br><input name="amount" required maxlength="26" inputmode="decimal" autocomplete="off" value="${v(typed.amount)}"></label></p><p><label>Reason<br><input name="reason" dir="auto" maxlength="${REASON_MAX}" required value="${v(typed.reason)}"></label></p><p><button type="submit">Propose limit</button></p></form><p><a href="${v(back)}">Back to credit limits</a></p></main></body></html>`;
 }

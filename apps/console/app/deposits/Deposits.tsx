@@ -1,10 +1,11 @@
 'use client';
 // Deposits' interactive half (T-0630): the pull form. The decisions (the amount, the step-up retry, keeping the
-// attempt's key until the pull lands) live in src/deposits.ts; this renders them.
+// key until the pull has a clear answer) live in src/deposits.ts; this renders them.
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
-import { errorKey, submitPull, type Attempt, type Outcome, type PullDeps } from '../../src/deposits.ts';
+import { noteKey, submitPull, type Outcome, type PullDeps } from '../../src/deposits.ts';
 import { t, type Locale } from '../../src/i18n.ts';
+import type { Kept } from '../../src/keyed.ts';
 import { passkeyStepUp } from '../step-up-flow.ts';
 import * as actions from './actions.ts';
 
@@ -13,23 +14,21 @@ const deps: PullDeps = { create: actions.createAchPull, stepUp: passkeyStepUp, n
 function Problem({ outcome, locale }: { outcome: Outcome | undefined; locale: Locale }) {
   if (!outcome || outcome.kind === 'done') return null;
   if (outcome.kind === 'invalid') return <p role="alert" className="error" data-testid="pull-problem">{t('deposits.form.problem', locale)}</p>;
-  if (outcome.kind === 'cancelled') return <p role="alert" className="error" data-testid="pull-cancelled">{t('deposits.cancelled', locale)}</p>;
-  return <p role="alert" className="error" data-testid="pull-error">{t(errorKey(outcome.code), locale)}</p>;
+  return <p role="alert" className="error" data-testid={`pull-${outcome.kind}`}>{t(noteKey(outcome), locale)}</p>;
 }
 
 export function NewPull({ locale }: { locale: Locale }) {
   const router = useRouter();
   const [amountText, setAmountText] = useState('');
-  const [attempt, setAttempt] = useState<Attempt | undefined>();
+  const [kept] = useState<Kept>(() => new Map());
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | undefined>();
   const submit = async () => {
     setBusy(true);
-    const r = await submitPull(deps, amountText, attempt);
+    const o = await submitPull(deps, amountText, kept);
     setBusy(false);
-    setAttempt(r.attempt);
-    setOutcome(r.outcome);
-    if (r.outcome.kind === 'done') {
+    setOutcome(o);
+    if (o.kind === 'done') {
       setAmountText('');
       router.refresh();
     }

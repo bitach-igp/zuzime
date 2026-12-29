@@ -253,7 +253,7 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
     const party = uuidv7(NOW);
     await approveT2(party);
     const virtual = (await cards.forParty(party))[0]!;
-    const ordered = await physical.order(party, HOME, `words-order-${code}`, NOW);
+    const ordered = await physical.order(party, HOME, `words-order-${code}`, NOW, {});
     const digits = (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [ordered.id])).rows[0]!.last4;
     const other = uuidv7(NOW);
     await approveT2(other);
@@ -265,9 +265,9 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
       ['virtual controls', () => cards.updateControls(party, virtual.id, { online: false }, `words-controls-${code}`, NOW, {})],
       ['virtual details', () => cards.detailsToken(party, virtual.id)],
       ['virtual close', () => physical.close(party, virtual.id, 'lost', `words-close-v-${code}`, NOW)],
-      ['physical activation', () => physical.activate(party, ordered.id, digits, `words-activate-${code}`, NOW)],
+      ['physical activation', () => physical.activate(party, ordered.id, digits, `words-activate-${code}`, NOW, {})],
       ['physical close', () => physical.close(party, ordered.id, 'lost', `words-close-p-${code}`, NOW)],
-      ['physical order', () => physical.order(other, HOME, `words-order-other-${code}`, NOW)],
+      ['physical order', () => physical.order(other, HOME, `words-order-other-${code}`, NOW, {})],
     ];
     for (const [name, change] of changes) {
       const refused = (await change().then(() => undefined, (e: unknown) => e)) as DomainError;
@@ -294,7 +294,7 @@ describe('the digits of a card not yet activated (TST-CRD-009, REQ-CRD-009)', ()
     await approveT2(party);
     const virtual = (await cards.forParty(party))[0]!;
     expect(virtual.last4).toMatch(/^.{4}$/);
-    const ordered = await physical.order(party, HOME, 'digits-order-1', NOW);
+    const ordered = await physical.order(party, HOME, 'digits-order-1', NOW, {});
     expect(ordered).not.toHaveProperty('last4');
     const stored = (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [ordered.id])).rows[0]!.last4;
     for (const [status, shown] of [['inactive', false], ['active', true], ['frozen', true], ['closed', true]] as const) {
@@ -307,7 +307,7 @@ describe('the digits of a card not yet activated (TST-CRD-009, REQ-CRD-009)', ()
       }
     }
     // A replacement for the closed one is inactive again.
-    const replacement = await physical.order(party, HOME, 'digits-order-2', NOW);
+    const replacement = await physical.order(party, HOME, 'digits-order-2', NOW, {});
     expect(replacement).toMatchObject({ status: 'inactive' });
     expect(replacement).not.toHaveProperty('last4');
     expect((await cards.getCard(party, virtual.id))!.last4).toBe(virtual.last4);
@@ -781,6 +781,56 @@ describe('a change of a card takes what the processor holds (T-2157, TST-CRD-004
     const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'frozen', `f:${m.id}`, later(1), {}));
     await expect(cut.setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
     expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it.each(['member', 'funder'] as const)('after a freeze whose answer was lost, an unfreeze by the %s reaches the processor, once per key, and the row and the processor read active', async (by) => {
+    const m = await funded();
+    const who = by === 'funder' ? m.funder : m.party;
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status]).toEqual(['active', 'frozen']);
+    expect(await app.services.cards.setStatus(who, m.id, 'active', `b:${m.id}`, later(1), {})).toMatchObject({ status: 'active' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['active', 'active', 'active']);
+    const spy = vi.spyOn(sim(), 'setStatus');
+    await app.services.cards.setStatus(who, m.id, 'active', `b:${m.id}`, later(2), {});
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    // The unfreeze is a later write of the status than the freeze that did not finish.
+    await expect(app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, later(3), {})).rejects.toMatchObject(sendAgain);
+  });
+
+  it('in the recovery hold an unfreeze of a card that reads active answers it as it stands, and the processor is asked only from the end of the hold', async () => {
+    const m = await member();
+    const held = { restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() };
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const spy = vi.spyOn(sim(), 'setStatus');
+    expect(await app.services.cards.setStatus(m.party, m.id, 'active', `b:${m.id}`, later(1), held)).toMatchObject({ status: 'active' });
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    expect((await m.held()).status).toBe('frozen');
+    await app.services.cards.setStatus(m.party, m.id, 'active', `b:${m.id}`, new Date(NOW.getTime() + RECOVERY_HOLD_MS), held);
+    expect((await m.held()).status).toBe('active');
+  });
+
+  it.each(['before', 'after'] as const)('an unfreeze of a card that reads active, with a freeze made %s the processor takes it: the freeze stands', async (when) => {
+    const m = await funded();
+    const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'frozen', `f:${m.id}`, later(1), {}), when);
+    await expect(cut.setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('a freeze that an unfreeze of the card, still reading active, overtakes is asked again and stands', async () => {
+    const m = await funded();
+    const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'active', `f:${m.id}`, later(1), {}));
+    expect(await cut.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).toMatchObject({ status: 'frozen' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('an unfreeze of a card that reads active, with the processor unreachable, answers PROVIDER_UNAVAILABLE and the row is as it was', async () => {
+    const m = await member();
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const before = await m.stored();
+    await expect(scripted(['down']).setStatus(m.party, m.id, 'active', `b:${m.id}`, later(1), {})).rejects.toMatchObject(unavailable);
+    expect([await m.stored(), await m.token(), (await m.held()).status]).toEqual([before, 'active', 'frozen']);
   });
 
   it('an unfreeze whose answer is lost leaves the processor frozen, as the row is', async () => {

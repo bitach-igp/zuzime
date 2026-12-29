@@ -2462,12 +2462,9 @@ describe.each([
         l.vendor.status = status;
         const t = await l.row();
         const again = t.state === 'pending_hold' ? l.service().release(t, DUE) : status === 'succeeded' ? l.hook(l.service(), status) : l.service().hold(t, HOLD_UNTIL, DUE);
-        // The release job is refused a held load; a submitted one answers as it stands, and finance is told (T-2159).
-        if (t.state === 'pending_hold') await expect(again).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-        else {
-          await expect(again).resolves.toMatchObject({ state: point.state });
-          expect(await l.told()).toHaveLength(1);
-        }
+        // Held or submitted, the load answers as it stands, and finance is told (T-2159, T-2232).
+        await expect(again).resolves.toMatchObject({ state: point.state });
+        expect(await l.told()).toHaveLength(1);
         expect((await l.row()).state).toBe(point.state);
         expect(await l.posted()).toEqual(before);
       }
@@ -2505,6 +2502,27 @@ describe.each([
     l.vendor.status = 'failed';
     await l.sweep(l.service());
     await l.expectEnd('failed', 'the next failure');
+  });
+
+  it('the release of a held load whose hold is reversed answers it as it stands while the vendor shows the money: one case, no journal, no credit; a failed read then fails it once (T-2232)', async () => {
+    const l = await stoppedAt('before the failed state, the row pending_hold')();
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_account', $1, 'simulator', $2)`, [l.party, `a:${l.party}`]);
+    const credit = vi.fn(async () => ({ status: 'credited' as const }));
+    const before = await l.posted();
+    const row = await l.row();
+    for (const status of ['succeeded', 'on_hold'] as const) {
+      l.vendor.status = status;
+      await expect(l.release(l.service(undefined, { creditWallet: credit })), status).resolves.toEqual(row);
+    }
+    expect(await l.row()).toEqual(row);
+    expect(await l.told()).toMatchObject([{ status: 'open', payload: { reason: 'journal_reversed', vendorStatus: 'succeeded', memberPartyId: l.party } }]);
+    expect(await l.posted()).toEqual(before);
+    expect(credit).not.toHaveBeenCalled();
+    l.vendor.status = 'failed';
+    await l.release(l.service(undefined, { creditWallet: credit }));
+    await l.release(l.service());
+    await l.expectEnd('failed', 'the failed read');
+    expect(credit).not.toHaveBeenCalled();
   });
 
   it('a load with nothing reversed opens no such case', async () => {
@@ -2567,11 +2585,11 @@ describe.each([
     await l.expectEnd('failed', 'the failure');
   });
 
-  it('a failure that looked before a release posts and its run stops reverses the hold, and the release is refused', async () => {
+  it('a failure that looked before a release posts and its run stops reverses the hold, and that release posts nothing', async () => {
     const l = start('ach');
     await l.run(l.service());
     // The hold is reversed by then: no release posts behind it.
-    await failWhile(l, () => expect(l.release(l.service({ after: releaseKey }))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }));
+    await failWhile(l, () => expect(l.release(l.service({ after: releaseKey }))).resolves.toMatchObject({ state: 'pending_hold' }));
     await l.expectEnd('failed', 'the failure');
     expect(await l.posted()).toEqual(['hold', 'hold:reversal']);
   });
@@ -2650,8 +2668,7 @@ describe.each([
       const svc = l.service(undefined, { creditWallet: credit });
       await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_account', $1, 'simulator', $2)`, [l.party, `a:${l.party}`]);
       l.vendor.status = 'succeeded';
-      if (point.method === 'card') await expect(l.hook(svc, 'succeeded')).resolves.toMatchObject({ state: point.state });
-      else await expect(l.release(svc)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      await expect(point.method === 'card' ? l.hook(svc, 'succeeded') : l.release(svc)).resolves.toMatchObject({ state: point.state });
       expect(credit).not.toHaveBeenCalled();
     }
   });

@@ -1,6 +1,6 @@
 // Nightly hosted-load reconciliation, the run (T-1470, REQ-LED-004, REQ-WAL-003, REQ-WAL-002). Each Crowded hosted load in the window is read once
 // through the funding port, paced and bounded; then its transfer and journals are read again and handed to `compare` (T-1472: the money classes;
-// T-1473 adds the rest). Our code writes only `ops.case` rows: no journal, no state change, no vendor write.
+// T-1473 adds the rest; T-2090: a load on the per-diem rail is checked against its top-up instead of journals). Our code writes only `ops.case` rows: no journal, no state change, no vendor write.
 //
 // A run that has read never throws and never reads twice in one Israel day in one process (the shared `daily()` retries a thrown run, or a failed
 // `record`, every minute, and a re-read of up to 4,500 loads a minute would starve the webhooks and the load sweep). Only the window query throws.
@@ -13,14 +13,16 @@
 import type { Database } from '../db.ts';
 import type { FundingPort, Load as VendorLoad, Market } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
-import { toWire } from '@zuz/domain';
+import { toWire, type Money } from '@zuz/domain';
 import { openCase } from '../ops/cases.ts';
 import { closedKey } from './load-closed.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 import { livePaymentIds, openPaidAfterFailureCase, PAGE_EXPIRED, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
-import { holdKey, settleKey } from '../transfers/journal-keys.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
+import type { TransferState } from '../transfers/state-machine.ts';
 import type { LoadService } from './loads.ts';
+import { isPerDiemRail, MAX_ATTEMPTS, SEND_MARKER, topUpCaseKey, topUpKey } from './per-diem-topup.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
 
 /** A load is read while not terminal or changed within this: 120 days, for card chargebacks (about 120 days) and ACH returns (about 60), owner decision F3 (T-1477). */
@@ -42,6 +44,8 @@ export const RECON_ERROR_STOP = 10;
 export const RECON_BOOK_GRACE_MS = 3_600_000;
 /** A `submitted` load Crowded still reads `processing` this long after it was made is stuck: longer than ACH processing plus `CROWDED_ACH_HOLD_DAYS` (T-1473). */
 export const RECON_STUCK_AFTER_MS = 10 * 86_400_000;
+/** A rail load the vendor reads paid with no settled top-up more than this after its hold date is `topup_missing` (T-2090). */
+export const RECON_TOPUP_GRACE_MS = 86_400_000;
 
 export interface HostedLoadReconReport {
   day: string;
@@ -94,6 +98,12 @@ type Open = (reason: string, dedupeKey: string, payload: Record<string, unknown>
 interface Row {
   id: string;
   load_id: string;
+}
+
+/** One top-up attempt of a rail load, as our tables have it. No `transfer`: its marker is stored and its payment not begun, so it may still land. */
+interface TopUpAttempt {
+  n: number;
+  transfer?: { id: string; state: TransferState; amount: Money };
 }
 
 const israelDay = (now: Date): string => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
@@ -263,6 +273,7 @@ export class HostedLoadRecon {
   /**
    * The classes: (f) `amount_mismatch` first (it skips the rest), then (a) and (b) through T-1467's openers, (h) `load_paid_after_failure` the same way,
    * then (c) `paid_not_booked`, (d) `booked_not_paid`, (g) `vendor_stuck`, or (e) `unknown_at_vendor`.
+   * A load on the per-diem rail (T-2090) has no journal: (c) and (d) give way to the classes of `compareRail`, and the rest is as for any load.
    * Answers how many breaks opened and payment cases stand for this load: 0 means clean. An amount mismatch always answers 1, even on a rerun where its case already stands. It posts nothing, changes no state and calls no vendor.
    */
   private async compare(s: ReconSnapshot, open: Open, report: HostedLoadReconReport): Promise<number> {
@@ -286,19 +297,83 @@ export class HostedLoadRecon {
     const cased = payment.rows.length > 0 ? 1 : 0;
     report.paymentCases += cased;
 
+    const rail = await isPerDiemRail(this.d.db, t.id);
     const key = t.idempotencyKey;
     const standing = vendor.status === 'succeeded' || vendor.status === 'on_hold';
     const booked = journals.has(settleKey(key)) || journals.has(holdKey(key)) || journals.has(closedKey(key));
     // A settled load whose settle a correction reversed is not booked either (T-2159).
     const unbooked = t.state === 'submitted' || (t.state === 'settled' && reversed.has(settleKey(key)));
     const details = { vendorStatus: vendor.status, ...(vendor.failureCode ? { vendorFailureCode: vendor.failureCode } : {}), paymentIds: livePaymentIds(vendor) };
-    if (standing && unbooked && !booked && now.getTime() - Date.parse(t.updatedAt) >= RECON_BOOK_GRACE_MS) return cased + (await raise('paid_not_booked', details));
-    if (t.state === 'settled' && journals.has(settleKey(key)) && !standing) {
-      const told = await this.d.db.query(`select 1 from ops.case where kind = 'load_returned_after_release' and dedupe_key = $1`, [returnedCaseKey(t.id)]);
-      if (told.rows.length === 0) return cased + (await raise('booked_not_paid', details));
+    const railBreaks = rail ? await this.compareRail(t, vendor, standing, now, (reason, extra) => raise(reason, { ...details, ...extra })) : 0;
+    if (!rail && standing && unbooked && !booked && now.getTime() - Date.parse(t.updatedAt) >= RECON_BOOK_GRACE_MS) return cased + (await raise('paid_not_booked', details));
+    if (!rail && t.state === 'settled' && journals.has(settleKey(key)) && !standing) {
+      if (!(await this.returnTold(t.id))) return cased + (await raise('booked_not_paid', details));
     }
-    if (t.state === 'submitted' && vendor.status === 'processing' && now.getTime() - Date.parse(t.createdAt) >= RECON_STUCK_AFTER_MS) return cased + (await raise('vendor_stuck', details, 'medium'));
-    return cased;
+    if (t.state === 'submitted' && vendor.status === 'processing' && now.getTime() - Date.parse(t.createdAt) >= RECON_STUCK_AFTER_MS) return cased + railBreaks + (await raise('vendor_stuck', details, 'medium'));
+    return cased + railBreaks;
+  }
+
+  /** Whether the return of this load has its case, decided or not. */
+  private async returnTold(transferId: string): Promise<boolean> {
+    return (await this.d.db.query(`select 1 from ops.case where kind = 'load_returned_after_release' and dedupe_key = $1`, [returnedCaseKey(transferId)])).rows.length > 0;
+  }
+
+  /**
+   * The classes of a load on the per-diem rail (T-2090, REQ-WAL-016), each its own break: `topup_missing`, `topup_without_payment`, `topup_twice`,
+   * `topup_amount` and `rail_journal`. Our tables and the vendor read `compare` was handed, nothing else: neither the vendor nor the bank is asked.
+   */
+  private async compareRail(t: Transfer, vendor: VendorLoad, paid: boolean, now: Date, raise: (reason: string, extra: Record<string, unknown>) => Promise<number>): Promise<number> {
+    const { db } = this.d;
+    const attempts = await this.topUps(t.id);
+    const settled = attempts.flatMap((a) => (a.transfer?.state === 'settled' ? [a.transfer] : []));
+    const topupTransferIds = settled.map((x) => x.id);
+    let breaks = 0;
+
+    if (paid && settled.length === 0) {
+      // The later of the date we store while the load is held and the one the vendor gives. A release clears ours and stamps `updatedAt`, so a load past its
+      // hold counts from there, and so does one that never recorded a date.
+      const dates = [t.holdReleasesAt, vendor.holdUntil].map((d) => Date.parse(d ?? '')).filter((ms) => !Number.isNaN(ms));
+      const due = dates.length > 0 ? Math.max(...dates) : Date.parse(t.updatedAt);
+      if (now.getTime() - due > RECON_TOPUP_GRACE_MS) {
+        // People have it already: the stuck case is undecided, or the payment came on a load that had ended, which has a case of its own whatever was decided.
+        const told = await db.query(`select 1 from ops.case where (dedupe_key = $1 and status in ('open', 'investigating')) or dedupe_key = any($2::text[]) limit 1`, [topUpCaseKey(t.id), [paidAfterExpiryKey(t.id), paidAfterFailureKey(t.id)]]);
+        if (told.rows.length === 0) breaks += await raise('topup_missing', { attempts: attempts.map((a) => a.n) });
+      }
+    }
+    if (!paid && settled.length > 0 && !(await this.returnTold(t.id))) breaks += await raise('topup_without_payment', { topupTransferIds });
+
+    // The rule of `mayHaveToppedUp`: only an attempt whose transfer is `failed` can no longer be paid.
+    const live = attempts.filter((a) => a.transfer?.state !== 'failed');
+    if (live.length > 1) breaks += await raise('topup_twice', { attempts: live.map((a) => a.n), topupTransferIds });
+
+    const { feeMinor, feeCovered } = vendor.metadata ?? {};
+    const fee = feeCovered !== 'true' && feeMinor !== undefined && /^\d+$/.test(feeMinor) ? BigInt(feeMinor) : 0n;
+    const expected: Money = { minor: t.amount.minor - fee, currency: t.amount.currency };
+    // The fee is the one of the payment that stands. On a load no longer paid it may be another payment's or none, so there only an amount above the load is wrong.
+    const wrong = settled.find(({ amount: a }) => a.currency !== expected.currency || (paid ? a.minor !== expected.minor : a.minor > t.amount.minor));
+    if (wrong) breaks += await raise('topup_amount', { topupTransferIds: [wrong.id], topupAmount: toWire(wrong.amount), expected: toWire(paid ? expected : t.amount), feeReported: feeMinor !== undefined });
+
+    // By the transfer it names or by its key, reversed or not: the rail posts none.
+    const ids = [t.id, ...attempts.flatMap((a) => (a.transfer ? [a.transfer.id] : []))];
+    const keys = [t.idempotencyKey, ...attempts.map((a) => topUpKey(t.id, a.n))].flatMap((k) => [settleKey(k), holdKey(k), releaseKey(k), closedKey(k)]);
+    const journals = await db.query<{ id: string }>('select id from ledger.journal where transfer_id = any($1::uuid[]) or idempotency_key = any($2::text[]) order by id', [ids, keys]);
+    if (journals.rows.length > 0) breaks += await raise('rail_journal', { journalIds: journals.rows.map((j) => j.id) });
+    return breaks;
+  }
+
+  /** Every attempt of a load, by its marker or by its key: a payment with no marker is found too, up to `MAX_ATTEMPTS` numbers past the last marker. */
+  private async topUps(loadId: string): Promise<TopUpAttempt[]> {
+    const { db } = this.d;
+    const marked = new Set((await db.query<{ seq: number }>('select seq from ops.workflow_marker where kind = $1 and subject_id = $2', [SEND_MARKER, loadId])).rows.map((m) => m.seq));
+    const numbers = Array.from({ length: Math.max(0, ...marked) + MAX_ATTEMPTS }, (_, i) => i + 1);
+    const rows = (await db.query<{ id: string; key: string; state: TransferState; minor: string; currency: Money['currency'] }>(
+      `select id, idempotency_key as key, state, amount_minor::text as minor, currency from ops.transfer where kind = 'topup' and idempotency_key = any($1::text[])`,
+      [numbers.map((n) => topUpKey(loadId, n))])).rows;
+    const byKey = new Map(rows.map((x) => [x.key, { id: x.id, state: x.state, amount: { minor: BigInt(x.minor), currency: x.currency } }]));
+    return numbers.flatMap((n) => {
+      const transfer = byKey.get(topUpKey(loadId, n));
+      return transfer || marked.has(n) ? [{ n, ...(transfer ? { transfer } : {}) }] : [];
+    });
   }
 }
 

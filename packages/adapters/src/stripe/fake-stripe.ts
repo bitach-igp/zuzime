@@ -10,6 +10,7 @@
 //   payment_method "pm_us_bank_ok"            -> PaymentIntent processing (ACH)
 //   any other "pm_card_*" / "pm_us_bank_*"    -> succeeded / processing; unknown pm -> 400 resource_missing
 //   GET /v1/balance_transactions             -> settled charges and refunds (created filter, starting_after, has_more)
+//   GET /v1/subscriptions?customer=...        -> a customer's subscriptions, newest first; cancelled ones only with status=all (limit, starting_after, has_more)
 //   GET /v1/payment_intents?customer=...      -> a customer's PaymentIntents, newest first (limit, starting_after, has_more; created on each)
 //   GET /v1/refunds?payment_intent=...        -> a PaymentIntent's refunds, newest first (limit, starting_after, has_more)
 // Control hooks: failInvoice(), payInvoice(), settlePaymentIntent() return signed webhooks; answerNext() answers one request with an error.
@@ -29,7 +30,7 @@ type Reply = { status: number; body: Json };
 interface Sub {
   id: string;
   customer: string;
-  status: 'active' | 'past_due' | 'canceled';
+  status: 'active' | 'past_due' | 'canceled' | 'incomplete_expired';
   unit_amount: bigint;
   currency: string;
   product: string;
@@ -129,6 +130,11 @@ export class FakeStripe {
     return this.event('invoice.paid', this.invoiceFor(s, 'paid', 1));
   }
 
+  /** An `incomplete` subscription nobody paid within 23 hours, as Stripe leaves it. */
+  expireSubscription(subscriptionId: string): void {
+    this.mustSub(subscriptionId).status = 'incomplete_expired';
+  }
+
   subscriptionUpdated(subscriptionId: string): { headers: Record<string, string>; rawBody: string } {
     return this.event('customer.subscription.updated', this.subJson(this.mustSub(subscriptionId)));
   }
@@ -212,6 +218,7 @@ export class FakeStripe {
     if (resource === 'customers' && method === 'POST' && !id) return this.createCustomer(form);
     if (resource === 'setup_intents' && method === 'POST' && !id) return this.createSetupIntent(form);
     if (resource === 'subscriptions' && method === 'POST' && !id) return this.createSubscription(form);
+    if (resource === 'subscriptions' && method === 'GET' && !id) return this.listSubscriptions(form);
     if (resource === 'subscriptions' && id && method === 'GET') return this.withSub(id, (s) => ok(this.subJson(s)));
     if (resource === 'subscriptions' && id && method === 'POST') return this.withSub(id, (s) => this.updateSubscription(s, form));
     if (resource === 'subscriptions' && id && method === 'DELETE') return this.withSub(id, (s) => this.cancelNow(s));
@@ -332,6 +339,24 @@ export class FakeStripe {
     };
     this.subs.set(sub.id, sub);
     return ok(this.subJson(sub));
+  }
+
+  /** Newest first, like Stripe; `customer`, `status` (`all` includes the cancelled ones), `limit` (1-100, default 10), `starting_after`. */
+  private listSubscriptions(form: Form): Reply {
+    const limit = s(form['limit']) === undefined ? 10 : Number(s(form['limit']));
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) return err(400, 'invalid_request_error', 'Invalid limit', 'parameter_invalid_integer', 'limit');
+    const customer = s(form['customer']);
+    if (customer !== undefined && !this.customers.has(customer)) return missing('customer', customer, 'customer');
+    const all = s(form['status']) === 'all';
+    const matching = [...this.subs.values()].filter((x) => (customer === undefined || x.customer === customer) && (all || x.status !== 'canceled')).reverse();
+    const after = s(form['starting_after']);
+    let start = 0;
+    if (after !== undefined) {
+      const i = matching.findIndex((x) => x.id === after);
+      if (i < 0) return missing('subscription', after, 'starting_after');
+      start = i + 1;
+    }
+    return ok({ object: 'list', has_more: start + limit < matching.length, data: matching.slice(start, start + limit).map((x) => this.subJson(x)) });
   }
 
   private updateSubscription(sub: Sub, form: Form): Reply {

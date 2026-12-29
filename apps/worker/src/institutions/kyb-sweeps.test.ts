@@ -83,6 +83,7 @@ describe('the daily sanctions rescreen (T-0624, TST-INS-013)', () => {
     const inst = await institution(100_000n);
     await decideKyb(db, inst, 'approved');
     await verifiedPayoutAccount(db, inst, 'IL620108000000099999999', 'Yeshivat Example');
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [FINANCE, inst]);
     const chair = await app.services.institutionKyb.addPerson(inst, { fullName: CHAIR, roles: ['board', 'control'] }, `chair-${inst}`, CLEO, NOW);
     // A ₪5,000.00 limit, set by two admins (REQ-INS-008).
     const proposed = await app.services.institutionCredit.propose({ idempotencyKey: `limit-${inst}`, institutionId: inst, limit: { minor: '500000', currency: 'ILS' }, reason: 'Board-approved credit line' }, { partyId: uuidv7(), role: 'admin' }, NOW);

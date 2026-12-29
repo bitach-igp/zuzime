@@ -47,4 +47,22 @@ describe('PostmarkNotifyAdapter specifics', () => {
     const bad = new PostmarkNotifyAdapter({ serverToken: 'wrong', from: 'x@zuz.example', templates, fetch: fakePostmark().fetch });
     await expect(bad.send({ channel: 'email', to: 'x@example.com', template: 'money.received', locale: 'en', data: {}, category: 'money' }, 'k4')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
+
+  it('says `notTaken` for a 429 and for nothing else (T-2097)', async () => {
+    const failure = async (fetchImpl: () => Promise<Response>, timeoutMs = 1_000) => {
+      const a = new PostmarkNotifyAdapter({ serverToken: 'server-token', from: 'club@zuz.example', templates, fetch: fetchImpl as typeof globalThis.fetch, timeoutMs });
+      return a.send({ channel: 'email', to: 'noa@example.com', template: 'money.received', locale: 'en', data: {}, category: 'money' }, 'k5').catch((e: unknown) => e);
+    };
+    expect(await failure(async () => new Response('', { status: 429 }))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: 'Postmark returned 429', notTaken: true });
+    const others = [
+      await failure(async () => new Response('', { status: 503 })),
+      await failure(() => Promise.reject(new TypeError('fetch failed'))),
+      await failure(() => new Promise<Response>(() => undefined), 5),
+      await failure(async () => new Response('not json', { status: 200 })),
+    ];
+    for (const e of others) {
+      expect(e).toBeInstanceOf(Error);
+      expect((e as { notTaken?: true }).notTaken).toBeUndefined();
+    }
+  });
 });

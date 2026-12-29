@@ -1,10 +1,12 @@
 // A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the USD/ILS rate in force, every open proposal and the newest 50
 // versions, with who proposed each and why. Zuz finance proposes a manual rate; a different finance member approves or rejects it,
 // and its proposer can withdraw it, each with a reason to end it. Every mid is shown as the API wrote it. Other staff read and change nothing.
+import { unstable_rethrow } from 'next/navigation';
 import { getAdminData } from '../../src/data/index.ts';
-import { AdminDataError, type FxRates } from '../../src/data/types.ts';
+import type { FxRates } from '../../src/data/types.ts';
 import { canApprove, canReject, differenceWords, DONE_WORDS, errorWords, isFinance, rateProblemWords, rejectWord } from '../../src/rates/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
+import { ReadFailedLine } from '../../src/ui/read-failed.tsx';
 
 const at = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -16,7 +18,8 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
   try {
     rates = await (await getAdminData()).listFxRates();
   } catch (e) {
-    if (!(e instanceof AdminDataError)) throw e;
+    // Next's own redirect and not-found pass through.
+    unstable_rethrow(e);
   }
   const error = errorWords(one('error'));
   const done = one('done');
@@ -47,9 +50,7 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
       ) : null}
 
       {!rates ? (
-        <p className="tag red" role="alert">
-          The rates could not be read. Try again shortly.
-        </p>
+        <ReadFailedLine path="/rates" query={sp} />
       ) : (
         <>
           <h2>In force</h2>

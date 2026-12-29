@@ -13,7 +13,7 @@ import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, 
 import { memoryAdminData } from './memory.ts';
 import { loadGrantActivity } from '../customers/grant-activity.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, AddonResolutionOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, AddonResolutionOutcomeUnknownError, ClosureRefundOutcomeUnknownError, PayoutEndOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -2096,6 +2096,283 @@ describe('the add-on order calls (T-1841)', () => {
   });
 });
 
+describe('the closure refund calls (T-2135, TST-WAL-005, TST-ADM-005)', () => {
+  const WHO = { subject: 'fin-1', roles: ['finance'] };
+  const NOW = new Date('2026-12-25T09:00:00Z');
+  const ID = '01932e5a-0000-7000-8000-00000000cf01';
+  const PROPOSAL = '01932e5a-0000-7000-8000-00000000ab01';
+  const big = { minor: '9007199254740993', currency: 'ILS' };
+  const usd = { minor: '10000', currency: 'USD' };
+  const proposal = { id: PROPOSAL, refundId: ID, outcome: 'paid', reference: 'REF-1', paidOn: '2026-12-25', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-2', expiresAt: '2027-01-01T00:00:00Z', refundState: 'submitted' };
+  const wire = { id: ID, partyId: NOA, loadTransferId: PROPOSAL, amount: big, sourceAmount: usd, state: 'submitted', waitsByHand: true, createdAt: '2026-12-24T08:00:00Z' };
+  const base = { refundId: ID, market: 'US' as const, key: 'form-key-1' };
+  const paid = { ...base, outcome: 'paid' as const, reference: 'REF-1', paidOn: '2026-12-25' };
+  const calls: { method: string; host: string; path: string; body: unknown; idem: string | null; stepUp: string | null; timed: boolean }[] = [];
+  let answer: (host: string) => Promise<Response>;
+  const make = async () => {
+    calls.length = 0;
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    return httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers);
+        const u = new URL(String(url));
+        calls.push({ method: init?.method ?? 'GET', host: u.host.slice(0, 6), path: u.pathname.replace(/^\/v1/, ''), body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), timed: init?.signal instanceof AbortSignal });
+        return answer(u.host.slice(0, 6));
+      },
+    });
+  };
+  const writes = (data: AdminData) => [() => data.proposeClosureRefundResolution(paid, WHO, NOW), () => data.approveClosureRefundResolution({ ...base, proposalId: PROPOSAL }, WHO, NOW), () => data.rejectClosureRefundResolution({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)];
+
+  it('reads a refund from the market that holds it, field by field, both amounts exact', async () => {
+    const data = await make();
+    answer = async (host) => (host === 'api-il' ? problemOf(404, 'NOT_FOUND', 'Refund not found') : Response.json({ ...wire, proposal, phone: '+12125550000' }));
+    expect(await data.getClosureRefund(ID, WHO)).toEqual({
+      ...wire,
+      amount: { minor: 9007199254740993n, currency: 'ILS' },
+      sourceAmount: { minor: 10000n, currency: 'USD' },
+      proposal: { id: PROPOSAL, outcome: 'paid', reference: 'REF-1', paidOn: '2026-12-25', requestedBy: 'fin-2', expiresAt: '2027-01-01T00:00:00Z' },
+      market: 'US',
+    });
+    expect(calls.map((c) => [c.method, c.host, c.path])).toEqual([['GET', 'api-il', `/admin/closure-refunds/${ID}`], ['GET', 'api-us', `/admin/closure-refunds/${ID}`]]);
+    answer = async () => problemOf(404, 'NOT_FOUND', 'Refund not found');
+    expect(await data.getClosureRefund(ID, WHO)).toBeUndefined();
+    // A market that does not answer hides no other market's refund, and it is never read as "no such refund".
+    answer = async (host) => (host === 'api-il' ? new Response('gateway', { status: 502 }) : Response.json(wire));
+    expect((await data.getClosureRefund(ID, WHO))?.market).toBe('US');
+    for (const a of [async (host: string) => (host === 'api-il' ? new Response('gateway', { status: 502 }) : problemOf(404, 'NOT_FOUND', 'x')), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Promise.reject(new TypeError('x'))]) {
+      answer = a;
+      await expect(data.getClosureRefund(ID, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    }
+  });
+
+  it('writes to the refund’s market with the form key and the step-up, a decision naming its proposal', async () => {
+    const data = await make();
+    answer = async () => Response.json(proposal, { status: 201 });
+    expect(await data.proposeClosureRefundResolution(paid, WHO, NOW)).toEqual({ id: PROPOSAL, status: 'awaiting_second_approval', outcome: 'paid', refundState: 'submitted' });
+    answer = async () => Response.json({ ...proposal, outcome: 'not_paid' }, { status: 201 });
+    await data.proposeClosureRefundResolution({ ...base, outcome: 'not_paid' }, WHO, NOW);
+    answer = async () => Response.json({ ...proposal, status: 'approved', refundState: 'settled' });
+    expect((await data.approveClosureRefundResolution({ ...base, proposalId: PROPOSAL }, WHO, NOW)).refundState).toBe('settled');
+    // An approval the API keeps without ending the refund is an answer, not a lost one.
+    answer = async () => Response.json(proposal);
+    expect((await data.approveClosureRefundResolution({ ...base, proposalId: PROPOSAL }, WHO, NOW)).status).toBe('awaiting_second_approval');
+    answer = async () => Response.json({ ...proposal, status: 'rejected' });
+    expect((await data.rejectClosureRefundResolution({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)).status).toBe('rejected');
+    const at = `/admin/closure-refunds/${ID}/resolution`;
+    expect(calls.map((c) => [c.method, c.host, c.path, c.idem, c.stepUp, c.timed, c.body])).toEqual([
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'paid', reference: 'REF-1', paidOn: '2026-12-25' }],
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'not_paid' }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/reject`, 'form-key-1', 'su', true, { proposalId: PROPOSAL, reason: 'r' }],
+    ]);
+  });
+
+  it('a write with no clear answer, or an answer that is not the one asked for, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ ...proposal, refundId: PROPOSAL, status: 'approved' })]) {
+      answer = a;
+      for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(ClosureRefundOutcomeUnknownError);
+    }
+    // Another proposal, or a state that does not answer what was asked, does not say it was done.
+    answer = async () => Response.json({ ...proposal, id: ID, status: 'approved' });
+    for (const call of writes(data).slice(1)) await expect(call()).rejects.toBeInstanceOf(ClosureRefundOutcomeUnknownError);
+    answer = async () => Response.json(proposal);
+    await expect(writes(data)[2]!()).rejects.toBeInstanceOf(ClosureRefundOutcomeUnknownError);
+    answer = async () => Response.json({ ...proposal, outcome: 'not_paid' });
+    await expect(writes(data)[0]!()).rejects.toBeInstanceOf(ClosureRefundOutcomeUnknownError);
+  });
+
+  it('the API’s refusals are told apart, each by a text the API has', async () => {
+    const data = await make();
+    const api = ['admin/closure-refunds.ts', 'wallet/closure.ts', 'approvals/service.ts'].map((f) => fs.readFileSync(new URL(`../../../api/src/${f}`, import.meta.url), 'utf8')).join('');
+    // A text the API builds from a value is looked for as its template.
+    const inSource = (text: string) => text.replace('already rejected', 'already ${r.status}').replace('1 to 64 letters', '1 to ${MAX_REFERENCE} letters').replace('at most 500 characters', 'at most ${MAX_REASON} characters');
+    for (const [status, code, detail, mapped] of [
+      [409, 'IDEMPOTENCY_CONFLICT', 'A proposal for this refund is open: it is approved or rejected first', { code: 'CONFLICT', field: 'open' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'The provider has this refund and may still pay it', { code: 'CONFLICT', field: 'payable' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'The refund does not wait to be paid by hand', { code: 'CONFLICT', field: 'not_waiting' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'The refund has moved on', { code: 'CONFLICT', field: 'moved' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another proposal', { code: 'CONFLICT', field: 'key_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already rejected', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request expired', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+      [403, 'FORBIDDEN', 'A different finance member decides this proposal', { code: 'FORBIDDEN', field: 'own' }],
+      [422, 'VALIDATION_FAILED', 'reference must not be an account or card number', { code: 'INVALID', field: 'reference_account' }],
+      [422, 'VALIDATION_FAILED', 'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes', { code: 'INVALID', field: 'reference_shape' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is a day from the day of the refund to today', { code: 'INVALID', field: 'paid_on_range' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is the day it was paid, as yyyy-mm-dd', { code: 'INVALID', field: 'paid_on_format' }],
+      [422, 'VALIDATION_FAILED', 'reason must not quote an account or card number', { code: 'INVALID', field: 'reason_account' }],
+      [422, 'VALIDATION_FAILED', 'reason is required, at most 500 characters', { code: 'INVALID', field: 'reason_length' }],
+    ] as const) {
+      expect(api, detail).toContain(inSource(detail));
+      answer = async () => problemOf(status, code, detail);
+      for (const call of writes(data)) await expect(call()).rejects.toMatchObject(mapped);
+    }
+    for (const [status, code, mapped] of [
+      [401, 'UNAUTHENTICATED', { code: 'FORBIDDEN', field: 'session' }],
+      [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      for (const call of writes(data)) {
+        const e = await call().catch((x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(ClosureRefundOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+});
+
+describe('the held payout calls (T-2165, TST-PO-002, TST-ADM-002, TST-ADM-005)', () => {
+  const WHO = { subject: 'fin-1', roles: ['finance'] };
+  const NOW = new Date('2026-12-25T09:00:00Z');
+  const ID = '01932e5a-0000-7000-8000-00000000fa01';
+  const PROPOSAL = '01932e5a-0000-7000-8000-00000000ab01';
+  const big = { minor: '9007199254740993', currency: 'ILS' };
+  const proposal = { id: PROPOSAL, payoutId: ID, outcome: 'paid', reference: 'REF-1', paidOn: '2026-12-25', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-2', expiresAt: '2027-01-01T00:00:00Z', payoutState: 'processing' };
+  const wire = { id: ID, payerKind: 'member', amount: big, ibanLast4: '4321', state: 'processing', createdAt: '2026-12-24T08:00:00Z', heldAt: '2026-12-24T09:00:00Z', payoutKey: 'wd-1', bankReference: 'BNK-1' };
+  const base = { payoutId: ID, market: 'US' as const, key: 'form-key-1' };
+  const paid = { ...base, outcome: 'paid' as const, reference: 'REF-1', paidOn: '2026-12-25' };
+  const calls: { method: string; host: string; path: string; body: unknown; idem: string | null; stepUp: string | null; timed: boolean }[] = [];
+  let answer: (host: string) => Promise<Response>;
+  const make = async () => {
+    calls.length = 0;
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    return httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers);
+        const u = new URL(String(url));
+        calls.push({ method: init?.method ?? 'GET', host: u.host.slice(0, 6), path: `${u.pathname.replace(/^\/v1/, '')}${u.search}`, body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), timed: init?.signal instanceof AbortSignal });
+        return answer(u.host.slice(0, 6));
+      },
+    });
+  };
+  const writes = (data: AdminData) => [() => data.proposePayoutEnd(paid, WHO, NOW), () => data.approvePayoutEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW), () => data.rejectPayoutEnd({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)];
+
+  it('lists each market’s held payouts field by field, the amount exact, and pages one market', async () => {
+    const data = await make();
+    answer = async (host) => Response.json(host === 'api-il' ? { items: [] } : { items: [{ ...wire, proposal, holderName: 'Someone' }], nextCursor: 'c2' });
+    const { payoutId: _p, status: _s, approvals: _a, required: _r, payoutState: _ps, ...shown } = proposal;
+    expect(await data.listHeldPayouts({}, WHO)).toEqual({ markets: [{ market: 'IL', items: [] }, { market: 'US', items: [{ ...wire, market: 'US', amount: { minor: 9007199254740993n, currency: 'ILS' }, proposal: shown }], nextCursor: 'c2' }] });
+    // The two markets are asked at the same time, so the order the calls arrive in is not fixed.
+    expect(calls.map((c) => [c.method, c.host, c.path]).sort((a, b) => a[1]!.localeCompare(b[1]!))).toEqual([['GET', 'api-il', '/admin/payouts/held'], ['GET', 'api-us', '/admin/payouts/held']]);
+    calls.length = 0;
+    await data.listHeldPayouts({ market: 'US', cursor: 'c2' }, WHO);
+    expect(calls.map((c) => [c.host, c.path])).toEqual([['api-us', '/admin/payouts/held?cursor=c2']]);
+  });
+
+  it('a market that does not answer is unread, never empty; a role the API turns down is said as that', async () => {
+    const data = await make();
+    for (const a of [async () => new Response('gateway', { status: 502 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ items: [{}] }), async () => Promise.reject(new TypeError('x'))]) {
+      answer = async (host) => (host === 'api-il' ? a() : Response.json({ items: [wire] }));
+      const { markets } = await data.listHeldPayouts({}, WHO);
+      expect(markets[0]).toEqual({ market: 'IL', items: [], unread: true });
+      expect(markets[1]!.items).toHaveLength(1);
+    }
+    // One market, so that no other request is still on its way when the next test starts.
+    answer = async () => problemOf(403, 'FORBIDDEN', 'x');
+    await expect(data.listHeldPayouts({ market: 'IL' }, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    answer = async () => problemOf(401, 'UNAUTHENTICATED', 'x');
+    await expect(data.listHeldPayouts({ market: 'IL' }, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'session' });
+  });
+
+  it('writes to the payout’s market with the form key and the step-up, a decision naming its proposal', async () => {
+    const data = await make();
+    answer = async () => Response.json(proposal, { status: 201 });
+    expect(await data.proposePayoutEnd(paid, WHO, NOW)).toEqual({ id: PROPOSAL, status: 'awaiting_second_approval', outcome: 'paid', payoutState: 'processing' });
+    answer = async () => Response.json({ ...proposal, outcome: 'not_paid' }, { status: 201 });
+    await data.proposePayoutEnd({ ...base, outcome: 'not_paid' }, WHO, NOW);
+    answer = async () => Response.json({ ...proposal, status: 'approved', payoutState: 'settled' });
+    expect((await data.approvePayoutEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW)).payoutState).toBe('settled');
+    // An approval the API keeps without ending the payout (T-2124) still waits, and says so.
+    answer = async () => Response.json(proposal);
+    expect((await data.approvePayoutEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW)).status).toBe('awaiting_second_approval');
+    answer = async () => Response.json({ ...proposal, status: 'rejected' });
+    expect((await data.rejectPayoutEnd({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)).status).toBe('rejected');
+    const at = `/admin/payouts/${ID}/end-proposals`;
+    expect(calls.map((c) => [c.method, c.host, c.path, c.idem, c.stepUp, c.timed, c.body])).toEqual([
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'paid', reference: 'REF-1', paidOn: '2026-12-25' }],
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'not_paid' }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/reject`, 'form-key-1', 'su', true, { proposalId: PROPOSAL, reason: 'r' }],
+    ]);
+  });
+
+  it('a write with no clear answer, or an answer that is not the one asked for, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ ...proposal, payoutId: PROPOSAL, status: 'approved' })]) {
+      answer = a;
+      for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(PayoutEndOutcomeUnknownError);
+    }
+    answer = async () => Response.json({ ...proposal, id: ID, status: 'approved' });
+    for (const call of writes(data).slice(1)) await expect(call()).rejects.toBeInstanceOf(PayoutEndOutcomeUnknownError);
+    answer = async () => Response.json(proposal);
+    await expect(writes(data)[2]!()).rejects.toBeInstanceOf(PayoutEndOutcomeUnknownError);
+    answer = async () => Response.json({ ...proposal, outcome: 'not_paid' });
+    await expect(writes(data)[0]!()).rejects.toBeInstanceOf(PayoutEndOutcomeUnknownError);
+  });
+
+  it('the API’s refusals are told apart, each by a text the API has', async () => {
+    const data = await make();
+    const api = ['admin/payout-end.ts', 'payouts/service.ts', 'approvals/service.ts'].map((f) => fs.readFileSync(new URL(`../../../api/src/${f}`, import.meta.url), 'utf8')).join('');
+    // A text the API builds from a value is looked for as its template.
+    const inSource = (text: string) => text.replace('already rejected', 'already ${r.status}').replace('1 to 64 letters', '1 to ${MAX_REFERENCE} letters').replace('at most 500 characters', 'at most ${MAX_REASON} characters');
+    for (const [status, code, detail, mapped] of [
+      [409, 'IDEMPOTENCY_CONFLICT', 'A proposal for this payout is open: it is approved or rejected first', { code: 'CONFLICT', field: 'open' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another proposal', { code: 'CONFLICT', field: 'key_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This payout is not waiting for its outcome', { code: 'CONFLICT', field: 'not_waiting' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Only a payout held as unconfirmed is ended here', { code: 'CONFLICT', field: 'not_held' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'The money of this payout is going back already', { code: 'CONFLICT', field: 'going_back' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'The account that paid is closed', { code: 'CONFLICT', field: 'closed' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This payout has ended or cannot be returned', { code: 'CONFLICT', field: 'not_returnable' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already rejected', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request expired', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+      [403, 'FORBIDDEN', 'A different finance member decides this proposal', { code: 'FORBIDDEN', field: 'own' }],
+      [422, 'VALIDATION_FAILED', 'reference must not be an account or card number', { code: 'INVALID', field: 'reference_account' }],
+      [422, 'VALIDATION_FAILED', 'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes', { code: 'INVALID', field: 'reference_shape' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is a day from the day of the payout to today', { code: 'INVALID', field: 'paid_on_range' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is the day it was paid, as yyyy-mm-dd', { code: 'INVALID', field: 'paid_on_format' }],
+      [422, 'VALIDATION_FAILED', 'reason must not quote an account or card number', { code: 'INVALID', field: 'reason_account' }],
+      [422, 'VALIDATION_FAILED', 'reason is required, at most 500 characters', { code: 'INVALID', field: 'reason_length' }],
+    ] as const) {
+      expect(api, detail).toContain(inSource(detail));
+      answer = async () => problemOf(status, code, detail);
+      for (const call of writes(data)) await expect(call()).rejects.toMatchObject(mapped);
+    }
+    for (const [status, code, mapped] of [
+      [401, 'UNAUTHENTICATED', { code: 'FORBIDDEN', field: 'session' }],
+      [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      for (const call of writes(data)) {
+        const e = await call().catch((x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(PayoutEndOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+});
+
 /** A `fetch` that never answers; `sent` resolves when a request reaches it. */
 function silentApi() {
   let reached: () => void = () => undefined;
@@ -2129,7 +2406,9 @@ describe('an API that does not answer (T-2201, TST-PAY-005, TST-AUTH-007)', () =
     const data = await make(api.fetch);
     fakeTimers();
     try {
-      expect(await at20s(data.listFlags(), api.sent)).toMatchObject({ name: 'TimeoutError' });
+      const outcome = await at20s(data.listFlags(), api.sent);
+      expect(outcome).toBeInstanceOf(AdminDataError);
+      expect(outcome).toMatchObject({ code: 'UNAVAILABLE' });
     } finally {
       vi.useRealTimers();
     }
@@ -2144,5 +2423,146 @@ describe('an API that does not answer (T-2201, TST-PAY-005, TST-AUTH-007)', () =
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('an answer that is unclear (T-2203, TST-ADM-004, TST-INS-011)', () => {
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+  const NOW = new Date('2026-12-25T09:00:00Z');
+  let answer: () => Promise<Response>;
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, stepUpToken: async () => 'su', fetch: async () => answer() });
+  };
+  const html = (status: number) => async () => new Response('<html>Gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+  const own = (status: number, code: string) => async () => problemOf(status, code, 'x');
+  const lost = async () => Promise.reject(new TypeError('fetch failed'));
+  const late = async () => Promise.reject(new DOMException('timed out', 'TimeoutError'));
+
+  const reads = (d: AdminData) => [() => d.getKyb(INST, WHO), () => d.listFlags(), () => d.getOpsCase('c1')];
+  const writes = (d: AdminData) => [
+    () => d.addKybPerson(INST, { fullName: 'Dov Example', roles: ['board'] }, 'form-key-1', WHO, NOW),
+    () => d.recordKybCheck(INST, { kind: 'pep', result: 'clear', evidenceRef: 'e' }, WHO, NOW),
+    () => d.disposeKybCheck('c1', 'false_positive', 'n', WHO, NOW),
+    () => d.decideKyb(INST, { status: 'rejected', reasons: ['r'], key: 'form-key-2' }, WHO, NOW),
+    () => d.approveKybDecision('a1', WHO, NOW),
+    () => d.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW),
+  ];
+  const thrown = async (call: () => Promise<unknown>) => call().then(() => 'answered', (e: unknown) => e);
+
+  it('each answer gives one error to a read and one to each KYB write', async () => {
+    const data = await make();
+    const unavailable = { code: 'UNAVAILABLE' };
+    const conflict = { code: 'CONFLICT', field: undefined };
+    const rate = { code: 'CONFLICT', field: 'rate' };
+    for (const [name, a, read, write] of [
+      ['409', own(409, 'IDEMPOTENCY_CONFLICT'), conflict, conflict],
+      ['422', own(422, 'VALIDATION_FAILED'), { code: 'INVALID' }, { code: 'INVALID' }],
+      ['422 of another code', own(422, 'LIMIT_EXCEEDED'), { code: 'INVALID' }, { code: 'INVALID' }],
+      ['403 of another code', own(403, 'RECOVERY_HOLD'), { code: 'FORBIDDEN' }, { code: 'FORBIDDEN' }],
+      ['429', own(429, 'RATE_LIMITED'), rate, rate],
+      ['429 page', html(429), rate, rate],
+      ['500', own(500, 'INTERNAL'), unavailable, 'unknown'],
+      ['502 page', html(502), unavailable, 'unknown'],
+      ['503', own(503, 'PROVIDER_UNAVAILABLE'), unavailable, 'unknown'],
+      ['403 page', html(403), unavailable, 'unknown'],
+      ['a page with 200', html(200), unavailable, 'unknown'],
+      ['no answer', lost, unavailable, 'unknown'],
+      ['timeout', late, unavailable, 'unknown'],
+    ] as const) {
+      answer = a;
+      for (const [i, call] of reads(data).entries()) {
+        const e = await thrown(call);
+        expect(e, `${name}, read ${i}`).toBeInstanceOf(AdminDataError);
+        expect(e, `${name}, read ${i}`).toMatchObject(read);
+      }
+      for (const [i, call] of writes(data).entries()) {
+        const e = await thrown(call);
+        // The provider checks alone have an outage the API answers for: it says nothing was recorded.
+        if (name === '503' && i === 5) {
+          expect(e, name).not.toBeInstanceOf(KybOutcomeUnknownError);
+          expect(e, name).toMatchObject(unavailable);
+          continue;
+        }
+        if (write === 'unknown') expect(e, `${name}, write ${i}`).toBeInstanceOf(KybOutcomeUnknownError);
+        else {
+          expect(e, `${name}, write ${i}`).not.toBeInstanceOf(KybOutcomeUnknownError);
+          expect(e, `${name}, write ${i}`).toMatchObject(write);
+        }
+      }
+    }
+  });
+
+  it('a step-up the API asks for is asked for, on a read and on every KYB write', async () => {
+    const data = await make();
+    answer = own(401, 'STEP_UP_REQUIRED');
+    for (const call of [...reads(data), ...writes(data)]) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('a decision answer that names neither a decision nor an approval has an unknown outcome', async () => {
+    const data = await make();
+    const decide = writes(data)[3]!;
+    answer = async () => Response.json({});
+    await expect(decide()).rejects.toBeInstanceOf(KybOutcomeUnknownError);
+    answer = async () => Response.json({ decision: { status: 'rejected' } });
+    expect(await decide()).toBe('decided');
+    answer = async () => Response.json({ approval: { id: 'a1' } });
+    expect(await decide()).toBe('awaiting_second_approval');
+  });
+
+  it('a write with no wording of its own is never called refused or undone when the outcome is not known', async () => {
+    const data = await make();
+    const assign = () => data.assignOpsCase('c1', WHO, NOW);
+    for (const a of [own(500, 'INTERNAL'), html(502), html(503), lost, late]) {
+      answer = a;
+      const e = await thrown(assign);
+      expect(e).toBeInstanceOf(Error);
+      expect(e).not.toBeInstanceOf(AdminDataError);
+    }
+    answer = own(503, 'PROVIDER_UNAVAILABLE');
+    await expect(assign()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    answer = own(422, 'INSUFFICIENT_FUNDS');
+    await expect(assign()).rejects.toMatchObject({ code: 'INVALID' });
+    answer = own(409, 'QUOTE_EXPIRED');
+    await expect(assign()).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+});
+
+describe('the answers to a case decision (T-2221, TST-BIL-002, TST-ADM-005)', () => {
+  const RESOLUTION = ['request_settling', 'unaccounted_subscription', 'more_than_one_subscription'];
+  const decided = async (status: number, code: string, extra: Record<string, unknown> = {}) => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const answer = async () => Response.json({ type: 'about:blank', title: 'Refused', status, code, detail: 'x', ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'fin-1', roles: ['finance'] }), fetch: answer });
+    return data.decideOpsCase(case1.id, 'resolved', 'checked', case1.version, { subject: 'fin-1', roles: ['finance'] }, new Date()).catch((e: unknown) => e);
+  };
+  const conflict = (extra: Record<string, unknown> = {}) => decided(409, 'IDEMPOTENCY_CONFLICT', extra);
+
+  it('each reason of a refused resolution, and case_changed, comes through as itself', async () => {
+    for (const reason of [...RESOLUTION, 'request_resolve_only', 'case_changed']) expect(await conflict({ reason }), reason).toMatchObject({ code: 'CONFLICT', field: reason });
+  });
+
+  it('an unknown reason, a conflict with none and a reason on another answer do not', async () => {
+    for (const extra of [{ reason: 'account_exists' }, { reason: 'made_up' }, { reason: 7 }, {}]) expect(await conflict(extra)).toMatchObject({ code: 'CONFLICT', field: undefined });
+    for (const reason of RESOLUTION) expect(await decided(422, 'VALIDATION_FAILED', { reason })).toMatchObject({ code: 'INVALID', field: undefined });
+  });
+
+  it('a 503 reads as UNAVAILABLE and a 403 as FORBIDDEN', async () => {
+    expect(await decided(503, 'PROVIDER_UNAVAILABLE')).toMatchObject({ code: 'UNAVAILABLE' });
+    expect(await decided(403, 'FORBIDDEN')).toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('the reasons are the ones the API writes on a resolution', () => {
+    const api = fs.readFileSync(new URL('../../../api/src/billing/memberships.ts', import.meta.url), 'utf8');
+    const settler = api.slice(api.indexOf('async settlerFor('), api.indexOf('async finishUnfinished('));
+    expect([...settler.matchAll(/reason: '([a-z_]+)'/g)].map((m) => m[1])).toEqual(RESOLUTION);
+  });
+
+  it('the reason of a refused dismissal is one the API writes on a decision (T-2259)', () => {
+    const api = fs.readFileSync(new URL('../../../api/src/admin/cases.ts', import.meta.url), 'utf8');
+    expect(api).toContain("reason: 'request_resolve_only'");
   });
 });

@@ -3,7 +3,7 @@
 // TST-ESIM-002: the monthly data credit applies automatically at checkout. Given a 5 GB credit,
 // when buying 5 GB, the price is $0.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DomainError, money, roundUpTo99, uuidv7 } from '@zuz/domain';
+import { DomainError, money, roundUpTo99, uuidv7, type Money } from '@zuz/domain';
 import { BillingSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -659,6 +659,108 @@ describe('a new order follows the flag of its item, and an eSIM order is for one
       expect(await orders.create({ idempotencyKey: 't1830-old-two', memberPartyId: m.memberPartyId, membership: m.membership, sku, quantity: 2 }, now)).toMatchObject({ id, state: 'charged', quantity: 2 });
     }
     expect(await read(m)).toEqual({ ...untouched, orders: ['charged'] });
+  });
+});
+
+describe('an order is not made at a higher price than the one it was asked at (T-2225, TST-MKT-001, TST-ESIM-002)', () => {
+  const TEN = 'esim:airalo:IL-10GB-30D'; // $39.99, $20.00 after the monthly credit
+  const FIVE = 'esim:airalo:IL-5GB-30D'; // $25.00, nothing after the monthly credit
+  const usd = (minor: bigint) => money(minor, 'USD');
+  const higher = (price: string) => ({ code: 'QUOTE_EXPIRED', extra: { price, currency: 'USD' } });
+  afterEach(() => vi.restoreAllMocks());
+
+  async function asked(key: string, fundMinor = 10_000n) {
+    const m = await member(true, fundMinor);
+    const order = (expectedPrice?: Money, sku = TEN) => orders.create({ idempotencyKey: key, memberPartyId: m.memberPartyId, membership: m.membership, sku, ...(expectedPrice ? { expectedPrice } : {}) }, now);
+    const takeCredit = () => entitlements.consume(m.membership!, 'esim.dataGb', 5n, `${key}:taken`, now);
+    const read = async () => ({
+      orders: (await db.query<{ state: string }>('select state from addons.addon_order where member_party_id = $1', [m.memberPartyId])).rows.map((r) => r.state),
+      journals: (await db.query(`select 1 from ledger.journal j join addons.addon_order o on j.idempotency_key like 'addon:' || o.id || ':%' where o.member_party_id = $1`, [m.memberPartyId])).rows.length,
+      consumed: (await db.query<{ k: string }>('select idempotency_key as k from billing.entitlement_consumption where membership_id = $1', [m.membership!.id])).rows.map((r) => r.k),
+      wallet: -(await ledger.balance(m.wallet, 'USD')),
+    });
+    return { ...m, order, takeCredit, read };
+  }
+  const events = async () => (await db.query<{ n: number }>('select count(*)::int as n from ops.outbox')).rows[0]!.n;
+  /** Runs `then` between the request's first reads and the transaction that writes the order. */
+  function beforeWrite(then: () => Promise<unknown>) {
+    const real = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementationOnce((async (fn: Parameters<typeof real>[0]) => {
+      await then();
+      return real(fn);
+    }) as typeof real);
+  }
+  /** The write's own quote still sees the whole credit, so the credit is found used only when the write takes it. */
+  const staleQuote = () => vi.spyOn(entitlements, 'can').mockResolvedValueOnce({ allowed: true, remaining: 5n, limit: 5n, unit: 'gb' });
+
+  it.each(['before the write quotes', 'between the quote of the write and its use of the credit'] as const)('the credit taken by another %s: 409 with the price now and nothing left behind; the same key with that price is one order and one charge', async (when) => {
+    const r = await asked(`t2225-taken-${when.slice(0, 6)}`);
+    const queued = await events();
+    beforeWrite(async () => {
+      await r.takeCredit();
+      if (when !== 'before the write quotes') staleQuote();
+    });
+    await expect(r.order(usd(2_000n))).rejects.toMatchObject(higher('3999'));
+    expect(await r.read()).toEqual({ orders: [], journals: 0, consumed: [expect.stringContaining(':taken')], wallet: 10_000n });
+    expect(await events()).toBe(queued);
+    expect(await r.order(usd(3_999n))).toMatchObject({ state: 'charged', price: usd(3_999n), credit: usd(0n) });
+    expect(await r.read()).toMatchObject({ orders: ['charged'], journals: 1, wallet: 6_001n });
+  });
+
+  it('with no expectedPrice, the price read at the start of the request stands in its place', async () => {
+    const r = await asked('t2225-none');
+    beforeWrite(r.takeCredit);
+    await expect(r.order()).rejects.toMatchObject(higher('3999'));
+    expect(await r.read()).toEqual({ orders: [], journals: 0, consumed: ['t2225-none:taken'], wallet: 10_000n });
+    expect(await r.order()).toMatchObject({ state: 'charged', price: usd(3_999n) });
+  });
+
+  it('a price already higher than expected at the start is 409, ahead of the funds check: no order, no credit used', async () => {
+    const r = await asked('t2225-start', 0n);
+    for (const expected of [0n, 1_999n]) await expect(r.order(usd(expected))).rejects.toMatchObject(higher('2000'));
+    expect(await r.read()).toEqual({ orders: [], journals: 0, consumed: [], wallet: 0n });
+  });
+
+  it('a price equal to or lower than expected goes through, at the price now; 0 is a price', async () => {
+    const lower = await asked('t2225-lower');
+    expect(await lower.order(usd(3_999n))).toMatchObject({ state: 'charged', price: usd(2_000n) });
+    expect(await lower.read()).toMatchObject({ orders: ['charged'], wallet: 8_000n });
+    const free = await asked('t2225-zero', 0n);
+    expect(await free.order(usd(0n), FIVE)).toMatchObject({ state: 'charged', price: usd(0n) });
+  });
+
+  it('a negative expectedPrice, or one in another currency than the item, is 422 and leaves nothing', async () => {
+    const r = await asked('t2225-bad');
+    for (const expected of [usd(-1n), money(999_999n, 'ILS')]) await expect(r.order(expected)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await r.read()).toEqual({ orders: [], journals: 0, consumed: [], wallet: 10_000n });
+  });
+
+  it('a key that has its order is answered with that order, whatever expectedPrice says', async () => {
+    const r = await asked('t2225-replay');
+    const first = await r.order(usd(2_000n));
+    for (const expected of [undefined, usd(0n), usd(1n), usd(-1n), money(1n, 'ILS')]) expect(await r.order(expected)).toEqual(first);
+    expect(await r.read()).toMatchObject({ orders: ['charged'], journals: 1, wallet: 8_000n });
+  });
+
+  it.each(['between the look for the key and the first quote', 'before the write quotes', 'between the quote of the write and its use of the credit'] as const)('the same key makes its order %s: both are answered with it', async (when) => {
+    const r = await asked(`t2225-twin-${when.length}`);
+    let first: unknown;
+    const twin = async () => {
+      first = await r.order(usd(2_000n));
+    };
+    if (when.startsWith('between the look'))
+      vi.spyOn(orders, 'byKey').mockImplementationOnce(async () => {
+        await twin();
+        return undefined;
+      });
+    else
+      beforeWrite(async () => {
+        await twin();
+        if (when !== 'before the write quotes') staleQuote();
+      });
+    const second = await r.order(usd(2_000n));
+    expect(second).toEqual(first);
+    expect(await r.read()).toMatchObject({ orders: ['charged'], journals: 1, wallet: 8_000n });
   });
 });
 

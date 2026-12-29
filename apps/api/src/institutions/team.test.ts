@@ -16,6 +16,7 @@ import { CONSENT_GATED_OPERATIONS } from '../legal/gate.ts';
 import { ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { testPii } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -740,7 +741,7 @@ describe('REQ-INS-020: a staff invite is built on the configured console origin 
   let key: Awaited<ReturnType<typeof generateSigningKey>>;
   let bearer: string;
   const prod = (webOrigins?: { memberApp?: string; console?: string }) =>
-    createApp({ db, registry: host.registry, market: 'IL', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    createApp({ db, registry: host.registry, market: 'IL', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, appEnv: 'prod', pii: testPii, ...(webOrigins ? { webOrigins } : {}) });
   const send = (a: App, idem: string, email = TO) =>
     dispatch(a, { method: 'POST', url: `/v1/institutions/${OHR}/staff-invites`, headers: { authorization: `Bearer ${bearer}`, 'idempotency-key': idem }, rawBody: JSON.stringify({ email, role: 'staff' }), now: NOW });
   const mails = (to = TO) => host.simulators.notify.sent.filter((n) => n.to === to);

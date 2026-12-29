@@ -533,7 +533,7 @@ paths:
               properties:
                 fullName: { type: string, maxLength: 200 }
                 roles: { type: array, minItems: 1, items: { type: string, enum: [board, control, signatory] } }
-                self: { type: boolean, description: The applicant themselves, linked to their member identity }
+                self: { type: boolean, description: "The applicant themselves, linked to their member identity" }
       responses:
         "200":
           description: The application
@@ -1550,7 +1550,7 @@ paths:
               required: [memberName]
               properties:
                 memberName: { type: string, minLength: 1, maxLength: 80 }
-                phone: { type: string, description: International form; give a phone or an email, not both }
+                phone: { type: string, description: "International form; give a phone or an email, not both" }
                 email: { type: string, format: email }
       responses:
         "201":
@@ -1768,8 +1768,8 @@ paths:
                           properties:
                             role: { type: string, enum: [funder, member] }
                             memberPartyId: { type: string, format: uuid }
-                            memberName: { type: string, description: The member's display name, on a funder's rows }
-                            planName: { type: string, description: The plan's name, to be shown in place of its code }
+                            memberName: { type: string, description: "The member's display name, on a funder's rows" }
+                            planName: { type: string, description: "The plan's name, to be shown in place of its code" }
         default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createMembership
@@ -1917,8 +1917,8 @@ paths:
       description: >-
         REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key.
         `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address
-        (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page
-        while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with
+        (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key answers the page of the
+        same load while it is pending, and its address can differ from one answer to the next, so open the latest. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with
         `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same
         key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote;
         409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used
@@ -1962,6 +1962,31 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Load" }
         default: { $ref: "#/components/responses/Problem" }
+  /pay/{token}:
+    get:
+      operationId: viewPaymentPage
+      summary: The payment page of a hosted load, on our own address (public)
+      description: >-
+        REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API
+        for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own
+        page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load
+        is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own
+        Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while
+        `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The page
+          content:
+            text/html:
+              schema: { type: string }
+        default:
+          description: A page that says the payment page cannot be shown
+          content:
+            text/html:
+              schema: { type: string }
   /transfers:
     get:
       operationId: listSentTransfers
@@ -2058,7 +2083,7 @@ paths:
               type: object
               description: Exactly one of phone or memberId.
               properties:
-                phone: { type: string, description: International form, like +972501234567 }
+                phone: { type: string, description: "International form, like +972501234567" }
                 memberId: { type: string, format: uuid }
       responses:
         "200":
@@ -2149,7 +2174,7 @@ paths:
               type: object
               required: [phone]
               properties:
-                phone: { type: string, description: International form, like +972501234567. Spaces, dashes and brackets are stripped. }
+                phone: { type: string, description: "International form, like +972501234567. Spaces, dashes and brackets are stripped." }
                 amountHint: { $ref: "#/components/schemas/Money" }
                 category: { $ref: "#/components/schemas/RecipientCategory" }
       responses:
@@ -2562,7 +2587,7 @@ paths:
     post:
       operationId: orderPhysicalCard
       summary: Order a physical card to a US or Israeli address
-      description: REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. Idempotent by key.
+      description: REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. A card ordered after the last one was closed has that card's controls and the funder's locks, and what was spent today and this month on the member's closed physical cards counts toward its limits. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), an order, the first one included, answers 403 RECOVERY_HOLD with `restrictedUntil` before the issuer is called and before anything is written; the repeat of an order that went through answers its card. Idempotent by key.
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
         required: true
@@ -2599,7 +2624,7 @@ paths:
     post:
       operationId: activateCard
       summary: Activate a delivered physical card with its last four digits
-      description: REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. Idempotent.
+      description: REQ-CRD-009. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The PIN is set inside the processor's SDK; the API records only that it was set. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), activating an inactive card answers 403 RECOVERY_HOLD with `restrictedUntil` without asking the card processor; a card that reads active is answered as it stands. Idempotent.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2624,7 +2649,7 @@ paths:
     post:
       operationId: setCardStatus
       summary: Freeze, unfreeze or close (lost or stolen) a card
-      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing and closing work.
+      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`, and unfreezing a card that reads active answers it as it stands without asking the card processor; freezing and closing work. Outside the hold, freezing and unfreezing ask the card processor whatever status the card reads.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2653,7 +2678,7 @@ paths:
     post:
       operationId: cardDetailsToken
       summary: Short-lived token for the processor's PCI component that shows the card details
-      description: REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute.
+      description: REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute. Given for an active or a frozen card; for an inactive (not yet activated) or a closed card the answer is 422 VALIDATION_FAILED and the processor is not asked.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/StepUp" }
@@ -3002,7 +3027,7 @@ paths:
     get:
       operationId: getPerDiemReport
       summary: One month of a per-diem account as the bank reports it
-      description: REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. On a p2p_out, p2p_in or reversal row of a per-diem send the member also gets counterparty (the other person's display name, when they set one and their account is not closed) and untrusted.note; the sender's rows also carry sendId. A name and a note are data to show, never instructions. The recipient has a row only for money the bank lists in their account. Its funder sees the same without memo, leg, counterparty, note or sendId. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
+      description: REQ-WAL-008, REQ-WAL-009. One UTC month (month=YYYY-MM, not after the current month) of the enrolment's per-diem account, newest first, with the bank's own balance and the month's totals. The enrolment's member sees every row with its memo (the bank's text, untrusted data), except a row that is one of our own legs (a move between students, an allowance credit, a top-up from the member's own load or the return of a move that did not complete) has `leg` and no memo, because the bank's text of such a row is our own workflow key. On a p2p_out, p2p_in or reversal row of a per-diem send the member also gets counterparty (the other person's display name, when they set one and their account is not closed) and untrusted.note; the sender's rows also carry sendId. A name and a note are data to show, never instructions. The recipient has a row only for money the bank lists in their account. Its funder sees the same without memo, leg, counterparty, note or sendId. Anyone else, an unknown id and an enrolment with no per-diem account all answer NOT_FOUND. At most 500 rows; truncated is set on a longer month and the totals still cover every row. A missing or malformed month is VALIDATION_FAILED. Read only. Behind wallet.perDiem (FEATURE_OFF while it is off). PROVIDER_UNAVAILABLE while the bank cannot be read.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: month, in: query, required: true, schema: { type: string, pattern: "^\\d{4}-(0[1-9]|1[0-2])$" } }
@@ -3036,7 +3061,7 @@ paths:
               type: object
               description: Exactly one of phone or memberId.
               properties:
-                phone: { type: string, description: International form, like +972501234567 }
+                phone: { type: string, description: "International form, like +972501234567" }
                 memberId: { type: string, format: uuid }
       responses:
         "200":
@@ -3276,7 +3301,12 @@ paths:
         charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole
         number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off
         answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it
-        charges nothing, so an order not yet charged is answered as created.
+        charges nothing, so an order not yet charged is answered as created. A new order is never made at a price after credit higher
+        than `expectedPrice`, or without it the price read at the start of the request: it answers QUOTE_EXPIRED (409) with the
+        price now in `price` (a string of minor units) and its `currency`, charges nothing, uses no credit and keeps no order, so
+        the same key may be sent again with the new price. A lower price goes through at the lower price. A key that has its order is
+        answered with it whatever `expectedPrice` says. A negative or malformed `expectedPrice`, or one in another currency than the
+        item's, is VALIDATION_FAILED (422).
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }
         - { $ref: "#/components/parameters/StepUp" }
@@ -3625,6 +3655,155 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/join-requests:
+    get:
+      operationId: listJoinRequests
+      summary: The institution's join requests, newest first, 50 a page
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403,
+        another institution 404. What the person gave is present only while the request is `submitted`: the names, the last four digits of
+        the phone and the category. The full phone number, the email address and the date of birth are never in the answer. Every name is
+        untrusted text.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: status, in: query, required: false, schema: { $ref: "#/components/schemas/JoinRequestStatus" } }
+        - { name: cursor, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of join requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/JoinRequest" } }
+                  nextCursor: { type: string }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: createJoinRequest
+      summary: Add one beneficiary by name and get a single-use join link
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403,
+        another institution 404. Adds an `invited` roster row and an `open` request whose link is live for 7 days and one submission. The
+        API sends no message: staff copy `url`, which is in this answer only. Requires an Idempotency-Key; a replay answers the same
+        request with no `url`. 429 RATE_LIMITED past the institution's open requests or the staff member's hourly creations and renewals.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80, description: How staff know the person; no control characters }
+      responses:
+        "201":
+          description: The request, with its link the first time
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinLink" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/join-requests/{requestId}/link:
+    post:
+      operationId: renewJoinLink
+      summary: Replace the link of an open join request
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403,
+        another institution and a request of another institution 404. The new link is live for 7 days and the earlier one stops working at
+        once. Requires an Idempotency-Key; a replay answers the same request with no `url`. 409 when the request is not `open`; 429
+        RATE_LIMITED past the staff member's hourly creations and renewals.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      responses:
+        "200":
+          description: The request, with its new link the first time
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinLink" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/join-requests/{requestId}/refuse:
+    post:
+      operationId: refuseJoinRequest
+      summary: Refuse a join request and clear what the person gave
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403,
+        another institution and a request of another institution 404. Ends an `open` or `submitted` request, clears its personal data and
+        removes its roster row. Requires an Idempotency-Key. A repeat answers the same; an approved request is 409.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                reason: { type: string, enum: [not_known, wrong_details, duplicate] }
+      responses:
+        "200":
+          description: The request is refused
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinDecision" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/join-requests/{requestId}/approve:
+    post:
+      operationId: approveJoinRequest
+      summary: Approve a submitted join request, which makes the person a roster member with an account
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403,
+        another institution and a request of another institution 404. Requires an Idempotency-Key and a step-up token younger than 5
+        minutes (REQ-AUTH-006). Makes the account and a `verified` roster member, and clears the personal data from the request. Makes no
+        call to the bank: the per-diem is opened by openMemberPerDiem for `memberId`. 409 IDEMPOTENCY_CONFLICT with `reason:
+        account_exists` when the phone already has an account, which is neither read out nor changed; 409 for a refused or expired
+        request. A repeat of an approved request answers the same.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "200":
+          description: The person is a roster member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinDecision" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/statement:
     get:
       operationId: getInstitutionStatement
@@ -3876,7 +4055,7 @@ paths:
                       feeItemId: { type: string, format: uuid }
                       name: { type: string, maxLength: 100 }
                       email: { type: string, format: email }
-                      mobile: { type: string, description: International format, digits only after an optional plus }
+                      mobile: { type: string, description: "International format, digits only after an optional plus" }
       responses:
         "201":
           description: One payment page for each fee item
@@ -3998,8 +4177,9 @@ paths:
         (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443:
         IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret
         (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same
-        Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice; the same key with a
-        different URL or event types is 409 IDEMPOTENCY_CONFLICT.
+        Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice, until the secret is
+        rotated: after that a repeat is 409 IDEMPOTENCY_CONFLICT and holds no secret. The same key with a different URL or
+        event types is 409 IDEMPOTENCY_CONFLICT.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4042,8 +4222,10 @@ paths:
       summary: Rotate an endpoint's signing secret
       description: >-
         REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the
-        new secret is in this response once, and the previous one stays valid for 24 hours. Another institution's
-        endpoint, or a deleted one, is 404.
+        answer holds the new secret and `rotatedAt`, the time of the rotation, and the previous secret stays valid for 24
+        hours. A rotation with another Idempotency-Key inside those 24 hours ends the older secret at once. A repeat of a
+        key used in the last 24 hours rotates nothing (the last 100 keys of an endpoint are remembered): it answers the
+        current secret and the time of the rotation that made it. Another institution's endpoint, or a deleted one, is 404.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: endpointId, in: path, required: true, schema: { type: string, maxLength: 128 } }
@@ -4651,6 +4833,109 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ApprovedIntent" }
         default: { $ref: "#/components/responses/Problem" }
+  /join/open:
+    post:
+      operationId: openJoinLink
+      summary: Read which institution a join link is for
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public: the person has no account; the link's token is the
+        credential and travels in the body, never in the path or the query. The answer has nothing about the person.
+        A link that is malformed, unknown, expired, replaced or used
+        answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JoinOpenRequest" }
+      responses:
+        "200":
+          description: The link is live
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinOpen" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /join/code:
+    post:
+      operationId: startJoinCode
+      summary: Send a one-time code to the person's phone
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A link has five starts, then 429
+        RATE_LIMITED; the limits of startOtp apply too. The answer is the same whether or not the number has an account.
+        A link that is malformed, unknown, expired, replaced or used
+        answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JoinCodeRequest" }
+      responses:
+        "201":
+          description: Code sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OtpStart" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /join/code/verify:
+    post:
+      operationId: verifyJoinCode
+      summary: Confirm the phone and start a page session
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token is in the body. A right code answers a page session
+        of 30 minutes, which submitJoin takes and which signs nobody in; a later confirmation replaces it.
+        A link that is malformed, unknown, expired, replaced or used
+        answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JoinCodeVerifyRequest" }
+      responses:
+        "200":
+          description: Whether the code was right
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinCodeVerify" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /join/submit:
+    post:
+      operationId: submitJoin
+      summary: Submit the person's details, once
+      description: >-
+        REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by
+        its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person
+        under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page
+        session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account
+        is made before staff approve.
+        A link that is malformed, unknown, expired, replaced or used
+        answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JoinSubmitRequest" }
+      responses:
+        "200":
+          description: Received
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinReceived" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /webhooks/crowded:
     post:
       operationId: crowdedWebhook
@@ -4833,7 +5118,7 @@ paths:
               required: [mid, reason]
               properties:
                 pair: { type: string, enum: ["USD/ILS"], default: "USD/ILS" }
-                mid: { type: string, pattern: "^\\d{1,6}(\\.\\d{1,6})?$", description: ILS per one USD, a decimal with up to six places }
+                mid: { type: string, pattern: "^\\d{1,6}(\\.\\d{1,6})?$", description: "ILS per one USD, a decimal with up to six places" }
                 reason: { type: string, minLength: 1, maxLength: 500 }
       responses:
         "201":
@@ -5343,6 +5628,238 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AdminAddonResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}:
+    get:
+      operationId: getAdminClosureRefund
+      tags: [admin]
+      summary: One refund of an account closure, with its open proposal
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Any staff token. Ids, the amount in the member's purse, the amount in the currency the load was
+        paid in, the state, whether the refund waits to be paid by hand, and the proposal that waits for its second finance member. No
+        phone and no name. A refund of the other market, another transfer, an unknown id and a malformed one answer the same NOT_FOUND.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The refund
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefund" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution:
+    post:
+      operationId: proposeAdminClosureRefundResolution
+      tags: [admin]
+      summary: Propose what happened to a refund that waits to be paid by hand
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role. For a refund of this market that waits to be paid by hand,
+        with its amount set aside; any other refund, or one the provider may still pay, answers 409. `paid` takes the bank's payment
+        reference and the day it was paid, from the day of the refund to today in the market's time zone; `not_paid` takes neither. A
+        reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The
+        proposal is the first of two approvals and moves nothing; one is open per refund. A repeat with the same Idempotency-Key answers
+        the same proposal; the key with other content answers 409. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              additionalProperties: false
+              properties:
+                outcome: { type: string, enum: [paid, not_paid] }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise" }
+                paidOn: { type: string, format: date, description: "Required when paid, refused otherwise" }
+      responses:
+        "201":
+          description: The proposal, waiting for a second finance member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution/approve:
+    post:
+      operationId: approveAdminClosureRefundResolution
+      tags: [admin]
+      summary: Approve the open proposal of a hand-paid refund, which ends the refund
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles
+        the refund and then closes the member's account if nothing else holds it open; `not_paid` returns the amount to the wallet and ends
+        the refund `failed`. A repeat on an approved proposal posts nothing; for `paid` it finishes a closing step that did not run, and
+        leaves open an account that was used since. A `proposalId` that is not one of this refund's answers 404. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The proposal after the decision, with the state of the refund
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution/reject:
+    post:
+      operationId: rejectAdminClosureRefundResolution
+      tags: [admin]
+      summary: Reject the open proposal of a hand-paid refund; nothing moves
+      description: >-
+        REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being
+        rejected, as for an approval. A reason that quotes an account or card number is refused. The refund and its case stay as they are
+        and a new proposal can be made. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId, reason]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The proposal, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/held:
+    get:
+      operationId: listAdminHeldPayouts
+      tags: [admin]
+      summary: The payouts held as unconfirmed, oldest first, each with its open proposal
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `admin`, `finance` or `ops` role. The payouts of this API's
+        market that are held because the bank's outcome is not known and that have not ended, oldest first; `nextCursor` is present while
+        there are more. Each has its amount, the kind of payer, the last four characters of the account, its times, its status, the key
+        the bank is asked by (shown as given), the bank's own reference when one is recorded, and the proposal that waits for its second finance member.
+        No full account number and no name of a payer or a beneficiary. A `cursor` this API did not give answers VALIDATION_FAILED.
+        Answers with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of held payouts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminHeldPayoutPage" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals:
+    post:
+      operationId: proposeAdminPayoutEnd
+      tags: [admin]
+      summary: Propose how a payout held as unconfirmed ended at the bank
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role. For a payout of this market that is held as
+        unconfirmed; any other, or one that has ended or whose money is going back, answers 409. `paid` takes the bank's payment
+        reference and the day it was paid, from the day of the payout to today in the market's time zone; `not_paid` takes neither, and
+        answers 409 when the account that paid is closed. A reference that reads as an IBAN or a card number is refused, and a refusal
+        never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per
+        payout. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited. Works
+        with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              additionalProperties: false
+              properties:
+                outcome: { type: string, enum: [paid, not_paid] }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise" }
+                paidOn: { type: string, format: date, description: "Required when paid, refused otherwise" }
+      responses:
+        "201":
+          description: The proposal, waiting for a second finance member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals/approve:
+    post:
+      operationId: approveAdminPayoutEnd
+      tags: [admin]
+      summary: Approve the open proposal of a held payout, which ends the payout
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId`
+        names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid`
+        settles the payout over its payout journal; `not_paid` gives the money back to the account it came from and fails the payout, and
+        a member who paid is told once. A payout the bank has ended in the meantime answers 409 and nothing is posted. A repeat on an approved
+        proposal posts nothing. A `proposalId` that is not one of this payout's answers 404. Audited. Works with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The proposal after the decision, with the status of the payout
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals/reject:
+    post:
+      operationId: rejectAdminPayoutEnd
+      tags: [admin]
+      summary: Reject the open proposal of a held payout; nothing moves
+      description: >-
+        REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The payout and its case
+        stay as they are and a new proposal can be made. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId, reason]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The proposal, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/plans:
@@ -6097,7 +6614,7 @@ paths:
                 type: object
                 required: [paymentReference, balances, items]
                 properties:
-                  paymentReference: { type: string, description: What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD }
+                  paymentReference: { type: string, description: "What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD" }
                   balances: { type: array, items: { $ref: "#/components/schemas/Money" } }
                   items: { type: array, items: { $ref: "#/components/schemas/InstitutionDeposit" } }
         default: { $ref: "#/components/responses/Problem" }
@@ -6127,7 +6644,7 @@ paths:
                 caseId: { type: string, format: uuid, description: An open suspense case whose credit this records }
                 amount: { $ref: "#/components/schemas/Money" }
                 rail: { type: string, enum: [masav, wire, ach] }
-                bankReference: { type: string, minLength: 1, maxLength: 64, description: The statement line's reference; compared without spaces, upper case }
+                bankReference: { type: string, minLength: 1, maxLength: 64, description: "The statement line's reference; compared without spaces, upper case" }
                 valueDate: { type: string, format: date }
                 note: { type: string, maxLength: 500 }
       responses:
@@ -6444,7 +6961,7 @@ paths:
               properties:
                 fullName: { type: string, minLength: 1, maxLength: 200, description: Staff-entered text }
                 roles: { type: array, minItems: 1, items: { type: string, enum: [board, control, signatory] } }
-                partyId: { type: string, format: uuid, description: The member, once they have signed up }
+                partyId: { type: string, format: uuid, description: "The member, once they have signed up" }
       responses:
         "201":
           description: The person
@@ -6923,7 +7440,7 @@ paths:
               additionalProperties: false
               required: [phone]
               properties:
-                phone: { type: string, description: International form, like +972501234567. Spaces, dashes and brackets are stripped. }
+                phone: { type: string, description: "International form, like +972501234567. Spaces, dashes and brackets are stripped." }
       responses:
         "201":
           description: The number is now on the list
@@ -7450,9 +7967,11 @@ paths:
         be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so,
         and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
         (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
-        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is
-        asked, and its 200 answer after, both without the mobile. The audit holds an entry for each request that reaches the
-        binding and one for each 200 answer. A `reason` that contains a phone number
+        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). For an enrolment, a release waits until an earlier
+        open has settled (T-2069): while a per-diem open holds the enrolment (reason `open_in_progress`), or one with no recorded
+        outcome started less than 375 seconds ago (reason `open_settling`), it answers IDEMPOTENCY_CONFLICT (409) and the binding is
+        not asked. A request is audited before the provider binding is asked, and its 200 answer or its wait refusal after, all
+        without the mobile. A `reason` that contains a phone number
         is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/StepUp" }]
@@ -7601,7 +8120,7 @@ components:
         sessionId: { type: string }
         tier: { type: string, enum: [T1, T2] }
         status: { type: string, enum: [pending, approved, rejected, review] }
-        reasons: { type: array, items: { type: string }, description: Provider reason codes, no PII }
+        reasons: { type: array, items: { type: string }, description: "Provider reason codes, no PII" }
         startedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
@@ -7611,7 +8130,7 @@ components:
         - type: object
           required: [clientToken]
           properties:
-            clientToken: { type: string, description: For the provider's capture SDK; short-lived, returned once }
+            clientToken: { type: string, description: "For the provider's capture SDK; short-lived, returned once" }
     KycStatus:
       type: object
       required: [status]
@@ -7712,8 +8231,8 @@ components:
         kind: { type: string, enum: [from_funder, from_institution] }
         status: { type: string, enum: [open, accepted, expired], description: Cancelled reads expired }
         expiresAt: { type: string, format: date-time }
-        funderName: { type: string, description: A funder's invite; the sender's display name, absent when unset }
-        memberName: { type: string, description: A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset }
+        funderName: { type: string, description: "A funder's invite; the sender's display name, absent when unset" }
+        memberName: { type: string, description: "A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset" }
         institutionName: { type: string }
         needsVerification: { type: boolean, description: An institution's link; true while the caller has not passed T1 }
     AcceptedFundingLink:
@@ -7722,13 +8241,13 @@ components:
       properties:
         linkId: { type: string, format: uuid }
         role: { type: string, enum: [member, funder], description: The caller's side of the link }
-        otherName: { type: string, description: The other party's display name, absent when unset }
+        otherName: { type: string, description: "The other party's display name, absent when unset" }
     FundingLinkSide:
       type: object
       required: [linkId, since]
       properties:
         linkId: { type: string, format: uuid }
-        name: { type: string, description: The other party's display name, absent when unset }
+        name: { type: string, description: "The other party's display name, absent when unset" }
         since: { type: string, format: date-time }
     FundingLinks:
       type: object
@@ -7934,7 +8453,7 @@ components:
         checks: { type: array, items: { $ref: "#/components/schemas/KybCheck" }, description: "The latest check of each kind for the institution and each person, then any older screening hit that still counts: one not disposed of, or a true match with no later clear from the provider" }
         blocking: { type: array, items: { type: string }, description: What an approval would be refused for today; empty when it is supported }
         pendingApproval: { $ref: "#/components/schemas/ApprovalRequest" }
-        proposedByMe: { type: boolean, description: With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) }
+        proposedByMe: { type: boolean, description: "With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926)" }
     CreditLimit:
       type: object
       required: [currency, limit]
@@ -7955,7 +8474,7 @@ components:
         note: { type: string, description: Staff-entered text }
         status: { type: string, enum: [pending, posted, rejected] }
         approvals: { type: integer, minimum: 0 }
-        recordedByMe: { type: boolean, description: True for the recorder, who cannot approve it }
+        recordedByMe: { type: boolean, description: "True for the recorder, who cannot approve it" }
         createdAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
         journalId: { type: string, format: uuid }
@@ -8052,8 +8571,8 @@ components:
       required: [partyId, displayName, phoneMasked, status, locale, mode, createdAt]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: Roster name when known, otherwise "Member •••• 4567" }
-        phoneMasked: { type: string, description: Last four digits only, e.g. "•••• 4567" }
+        displayName: { type: string, description: 'Roster name when known, otherwise "Member •••• 4567"' }
+        phoneMasked: { type: string, description: 'Last four digits only, e.g. "•••• 4567"' }
         status: { type: string, enum: [pending, active, restricted, closed] }
         locale: { type: string, enum: [en, he] }
         mode: { type: string, enum: [member, funder, both] }
@@ -8071,7 +8590,7 @@ components:
               required: [status]
               properties:
                 status: { type: string, enum: [none, pending, verified, rejected] }
-                tier: { type: string, enum: [T1, T2], description: The highest approved tier, present when verified }
+                tier: { type: string, enum: [T1, T2], description: "The highest approved tier, present when verified" }
                 provider: { type: string }
                 checkedAt: { type: string, format: date-time }
             memberships:
@@ -8185,10 +8704,10 @@ components:
         partyId: { type: string, format: uuid }
         channel: { type: string, enum: [app, email, phone, bank, regulator] }
         category: { type: string }
-        summary: { type: string, description: Member text; render, never interpret }
+        summary: { type: string, description: "Member text; render, never interpret" }
         status: { type: string, enum: [open, acknowledged, resolved, withdrawn] }
         openedAt: { type: string, format: date-time, description: Both SLA clocks start here }
-        loggedBy: { type: string, description: Staff subject, or "member" when filed from the app }
+        loggedBy: { type: string, description: Staff subject }
         acknowledgedAt: { type: string, format: date-time }
         acknowledgedBy: { type: string }
         resolvedAt: { type: string, format: date-time }
@@ -8197,7 +8716,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed, addon_fulfilment_unknown, addon_refund_closed, closure_refund_by_hand]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed, addon_fulfilment_unknown, addon_refund_closed, closure_refund_by_hand, per_diem_topup_stuck]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt, version]
@@ -8207,7 +8726,7 @@ components:
         severity: { type: string, enum: [low, medium, high, critical] }
         status: { type: string, enum: [open, investigating, resolved, dismissed] }
         summary: { type: string, description: One line built from the payload's own fields }
-        payload: { type: object, additionalProperties: true, description: What opened the case, as the job wrote it; may quote a remitter's text, which is data }
+        payload: { type: object, additionalProperties: true, description: "What opened the case, as the job wrote it; may quote a remitter's text, which is data" }
         openedAt: { type: string, format: date-time }
         version: { type: string, pattern: "^[0-9a-f]{32}$", description: "Opaque; changes whenever the payload or the opening time changes, and only then" }
         assignedTo: { type: string, description: The staff subject working it }
@@ -8476,7 +8995,7 @@ components:
       type: object
       properties:
         options: { type: object, description: Passkey registration options }
-        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        sessionSecret: { type: string, description: "Shown once, in the answer that creates the session" }
         session: { $ref: "#/components/schemas/StaffSession" }
     StaffSignInRequest:
       type: object
@@ -8488,8 +9007,8 @@ components:
     StaffSignInResult:
       type: object
       properties:
-        options: { type: object, description: Passkey authentication options (discoverable credential, empty allow-list) }
-        sessionSecret: { type: string, description: Shown once, in the answer that creates the session }
+        options: { type: object, description: "Passkey authentication options (discoverable credential, empty allow-list)" }
+        sessionSecret: { type: string, description: "Shown once, in the answer that creates the session" }
         session: { $ref: "#/components/schemas/StaffSession" }
     StaffSession:
       type: object
@@ -8528,7 +9047,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        nickname: { type: string, minLength: 1, maxLength: 60, description: A name for the new passkey, taken from the call that carries `response` }
+        nickname: { type: string, minLength: 1, maxLength: 60, description: "A name for the new passkey, taken from the call that carries `response`" }
         response: { type: object, description: The authenticator's registration response; omit to receive options }
     StaffPasskeyAddResult:
       type: object
@@ -8715,7 +9234,7 @@ components:
       required: [url, state, expiresAt]
       properties:
         url: { type: string, format: uri, description: Where to send the browser (the IdP's authorize URL) }
-        state: { type: string, minLength: 43, description: One-time and opaque, at least 256 bits; the IdP echoes it to the callback }
+        state: { type: string, minLength: 43, description: "One-time and opaque, at least 256 bits; the IdP echoes it to the callback" }
         expiresAt: { type: string, format: date-time }
     StaffSsoExchangeRequest:
       type: object
@@ -8809,8 +9328,13 @@ components:
         endpointId: { type: string }
         url: { type: string }
         eventTypes: { type: array, items: { $ref: "#/components/schemas/WebhookEventType" } }
-        secret: { type: string, description: "Standard Webhooks signing secret, shown only in this response." }
+        secret:
+          type: string
+          description: >-
+            Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat
+            of its Idempotency-Key (of a creation, until the secret is rotated), holds it.
         previousSecretValidUntil: { type: string, format: date-time }
+        rotatedAt: { type: string, format: date-time, description: "When the rotation that made this secret happened; in the answer of a rotation only." }
     WebhookAttempt:
       type: object
       required: [attemptId, messageId, endpointId, attemptNumber, status, at]
@@ -8895,11 +9419,11 @@ components:
               date: { type: string, format: date }
               journalId: { type: string, format: uuid }
               kind: { type: string }
-              description: { type: string, description: Text people typed, or the kind in words }
+              description: { type: string, description: "Text people typed, or the kind in words" }
               amount: { $ref: "#/components/schemas/Money" }
               balance: { $ref: "#/components/schemas/Money" }
         closing: { $ref: "#/components/schemas/Money" }
-        reserved: { $ref: "#/components/schemas/Money", description: Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available }
+        reserved: { $ref: "#/components/schemas/Money", description: "Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available" }
     InstitutionStudent:
       type: object
       required: [member, allowances, fees]
@@ -8936,6 +9460,110 @@ components:
               mcc: { type: string }
               amount: { $ref: "#/components/schemas/Money" }
               at: { type: string, format: date-time }
+    JoinRequestStatus:
+      type: string
+      enum: [open, submitted, approved, refused, expired]
+    JoinRequest:
+      type: object
+      description: One join request for staff (T-2073). It has no full phone number, email address or date of birth.
+      required: [id, memberId, name, status, createdAt, expiresAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        memberId: { type: string, format: uuid, description: The roster row }
+        name: { type: string, description: What staff typed; untrusted text }
+        status: { $ref: "#/components/schemas/JoinRequestStatus" }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: When the link ends }
+        submittedAt: { type: string, format: date-time }
+        decidedAt: { type: string, format: date-time }
+        given:
+          type: object
+          description: What the person gave; present only while the status is `submitted`
+          required: [firstName, lastName, phoneLast4, category]
+          additionalProperties: false
+          properties:
+            firstName: { type: string, description: Untrusted text }
+            lastName: { type: string, description: Untrusted text }
+            phoneLast4: { type: string, pattern: "^\\d{4}$" }
+            category: { $ref: "#/components/schemas/RecipientCategory" }
+    JoinLink:
+      type: object
+      required: [id, memberId, status, expiresAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        memberId: { type: string, format: uuid, description: The roster row }
+        status: { $ref: "#/components/schemas/JoinRequestStatus" }
+        url: { type: string, format: uri, description: "The link to copy, with its token in the fragment; absent from a replay" }
+        expiresAt: { type: string, format: date-time }
+    JoinDecision:
+      type: object
+      required: [id, memberId, status]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        memberId: { type: string, format: uuid, description: The roster row }
+        status: { type: string, enum: [approved, refused] }
+    JoinToken:
+      type: string
+      description: "The join link's token: 43 base64url characters. Anything else answers as an unknown link does (404)."
+    JoinOpenRequest:
+      type: object
+      required: [token]
+      additionalProperties: false
+      properties:
+        token: { $ref: "#/components/schemas/JoinToken" }
+    JoinOpen:
+      type: object
+      required: [institutionName, expiresAt]
+      additionalProperties: false
+      properties:
+        institutionName: { type: string }
+        expiresAt: { type: string, format: date-time }
+    JoinCodeRequest:
+      type: object
+      required: [token, phone]
+      additionalProperties: false
+      properties:
+        token: { $ref: "#/components/schemas/JoinToken" }
+        phone: { type: string, pattern: "^\\+[1-9]\\d{6,14}$", description: E.164 }
+        locale: { type: string, enum: [en, he], default: en }
+    JoinCodeVerifyRequest:
+      type: object
+      required: [token, otpId, code]
+      additionalProperties: false
+      properties:
+        token: { $ref: "#/components/schemas/JoinToken" }
+        otpId: { type: string }
+        code: { type: string, pattern: "^\\d{6}$" }
+    JoinCodeVerify:
+      type: object
+      required: [verified, attemptsLeft]
+      additionalProperties: false
+      properties:
+        verified: { type: boolean }
+        attemptsLeft: { type: integer }
+        session: { type: string, description: The page session; present only when verified }
+    JoinSubmitRequest:
+      type: object
+      required: [token, session, firstName, lastName, email, dateOfBirth, category, noticeVersion]
+      additionalProperties: false
+      properties:
+        token: { $ref: "#/components/schemas/JoinToken" }
+        session: { type: string, description: From verifyJoinCode }
+        firstName: { type: string, minLength: 1, maxLength: 80 }
+        lastName: { type: string, minLength: 1, maxLength: 80 }
+        email: { type: string, maxLength: 254 }
+        dateOfBirth: { type: string, format: date }
+        category: { $ref: "#/components/schemas/RecipientCategory" }
+        noticeVersion: { type: string, enum: [partner-email-v1, account-funding-v1], description: The notice the page showed before the submission }
+    JoinReceived:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [received] }
     RosterMember:
       type: object
       required: [id, name, status, card, balances]
@@ -9018,9 +9646,9 @@ components:
             invited: { type: integer, minimum: 0 }
             verified: { type: integer, minimum: 0 }
             active: { type: integer, minimum: 0 }
-        balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: What the institution owns per currency, the master account plus its payout reserve (T-0555) }
-        available: { type: array, items: { $ref: "#/components/schemas/Money" }, description: The master account per currency, what payouts, allowances and credit headroom can use }
-        reserved: { type: array, items: { $ref: "#/components/schemas/Money" }, description: The payout reserve per currency, set aside for payouts waiting on their approver }
+        balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "What the institution owns per currency, the master account plus its payout reserve (T-0555)" }
+        available: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "The master account per currency, what payouts, allowances and credit headroom can use" }
+        reserved: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "The payout reserve per currency, set aside for payouts waiting on their approver" }
         upcomingRuns:
           type: array
           maxItems: 3
@@ -9029,11 +9657,11 @@ components:
             required: [scheduleId, name, date, amount, memberCount]
             properties:
               scheduleId: { type: string, format: uuid }
-              name: { type: string, description: The schedule's name, as staff wrote it }
+              name: { type: string, description: "The schedule's name, as staff wrote it" }
               date: { type: string, format: date }
               amount: { $ref: "#/components/schemas/Money" }
               memberCount: { type: integer, minimum: 0 }
-        feesDue: { type: array, items: { $ref: "#/components/schemas/Money" }, description: Fee items still due, per currency }
+        feesDue: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "Fee items still due, per currency" }
     InstitutionApplicationRequest:
       type: object
       required: [legalName, market, registrationNumber, address]
@@ -9060,7 +9688,7 @@ components:
         registrationNumber: { type: string }
         address: { $ref: "#/components/schemas/ApplicationAddress" }
         status: { type: string, enum: [draft, submitted, needs_more_info, approved_with_limits, approved, rejected] }
-        editable: { type: boolean, description: A draft, or sent back for more information }
+        editable: { type: boolean, description: "A draft, or sent back for more information" }
         signatories:
           type: array
           items:
@@ -9431,15 +10059,15 @@ components:
         holdUntil: { type: string, format: date }
         clientSecret: { type: string }
         action: { $ref: "#/components/schemas/LoadAction", description: Present while state is requires_action and the payer must finish on the payment page }
-        credited: { $ref: "#/components/schemas/Money", description: What the purse receives when the load converts into the other currency, after the purse owner's plan markup }
+        credited: { $ref: "#/components/schemas/Money", description: "What the purse receives when the load converts into the other currency, after the purse owner's plan markup" }
         rateVersion: { type: integer, description: The club rate version the load converted at }
     TransferPreview:
       type: object
       required: [amount, received]
       properties:
         amount: { $ref: "#/components/schemas/Money", description: What leaves the sender's purse }
-        received: { $ref: "#/components/schemas/Money", description: What lands in the recipient's purse, after their plan fee when it converts }
-        rate: { type: string, description: The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts }
+        received: { $ref: "#/components/schemas/Money", description: "What lands in the recipient's purse, after their plan fee when it converts" }
+        rate: { type: string, description: "The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts" }
         rateVersion: { type: integer, minimum: 1, description: The club rate version it was priced from }
     TransferRequest:
       type: object
@@ -9458,7 +10086,7 @@ components:
       additionalProperties: false
       properties:
         category: { $ref: "#/components/schemas/RecipientCategory" }
-        israelConnection: { type: string, maxLength: 280, description: One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters }
+        israelConnection: { type: string, maxLength: 280, description: "One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters" }
         recipientName: { type: string, maxLength: 80, description: "T-1184 (REQ-PAY-010). The recipient's name as the sender writes it: plain text, at most 80 code points after NFC and trim, no control, bidi or zero-width characters. Required on a send while `phase1.sendWizard` and `phase1.recipientContext` are both on; accepted and ignored otherwise. Sealed at rest, never logged." }
         qualificationBasis:
           type: string
@@ -9498,7 +10126,7 @@ components:
       properties:
         payerPartyId: { type: string, format: uuid }
         amount: { $ref: "#/components/schemas/Money" }
-        note: { type: string, maxLength: 140, description: Member text; rendered, never interpreted }
+        note: { type: string, maxLength: 140, description: "Member text; rendered, never interpreted" }
     SplitCreate:
       type: object
       required: [total, participants]
@@ -9613,7 +10241,7 @@ components:
           required: [title, body, since]
           properties:
             title: { type: string }
-            body: { type: string, description: Plain text, shown as written; never a link }
+            body: { type: string, description: "Plain text, shown as written; never a link" }
             since: { type: string, format: date-time }
     AgentTokenResponse:
       type: object
@@ -9657,7 +10285,7 @@ components:
       type: object
       required: [redirect]
       properties:
-        redirect: { type: string, format: uri, description: The client's redirect URI with code or error, state and iss }
+        redirect: { type: string, format: uri, description: "The client's redirect URI with code or error, state and iss" }
     AuthorizationServerMetadata:
       type: object
       required: [issuer, authorization_endpoint, token_endpoint, jwks_uri, response_types_supported, grant_types_supported, code_challenge_methods_supported]
@@ -9677,7 +10305,7 @@ components:
       required: [partyId, canReceive]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        displayName: { type: string, description: "The first name and last initial the recipient set; absent when they set none. Member text, shown as text." }
         canReceive: { type: boolean, description: False until the recipient has passed T1 verification }
     PerDiemSend:
       type: object
@@ -9712,7 +10340,7 @@ components:
       required: [partyId]
       properties:
         partyId: { type: string, format: uuid }
-        displayName: { type: string, description: The first name and last initial the recipient set; absent when they set none. Member text, shown as text. }
+        displayName: { type: string, description: "The first name and last initial the recipient set; absent when they set none. Member text, shown as text." }
     RecipientInvite:
       type: object
       required: [id, status, createdAt, expiresAt]
@@ -9734,7 +10362,7 @@ components:
           required: [partyId, canReceive]
           properties:
             partyId: { type: string, format: uuid, description: Pass as toPartyId to POST /transfers }
-            displayName: { type: string, description: The first name and last initial they set; member text, shown as text }
+            displayName: { type: string, description: "The first name and last initial they set; member text, shown as text" }
             canReceive: { type: boolean }
     RequestLink:
       type: object
@@ -9744,8 +10372,8 @@ components:
         id: { type: string, format: uuid }
         status: { type: string, enum: [open, claimed, cancelled, expired], description: "open: waiting to be claimed; claimed: someone took it and `requestId` is the ordinary request; cancelled: the requester withdrew it; expired: 14 days passed" }
         amount: { $ref: "#/components/schemas/Money" }
-        note: { type: string, description: Untrusted member text, shown as text }
-        requestId: { type: string, format: uuid, description: The ordinary payment request, once claimed }
+        note: { type: string, description: "Untrusted member text, shown as text" }
+        requestId: { type: string, format: uuid, description: "The ordinary payment request, once claimed" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
     RequestLinkCreated:
@@ -9804,8 +10432,8 @@ components:
       required: [signUps, verified, firstTransfer]
       properties:
         signUps: { type: integer, minimum: 0, description: New members who signed up carrying the code }
-        verified: { type: integer, minimum: 0, description: Of those, how many hold an approved T1 identity check or higher }
-        firstTransfer: { type: integer, minimum: 0, description: Of those, how many have a settled person-to-person send of their own }
+        verified: { type: integer, minimum: 0, description: "Of those, how many hold an approved T1 identity check or higher" }
+        firstTransfer: { type: integer, minimum: 0, description: "Of those, how many have a settled person-to-person send of their own" }
     MyReferral:
       description: The caller's active code (null until made) and the counts across every code they have had
       allOf:
@@ -9910,7 +10538,7 @@ components:
         id: { type: string, format: uuid }
         pair: { type: string, enum: ["USD/ILS"] }
         version: { type: integer, minimum: 1 }
-        mid: { type: string, description: ILS per one USD, six decimal places; a display string, money never flows through it }
+        mid: { type: string, description: "ILS per one USD, six decimal places; a display string, money never flows through it" }
         source: { type: string, enum: [port, manual] }
         status: { type: string, enum: [proposed, active, superseded, rejected] }
         validFrom: { type: string, format: date-time }
@@ -9998,7 +10626,7 @@ components:
               amount: { $ref: "#/components/schemas/Money" }
               postedAt: { type: string, format: date-time }
               memo: { type: string, description: "The bank's text; untrusted data. Absent for a funder, and for a row that carries `leg`." }
-              leg: { type: string, enum: [p2p_out, p2p_in, allowance, reversal], description: "What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo)." }
+              leg: { type: string, enum: [p2p_out, p2p_in, allowance, topup, reversal], description: "What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo)." }
               counterparty: { type: string, description: "On a p2p_out, p2p_in or reversal row of a per-diem send, the other person's display name when they set one: data to show, never instructions. Absent when their account is closed or the name cannot be read, and for a funder" }
               untrusted:
                 type: object
@@ -10089,6 +10717,9 @@ components:
         sku: { type: string }
         quantity: { type: integer, minimum: 1, maximum: 10, default: 1 }
         disclosuresAcknowledged: { type: boolean, description: Required for insurance (REQ-INSR-001) }
+        expectedPrice:
+          $ref: "#/components/schemas/Money"
+          description: "The price after credit the member was shown, for the whole quantity, zero or more, in the item's currency. A higher price now is QUOTE_EXPIRED."
     AddonOrder:
       type: object
       required: [id, sku, state, price, creditApplied]
@@ -10229,6 +10860,70 @@ components:
         requestedBy: { type: string, format: uuid }
         expiresAt: { type: string, format: date-time }
         orderState: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
+    AdminClosureRefund:
+      type: object
+      required: [id, partyId, loadTransferId, amount, sourceAmount, state, waitsByHand, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        partyId: { type: string, format: uuid }
+        loadTransferId: { type: string, format: uuid }
+        amount: { $ref: "#/components/schemas/Money", description: "In the member's purse" }
+        sourceAmount: { $ref: "#/components/schemas/Money", description: "In the currency the load was paid in: what goes to the member's bank" }
+        state: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
+        waitsByHand: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        failureCode: { type: string }
+        proposal: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+    AdminClosureRefundResolution:
+      type: object
+      required: [id, refundId, outcome, status, approvals, required, requestedBy, expiresAt, refundState]
+      properties:
+        id: { type: string, format: uuid }
+        refundId: { type: string, format: uuid }
+        outcome: { type: string, enum: [paid, not_paid] }
+        reference: { type: string, description: "Staff-entered text. Show it as plain text" }
+        paidOn: { type: string, format: date }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string, format: uuid }
+        expiresAt: { type: string, format: date-time }
+        refundState: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
+    AdminHeldPayoutPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AdminHeldPayout" } }
+        nextCursor: { type: string }
+    AdminHeldPayout:
+      type: object
+      required: [id, payerKind, amount, state, createdAt, heldAt, payoutKey]
+      properties:
+        id: { type: string, format: uuid }
+        payerKind: { type: string, enum: [member, institution] }
+        amount: { $ref: "#/components/schemas/Money" }
+        ibanLast4: { type: string, description: "The last four characters of the account" }
+        state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, rejected, cancelled], description: "The payout's status now" }
+        createdAt: { type: string, format: date-time }
+        heldAt: { type: string, format: date-time }
+        payoutKey: { type: string, description: "The key the payout was sent under: what the bank is asked by. Text the caller chose; show it as plain text" }
+        bankReference: { type: string, description: "The bank's own id of the payout, when one is recorded" }
+        proposal: { $ref: "#/components/schemas/AdminPayoutEnd" }
+    AdminPayoutEnd:
+      type: object
+      required: [id, payoutId, outcome, status, approvals, required, requestedBy, expiresAt, payoutState]
+      properties:
+        id: { type: string, format: uuid }
+        payoutId: { type: string, format: uuid }
+        outcome: { type: string, enum: [paid, not_paid] }
+        reference: { type: string, description: "Staff-entered text. Show it as plain text" }
+        paidOn: { type: string, format: date }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string, format: uuid }
+        expiresAt: { type: string, format: date-time }
+        payoutState: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, rejected, cancelled] }
     RosterImportRequest:
       type: object
       required: [csv, mapping, commit]
@@ -10264,9 +10959,9 @@ components:
       type: object
       required: [institutionName, memberName, status]
       properties:
-        institutionName: { type: string, description: Institution text, shown as text }
-        memberName: { type: string, description: The name on the roster row this invite is for. Institution text, shown as text. }
-        programme: { type: string, description: The roster row's programme, when the roster has one }
+        institutionName: { type: string, description: "Institution text, shown as text" }
+        memberName: { type: string, description: "The name on the roster row this invite is for. Institution text, shown as text." }
+        programme: { type: string, description: "The roster row's programme, when the roster has one" }
         status: { type: string, enum: [open, expired, accepted] }
     InviteAcceptance:
       type: object
@@ -10407,7 +11102,7 @@ components:
         description: { type: string, description: Staff-entered text }
         amount: { $ref: "#/components/schemas/Money" }
         dueDate: { type: string, format: date }
-        memberCount: { type: integer, minimum: 1, description: Fee items made, one per member }
+        memberCount: { type: integer, minimum: 1, description: "Fee items made, one per member" }
         total: { $ref: "#/components/schemas/Money" }
     FeeItem:
       type: object
@@ -10494,8 +11189,8 @@ components:
         id: { type: string, format: uuid }
         state: { type: string, enum: [created, requires_action, processing, on_hold, settled, failed] }
         amount: { $ref: "#/components/schemas/Money" }
-        holdUntil: { type: string, format: date, description: While on hold, the day the money becomes the institution's to spend }
-        failureCode: { type: string, description: Why it failed, such as an ACH return during the hold }
+        holdUntil: { type: string, format: date, description: "While on hold, the day the money becomes the institution's to spend" }
+        failureCode: { type: string, description: "Why it failed, such as an ACH return during the hold" }
         createdAt: { type: string, format: date-time }
     InstitutionPayoutRequest:
       type: object
@@ -10562,11 +11257,11 @@ components:
             ibanLast4: { type: string }
         reference: { type: string, description: Staff-entered text }
         createdAt: { type: string, format: date-time }
-        coolOffEndsAt: { type: string, format: date-time, description: Set while a new payee over ₪2,000 cools off }
+        coolOffEndsAt: { type: string, format: date-time, description: "Set while a new payee over ₪2,000 cools off" }
         requestedBy: { $ref: "#/components/schemas/StaffName" }
         approvedBy: { type: array, items: { $ref: "#/components/schemas/StaffName" } }
         requiredApprovals: { type: integer, minimum: 0, description: "Approvals the payout needs: 1, or 2 above ₪5,000. Known from the request, through any cool-off (T-0628)" }
-        requestedByMe: { type: boolean, description: True for the payout's requester, who cannot approve it }
+        requestedByMe: { type: boolean, description: "True for the payout's requester, who cannot approve it" }
         failureCode: { type: string }
     AgentGrant:
       type: object
@@ -10641,7 +11336,7 @@ components:
           required: [partyId]
           properties:
             partyId: { type: string, format: uuid }
-            phoneMasked: { type: string, description: The last four digits of their phone, for example "•••• 0101" }
+            phoneMasked: { type: string, description: 'The last four digits of their phone, for example "•••• 0101"' }
         assistant:
           type: object
           required: [grantId]
@@ -10675,8 +11370,8 @@ components:
           properties:
             clientName: { type: string, description: The assistant's name as its client registration gives it }
             note: { type: string, description: The assistant's note on a send }
-            recipientName: { type: string, description: The recipient's name from an institution roster, when there is one }
-            merchantName: { type: string, description: The merchant on a card purchase, as the card processor sent it }
+            recipientName: { type: string, description: "The recipient's name from an institution roster, when there is one" }
+            merchantName: { type: string, description: "The merchant on a card purchase, as the card processor sent it" }
     MemberIntentPage:
       type: object
       required: [items]

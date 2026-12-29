@@ -99,7 +99,9 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       // T-1916: only the simulator of development and test runs without SOCIAL_CALLBACK_URL (`socialConfigured`); it gets this API's own address.
       ...(socialConfigured(config) ? { social: { callbackUrl: config.SOCIAL_CALLBACK_URL ?? new URL('/auth/social/callback', config.TOKEN_ISSUER).href } } : {}),
       ...(config.REQUEST_LINK_WEB_ORIGIN ? { requestLinkWebOrigin: config.REQUEST_LINK_WEB_ORIGIN } : {}),
+      ...(config.PAYMENT_RETURN_ORIGIN ? { paymentReturnOrigin: config.PAYMENT_RETURN_ORIGIN } : {}),
       ...(config.PERDIEM_TEST_ENROLMENTS ? { perDiemTest: { enrolments: config.PERDIEM_TEST_ENROLMENTS, crowdedBinding: config.CROWDED_BINDING } } : {}),
+      ...(config.US_BANKING_SANDBOX_LINK ? { usBankingSandboxLink: config.US_BANKING_SANDBOX_LINK } : {}),
       ...(config.IMAGE_TAG ? { imageTag: config.IMAGE_TAG } : {}),
       ...(config.MEMBER_APP_URL ? { oauth: { consentUrl: `${config.MEMBER_APP_URL.replace(/\/$/, '')}/connect` } } : {}),
     });

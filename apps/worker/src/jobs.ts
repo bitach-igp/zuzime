@@ -12,9 +12,11 @@ import { AUTH_EVENT_CYCLE_MS } from '@zuz/api/auth/auth-events';
 import { cardIssuingProcessor } from '@zuz/api/cards/settlement';
 import type { Database } from '@zuz/api/db';
 import { PostgresAllowanceActivities } from '@zuz/api/institutions/allowance/activities';
+import { JoinRequestStore } from '@zuz/api/institutions/join/store';
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { NoticeGate } from '@zuz/api/notify/gate';
+import { MemberMails } from '@zuz/api/notify/member-mails';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { MemberPreferences } from '@zuz/api/notify/zone';
 import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
@@ -39,6 +41,7 @@ import { VOID_STALE_CYCLE_MS, VoidStaleConversionsJob } from './fx/void-stale.ts
 import { ALLOWANCE_PENDING_CYCLE_MS, AllowancePendingJob } from './institutions/allowance-pending-job.ts';
 import { DepositReconcileJob } from './institutions/deposit-reconcile.ts';
 import { DirectoryDrift, DRIFT_CYCLE_MS } from './institutions/directory-drift.ts';
+import { JOIN_EXPIRY_CYCLE_MS, JoinExpiryJob } from './institutions/join-expiry-job.ts';
 import { KybRefresh, KybRescreen } from './institutions/kyb-sweeps.ts';
 import { SSO_PURGE_CYCLE_MS, SsoMarkerPurgeJob } from './institutions/sso-marker-purge.ts';
 import { FOUNDING_ALERT_CYCLE_MS, FoundingAlertJob } from './staff/founding-alert.ts';
@@ -230,6 +233,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const achHolds = new ReleaseHoldsJob(s.transfers, s.loads, clock);
   const requests = new ExpireRequestsJob(s.requests, clock);
   const inviteExpiry = new ExpireInvitesJob(s.recipientInvites, s.requestLinks, clock);
+  const joinExpiry = new JoinExpiryJob(new JoinRequestStore(db, s.pii), clock);
   const autoReload = new AutoReloadJob(s.autoReload, clock);
   const intents = new ExpireIntentsJob(s.intents, clock);
   // Proposal notices (T-1872): one notice per member for the assistant proposals waiting on them, inside per-member limits.
@@ -239,7 +243,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // any notice, through its own market's `notify` binding, read when the run starts. A notice that fails stays queued and is counted; a run that cannot read the
   // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
   const releaseNotices = async () => {
-    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, clock });
+    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, emails: s.fundingDetails, clock });
     const report = { sent: 0, dropped: 0, moved: 0, failed: 0, purged: 0 };
     // Each notice as it ends, so a run that stops part way has its lines and counts.
     await gate.release(clock(), NOTICE_RELEASE_BATCH, ({ id, template, outcome, undelivered }) => {
@@ -275,6 +279,16 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     },
     clock,
   });
+  // The two emails to a member (T-2098), run by the same job after the per-diem notices, whatever they did; the first error is rethrown once both are done.
+  // Behind `notify.memberMail`. Its counts are in the answer when it took up a row.
+  const memberMails = new MemberMails({ db, flags: s.flags, market, provider: () => registry.bindingFor('member-account', market)?.provider, noticeGate: s.noticeGate });
+  const noticesAndMails = async () => {
+    const [notices] = await Promise.allSettled([perDiemNotices.run()]);
+    const [mails] = await Promise.allSettled([memberMails.sweep(clock())]);
+    if (notices.status === 'rejected') throw notices.reason;
+    if (mails.status === 'rejected') throw mails.reason;
+    return { ...notices.value, ...(mails.value.opened + mails.value.receipts > 0 ? { mails: mails.value } : {}) };
+  };
   // Allowance clean-up (T-1294): the orphan-leg sweep then the pending-payment resume, hosted together. The binding and its provider name are read when
   // the run starts, and only with `wallet.perDiem` on. `recordPayment` is rail-independent, so the activities need no rail options here.
   const allowancePending = new AllowancePendingJob({
@@ -446,6 +460,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'us-funding-sweep', scope: 'market', everyMs: US_FUNDING_SWEEP_CYCLE_MS, run: async () => ((await s.flags.isOn(US_BANKING_FLAG)) ? s.usFunding.sweep(market, clock()) : { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] }) },
     { name: 'p2p-expire-requests', scope: 'club', everyMs: EXPIRE_CYCLE_MS, run: () => requests.run() },
     { name: 'p2p-expire-invites', scope: 'club', everyMs: EXPIRE_INVITES_CYCLE_MS, run: () => inviteExpiry.run() },
+    { name: 'join-expire-requests', scope: 'club', everyMs: JOIN_EXPIRY_CYCLE_MS, run: () => joinExpiry.run() },
     { name: 'auto-reload', scope: 'market', everyMs: AUTO_RELOAD_CYCLE_MS, run: () => autoReload.run() },
     { name: 'agent-expire-intents', scope: 'club', everyMs: EXPIRE_INTENTS_CYCLE_MS, run: () => intents.run() },
     { name: 'agent-notify-intents', scope: 'club', everyMs: NOTIFY_INTENTS_CYCLE_MS, run: () => intentNotices.run() },
@@ -456,7 +471,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'founding-alert', scope: 'club', everyMs: FOUNDING_ALERT_CYCLE_MS, run: () => foundingAlert.run() },
     { name: 'sso-marker-purge', scope: 'club', everyMs: SSO_PURGE_CYCLE_MS, run: () => ssoPurge.run() },
     { name: 'closure-mend', scope: 'club', everyMs: CLOSURE_MEND_CYCLE_MS, run: closureAndSocial },
-    { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
+    { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: noticesAndMails },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: allowanceAndFees },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.

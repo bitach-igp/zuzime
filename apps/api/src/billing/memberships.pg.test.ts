@@ -5,6 +5,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingError, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { OpsCases } from '../admin/cases.ts';
+import { AuditService } from '../audit/service.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { sha256Url } from '../crypto/hash.ts';
@@ -146,6 +148,93 @@ run('one open membership per member on real Postgres', () => {
     expect([second[0]!, (await finisher!)[0]!].map((r) => (r.status === 'rejected' ? String(r.reason) : r.status))).toEqual(['fulfilled', 'fulfilled']);
     expect(await rowsOf(member)).toMatchObject([{ status: 'active' }]);
     expect((await db.query<{ status: string }>('select status from billing.funder_invite where id = $1', [id])).rows[0]!.status).toBe('accepted');
+  });
+
+  // T-2162: finance's resolution of an unanswered request against a call sent within the key's time and answered late.
+  describe('a resolution against a late finish (T-2162)', () => {
+    const HOUR = 3_600_000;
+    const FINANCE = { subject: 'finance-pg', partyId: uuidv7(), role: 'finance', roles: ['finance'] };
+    async function stale() {
+      const [member, funder] = [uuidv7(), uuidv7()];
+      const key = `pg-stale-${member}`;
+      const make = (now: Date) => memberships.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail: 'f@example.com', planCode: code }, now);
+      vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'no answer'));
+      await expect(make(NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      vi.restoreAllMocks();
+      await expect(make(new Date(NOW.getTime() + 23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      const id = (await rowsOf(member))[0]!.id;
+      const caseId = (await db.query<{ id: string }>('select id from ops.case where dedupe_key = $1', [`membership-unfinished:${id}`])).rows[0]!.id;
+      const customerId = (await memberships.customerOf(funder))!;
+      const live = async () => (await billing.subscriptionsByKey(customerId, key)).keyed.filter((s) => s.status !== 'cancelled').map((s) => s.subscriptionId);
+      const resolve = (audit = new AuditService(db)) => new OpsCases(db, audit, undefined, memberships).decide(caseId, 'resolved', 'Checked', FINANCE, new Date(NOW.getTime() + 24 * HOUR));
+      const late = () => make(new Date(NOW.getTime() + 23 * HOUR - 1));
+      return { member, id, caseId, live, resolve, late };
+    }
+    /** Holds the next vendor call until `release`: `sent` says whether the vendor has made the subscription before that. */
+    function hold(sent: boolean) {
+      const real = billing.createSubscription.bind(billing);
+      let release!: () => void;
+      let reached!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const waiting = new Promise<void>((r) => (reached = r));
+      vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+        const early = sent ? await real(input, key) : undefined;
+        reached();
+        await gate;
+        return early ?? real(input, key);
+      });
+      return { release, waiting };
+    }
+
+    it('the late call commits while the resolution that ends the request holds its row: none, and no live subscription', async () => {
+      const t = await stale();
+      const h = hold(false);
+      const late = Promise.allSettled([t.late()]);
+      await h.waiting;
+      const audit = new AuditService(db);
+      const record = audit.record.bind(audit);
+      vi.spyOn(audit, 'record').mockImplementationOnce(async (...args) => {
+        // The request's row is updated and not yet committed: the late call reaches it and waits.
+        h.release();
+        await new Promise((r) => setTimeout(r, 300));
+        return record(...args);
+      });
+      await t.resolve(audit);
+      expect((await late)[0]).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await rowsOf(t.member)).toMatchObject([{ status: 'cancelled', external_id: null }]);
+      expect(await t.live()).toEqual([]);
+    });
+
+    it('the resolution reads the subscription of a call not yet committed: one membership, linked once', async () => {
+      const t = await stale();
+      const h = hold(true);
+      const late = Promise.allSettled([t.late()]);
+      await h.waiting;
+      await t.resolve();
+      h.release();
+      expect((await late)[0]).toMatchObject({ status: 'fulfilled', value: { id: t.id, status: 'active' } });
+      const rows = await rowsOf(t.member);
+      expect(rows).toMatchObject([{ status: 'active' }]);
+      expect(await t.live()).toEqual([rows[0]!.external_id]);
+    });
+
+    it('both at once: one membership with the one live subscription, or none with none', async () => {
+      for (let round = 0; round < 6; round++) {
+        const t = await stale();
+        const [late, resolved] = await Promise.allSettled([t.late(), t.resolve()]);
+        expect(resolved.status).toBe('fulfilled');
+        const rows = await rowsOf(t.member);
+        expect(rows).toHaveLength(1);
+        if (rows[0]!.status === 'active') {
+          expect(await t.live()).toEqual([rows[0]!.external_id]);
+          expect(late.status).toBe('fulfilled');
+        } else {
+          expect(rows[0]).toMatchObject({ status: 'cancelled', external_id: null });
+          expect(await t.live()).toEqual([]);
+          expect(late.status).toBe('rejected');
+        }
+      }
+    });
   });
 
   it('five simultaneous creates for one member under different keys leave exactly one membership and ask the vendor for one subscription', async () => {

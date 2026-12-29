@@ -169,7 +169,7 @@ describe('the price after credit comes from the server (T-1835, REQ-ESIM-002)', 
       return (r.body as { items: { sku: string; price: unknown; creditApplies?: boolean; priceAfterCredit?: unknown }[] }).items;
     };
     const item = async (sku: string) => (await page()).find((i) => i.sku === sku)!;
-    const buy = (sku: string) => dispatch(app, { method: 'POST', url: '/v1/addon-orders', headers: { authorization: `Bearer ${token}`, 'idempotency-key': `t1835-${phones}-${sku}`, 'x-step-up': stepped }, rawBody: JSON.stringify({ sku }), now: T });
+    const buy = (sku: string, extra: Record<string, unknown> = {}) => dispatch(app, { method: 'POST', url: '/v1/addon-orders', headers: { authorization: `Bearer ${token}`, 'idempotency-key': `t1835-${phones}-${sku}`, 'x-step-up': stepped }, rawBody: JSON.stringify({ sku, ...extra }), now: T });
     const left = async () => (await s.entitlements.can((await s.memberships.forMember(id))!, 'esim.dataGb', 1n, T)).remaining;
     return { page, item, buy, left };
   }
@@ -225,5 +225,32 @@ describe('the price after credit comes from the server (T-1835, REQ-ESIM-002)', 
       expect((await m.item(sku)).priceAfterCredit).toEqual(usd(after));
       expect((await m.buy(sku)).body).toMatchObject({ sku, price: usd(after), creditApplied: usd(credit) });
     }
+  });
+
+  it('a price higher than the body\'s expectedPrice is 409 QUOTE_EXPIRED with the price now as a string of minor units, and the same key then orders at it (T-2225)', async () => {
+    const m = await member();
+    const before = await written();
+    const refused = await m.buy(TEN, { expectedPrice: usd('0') });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({ status: 409, code: 'QUOTE_EXPIRED', price: '2000', currency: 'USD' });
+    expect(await written()).toEqual(before);
+    expect(await m.left()).toBe(5n);
+    expect(await m.buy(TEN, { expectedPrice: usd('2000') })).toMatchObject({ status: 201, body: { state: 'charged', price: usd('2000') } });
+  });
+
+  it('expectedPrice 0 orders what the credit covers in full (T-2225)', async () => {
+    const m = await member();
+    expect(await m.buy(AIRALO, { expectedPrice: usd('0') })).toMatchObject({ status: 201, body: { price: usd('0') } });
+  });
+
+  it('a negative or malformed expectedPrice, or one in another currency than the item, is 422 and leaves nothing (T-2225)', async () => {
+    const m = await member();
+    const before = await written();
+    const bad = [null, 2000, '2000', {}, JSON.parse('{"minor": 2000, "currency": "USD"}') as unknown, { minor: '20.00', currency: 'USD' }, { minor: '', currency: 'USD' }, { minor: '2000' }, { minor: '2000', currency: 'EUR' }, usd('-1'), { minor: '999999', currency: 'ILS' }];
+    for (const expectedPrice of bad) {
+      expect((await m.buy(TEN, { expectedPrice })).body, JSON.stringify(expectedPrice)).toMatchObject({ status: 422, code: 'VALIDATION_FAILED' });
+    }
+    expect(await written()).toEqual(before);
+    expect(await m.left()).toBe(5n);
   });
 });

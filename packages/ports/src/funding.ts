@@ -8,10 +8,12 @@ import type { Money } from '@zuz/domain';
 export type FundingMethod = 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'rtp' | 'hosted';
 export type LoadStatus = 'requires_action' | 'processing' | 'succeeded' | 'failed' | 'on_hold';
 
-/** A payment page to open (an `embed` kind may follow). */
+/** A payment page to open. */
 export interface LoadAction {
   type: 'payment_page';
   url: string;
+  /** The same page in the form a page of ours may frame (T-2083), on a vendor host from configuration. For our server only: never sent to a client as is, never logged. */
+  embedUrl?: string;
   /** ISO 8601 UTC. */
   expiresAt?: string;
 }

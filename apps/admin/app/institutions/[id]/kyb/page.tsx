@@ -14,6 +14,7 @@ import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
+import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
 const DONE: Record<string, string> = {
   person_added: 'Added. The record below lists the person.',
@@ -30,17 +31,22 @@ export default async function KybPage({ params, searchParams }: { params: Promis
   const sp = await searchParams;
   const actor = await currentActor();
   const data = await getAdminData();
-  const [inst, k] = await Promise.all([data.getInstitution(id, actor), data.getKyb(id, actor)]);
-  if (!inst || !k) notFound();
+  const read = await tryRead(() => Promise.all([data.getInstitution(id, actor), data.getKyb(id, actor)]));
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = kybErrorWords(one('error'));
   const problems = (one('problem') ?? '').split(',').map((p) => decisionProblem(p)).filter((p) => p !== undefined);
   const personProblems = (one('person') ?? '').split(',').map((p) => personProblem(p)).filter((p) => p !== undefined);
   const checkProblems = (one('check') ?? '').split(',').map((p) => checkProblem(p)).filter((p) => p !== undefined);
   const runProblems = (one('run') ?? '').split(',').map((p) => runProblem(p)).filter((p) => p !== undefined);
+  const done = DONE[one('done') ?? ''];
+  if (!read) {
+    const words = [...problems.map(decisionProblemWords), ...personProblems.map(personProblemWords), ...checkProblems.map(checkProblemWords), ...runProblems.map(runProblemWords)];
+    return <ReadFailed title="KYB" path={`/institutions/${encodeURIComponent(id)}/kyb`} query={sp} error={error} done={done} problems={words} />;
+  }
+  const [inst, k] = read.value;
+  if (!inst || !k) notFound();
   const hits = hitsInTheWay(k);
   const subjects = [undefined, ...k.people.map((p) => p.id)];
-  const done = DONE[one('done') ?? ''];
   const action = `/institutions/${encodeURIComponent(inst.id)}/kyb/actions`;
   const compliance = isCompliance(actor);
   return (
@@ -51,16 +57,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
       <h1>
         KYB · {inst.name} <span className="tag">{inst.market}</span>
       </h1>
-      {error ? (
-        <p className="tag red" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {done ? (
-        <p className="tag green" role="status">
-          {done}
-        </p>
-      ) : null}
+      <ActionNotices error={error} done={done} />
 
       <div className="grid">
         <div className="card" data-testid="kyb-decision">

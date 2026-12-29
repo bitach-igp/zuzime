@@ -5,8 +5,10 @@
 // `PayoutService.endByHand`'s, which reads the payout again under its row's lock): `paid` settles it over its payout journal, `not_paid` gives
 // its money back to the account it came from and fails it. The payer's notice of a failure follows the commit, once.
 // No account number is taken: a reference or a reason that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent.
+// The held payouts are listed here too (T-2164), oldest first, each with what is asked of the bank and with its open proposal. An answer
+// shows the last four characters of the account and no name; the payout's note, which the payer wrote, is not read.
 // Lock order: the Idempotency-Key, then `PayoutService.lockForEndByHand`'s, the request's row, the case's row, the balance rows, the audit chain.
-import { DomainError, isUuidShape } from '@zuz/domain';
+import { DomainError, isUuidShape, toWire } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -27,6 +29,38 @@ const CASE_SUFFIXES = ['', ':stopped', ':not_allowed', ':account_closed'];
 
 export type Outcome = 'paid' | 'not_paid';
 export type Proposal = { outcome: 'not_paid' } | { outcome: 'paid'; reference: string; paidOn: string };
+
+export interface HeldPayout {
+  id: string;
+  payerKind: 'member' | 'institution';
+  amount: ReturnType<typeof toWire>;
+  ibanLast4?: string;
+  state: PayoutState;
+  createdAt: string;
+  heldAt: string;
+  /** The key the payout was sent under: what the bank is asked by. */
+  payoutKey: string;
+  /** The bank's own id of the payout, when one is recorded. */
+  bankReference?: string;
+  proposal?: PayoutEnd;
+}
+
+/** A place in the list: the last row's time and id. */
+interface Place {
+  at: string;
+  id: string;
+}
+const encodeCursor = (p: Place): string => Buffer.from(JSON.stringify(p)).toString('base64url');
+function decodeCursor(raw: string | undefined): Place | undefined {
+  if (!raw) return undefined;
+  try {
+    const { at, id } = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
+    if (typeof at === 'string' && typeof id === 'string' && /^[1-9]\d{3}-/.test(at) && iso(at) === at && isUuidShape(id)) return { at, id };
+  } catch {
+    // fall through
+  }
+  throw new DomainError('VALIDATION_FAILED', 'cursor is not one this API gave');
+}
 
 /** What the request's payload holds. */
 interface Stored {
@@ -86,6 +120,50 @@ export class PayoutEnds {
     this.audit = d.audit;
     this.payouts = d.payouts;
     this.transfers = d.transfers;
+  }
+
+  /**
+   * This market's payouts held as unconfirmed and not ended, oldest first: those `requireEndByHand` reads as waiting. The hold mark and the
+   * payee's marker are the payout service's (`payout_unconfirmed`, `payout_payee`; an older payout's payee is an `ops.external_ref` row).
+   */
+  async held(cursor: string | undefined, limit: number, now: Date): Promise<{ items: HeldPayout[]; nextCursor?: string }> {
+    const after = decodeCursor(cursor);
+    const r = await this.db.query<{ id: string; held_at: string | Date; institution: boolean; iban_last4: string | null; bank_reference: string | null; proposal_id: string | null }>(
+      `select t.id::text as id, m.created_at as held_at, p.iban_last4,
+              exists (select 1 from org.institution i where i.id = t.from_party_id) as institution,
+              (select b.external_id from ops.external_ref b where b.entity_type = 'transfer' and b.entity_id = t.id order by b.provider limit 1) as bank_reference,
+              (select a.id::text from ops.approval_request a
+                where a.kind = $3 and a.payload->>'transferId' = t.id::text and a.status in ('pending', 'awaiting_second_approval') and a.expires_at > $4
+                order by a.created_at desc, a.id desc limit 1) as proposal_id
+         from ops.workflow_marker m
+         join ops.transfer t on t.id = m.subject_id
+         left join ops.workflow_marker x on x.kind = 'payout_payee' and x.subject_id = t.id and x.seq = 0
+         left join ops.external_ref o on x.subject_id is null and o.entity_type = 'payee' and o.provider = 'payee' and o.entity_id = t.id
+         left join ops.payee p on p.id::text = coalesce(x.value, split_part(o.external_id, ':', 1))
+        where m.kind = 'payout_unconfirmed' and m.seq = 0 and t.market = $1 and t.kind = 'payout' and t.state in ('submitted', 'pending')
+          and ($5::timestamptz is null or (t.created_at, t.id) > ($5::timestamptz, $6::uuid))
+        order by t.created_at, t.id limit $2`,
+      [this.transfers.market, limit + 1, PAYOUT_END_KIND, now, after?.at ?? null, after?.id ?? null],
+    );
+    const items: HeldPayout[] = [];
+    for (const row of r.rows.slice(0, limit)) {
+      const t = (await this.transfers.get(row.id))!;
+      const open = row.proposal_id ? await this.approvals.get(row.proposal_id) : undefined;
+      items.push({
+        id: t.id,
+        payerKind: row.institution ? 'institution' : 'member',
+        amount: toWire(t.amount),
+        ...(row.iban_last4 ? { ibanLast4: row.iban_last4 } : {}),
+        state: (await this.payouts.view(t)).state,
+        createdAt: iso(t.createdAt),
+        heldAt: iso(row.held_at),
+        payoutKey: t.idempotencyKey,
+        ...(row.bank_reference ? { bankReference: row.bank_reference } : {}),
+        ...(open ? { proposal: await this.view(open) } : {}),
+      });
+    }
+    const last = r.rows.length > limit ? items.at(-1) : undefined;
+    return { items, ...(last ? { nextCursor: encodeCursor({ at: last.createdAt, id: last.id }) } : {}) };
   }
 
   /** Finance proposes an outcome. Idempotent per key: a replay returns the same request and writes nothing. */

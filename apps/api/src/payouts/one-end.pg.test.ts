@@ -117,13 +117,14 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
   }
   const balances = async (party: string) => Object.fromEntries((await owner.query<{ type: string; b: string }>(`select a.type::text as type, b.balance_minor::text as b from ledger.account a join ops.account_balance b on b.account_id = a.id where a.owner_party_id = $1 and b.balance_minor <> 0`, [party])).rows.map((r) => [r.type, -BigInt(r.b)]));
 
-  type Setup = 'straight' | 'cooling' | 'reserved' | 'waiting' | 'sent';
+  /** `begun`: an institution's payout whose run stopped before its requester's approval was written. */
+  type Setup = 'straight' | 'cooling' | 'reserved' | 'waiting' | 'sent' | 'begun';
   type Msg = 'run' | 'send' | 'cancel' | 'approve' | 'reject' | 'expire' | 'settled' | 'failed';
   async function start(who: Who, setup: Setup, on?: { party: string; amount: bigint }) {
     const party = on?.party ?? (await fund(who));
     const key = `t1997-${rnd()}`;
     const payeeId = (await owner.query<{ id: string }>('select id from ops.payee where party_id = $1', [party])).rows[0]!.id;
-    const amount = on?.amount ?? (setup === 'waiting' ? 600_000n : setup === 'straight' ? 100_000n : 300_000n);
+    const amount = on?.amount ?? (setup === 'waiting' ? 600_000n : setup === 'straight' || setup === 'begun' ? 100_000n : 300_000n);
     const finance = { partyId: uuidv7(), role: 'finance' as const };
     const asker = (await owner.query<{ party_id: string }>('select party_id from org.staff where institution_id = $1', [party])).rows[0]?.party_id;
     const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: asker!, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
@@ -167,9 +168,13 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     if (setup === 'cooling') {
       const s = service(owner).payouts;
       await s.coolOff(await s.begin(input, key, T0), T0);
+    } else if (setup === 'begun') {
+      const s = service(owner);
+      s.approvals.request = async () => { throw new Error('stopped'); };
+      await expect(s.payouts.begin(input, key, T0)).rejects.toThrow('stopped');
     } else await drive(owner, T0);
     if (setup === 'waiting' || setup === 'sent') await drive(owner, DUE);
-    expect((await row()).state).toBe({ straight: 'submitted', cooling: 'pending_hold', reserved: 'pending_hold', waiting: 'pending', sent: 'pending' }[setup]);
+    expect((await row()).state).toBe({ straight: 'submitted', cooling: 'pending_hold', reserved: 'pending_hold', waiting: 'pending', sent: 'pending', begun: 'created' }[setup]);
     /** What the two left with the rail is paid; then the payout has ended, once, and everything agrees with that end. */
     const expectEnd = async (alone = true): Promise<string> => {
       const s = service(owner).payouts;
@@ -194,7 +199,10 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
       const s = service(db);
       return new PayoutEnds({ db, approvals: s.approvals, audit: new AuditService(db), payouts: s.payouts, transfers: new TransferService(db, 'IL') });
     };
-    return { act, expectEnd, ends, row, party, amount, heard, payouts: () => service(owner).payouts };
+    /** The institution's request again under its key, and the worker's turn for the payout. */
+    const repeat = (db: Database, at: Date) => service(db).payouts.request(party, { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: toWire(input.amount), reference: input.reference }, key, at, input.source);
+    const sweep = async (db: Database, at: Date) => service(db).payouts.resume(await row(), at);
+    return { act, expectEnd, ends, row, party, amount, heard, payouts: () => service(owner).payouts, repeat, sweep, asked: () => asked };
   }
   /** A sent payout, held as unconfirmed, with one finance member's proposal for it. */
   async function proposed(who: Who, setup: 'straight' | 'sent', outcome: Outcome) {
@@ -362,6 +370,52 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
       expect(waits).toBeGreaterThan(0);
     },
   );
+
+  it.each(['the repeat', 'the sweep'] as const)('T-2231 institution, KYB closed before the approval: a refused repeat and the sweep at once, %s holding the payout\'s row first: one end and no send', async (first) => {
+    /** Past the five minutes the sweep leaves a running request alone, inside the day a payout goes on. */
+    const at = new Date(T0.getTime() + 6 * 60_000);
+    let waits = 0;
+    for (let nth = 1; ; nth += 1) {
+      const l = await start('institution', 'begun');
+      await decideKyb(owner, l.party, 'rejected');
+      const names = roundNames('t2231', 'first', 'second');
+      const p = park(nth);
+      const go = (side_: 'the repeat' | 'the sweep', db: Database): Promise<unknown> => (side_ === 'the repeat' ? l.repeat(db, at) : l.sweep(db, at));
+      const one = go(first, side(appDb, names.first, p.after));
+      one.catch(() => undefined);
+      let two: Promise<unknown> = Promise.resolve();
+      try {
+        await Promise.race([p.entered, one.catch(() => undefined)]);
+        if (!p.held()) break;
+        let done = false;
+        two = go(first === 'the repeat' ? 'the sweep' : 'the repeat', side(appDb, names.second)).finally(() => (done = true));
+        two.catch(() => undefined);
+        const wait = waitForLockWait(owner, { like: '%', waiter: names.second, holder: names.first }).then(() => (waits += 1), (e: unknown) => { if (!done) throw e; });
+        await Promise.race([wait, two.catch(() => undefined)]);
+      } finally {
+        p.release();
+        await Promise.allSettled([one, two]);
+      }
+      const [a, b] = await Promise.allSettled([one, two]);
+      const [repeated, swept] = first === 'the repeat' ? [a!, b!] : [b!, a!];
+      expect(repeated).toMatchObject({ status: 'rejected', reason: { code: 'FEATURE_OFF' } });
+      expect(swept).toMatchObject({ status: 'fulfilled' });
+      // KYB opens again: the ended payout is answered as it ended, and nothing is sent for it.
+      await decideKyb(owner, l.party);
+      expect(await l.repeat(owner, at)).toMatchObject({ state: 'failed' });
+      const t = await l.row();
+      expect([t.state, t.failureCode, l.asked()]).toEqual(['failed', 'PAYOUT_FAILED', 0]);
+      const counted = (await owner.query<{ ends: number; journals: number; requests: number }>(
+        `select (select count(*)::int from ops.transfer_event where transfer_id = $1 and to_state in ('settled', 'failed', 'cancelled')) as ends,
+                (select count(*)::int from ledger.journal where transfer_id = $1) as journals,
+                (select count(*)::int from ops.approval_request where kind = 'payout' and subject = $1::text) as requests`,
+        [t.id],
+      )).rows[0]!;
+      expect(counted).toEqual({ ends: 1, journals: 0, requests: 0 });
+      expect(await balances(l.party)).toEqual({ institution_master: FUNDS });
+    }
+    expect(waits).toBeGreaterThan(0);
+  });
 
   it('two payouts of one purse, one reserving while the other gives its reserve back, do not block each other for good', async () => {
     for (let i = 0; i < 6; i += 1) {

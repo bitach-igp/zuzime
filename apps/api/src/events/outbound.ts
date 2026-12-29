@@ -2,7 +2,7 @@
 // Webhooks deliveries through the EventsPort (Svix or in-house), with the port's retry ladder
 // (5 s … 24 h, 72 h) and a replay tool for ops. Payloads are thin: ids and a type.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
-import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType } from '@zuz/ports';
+import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType, type RotatedEndpoint } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -195,13 +195,15 @@ export class OutboundEventsService implements OutboxSink {
     const ep = await this.port.createEndpoint({ institutionId: input.institutionId, url, eventTypes: input.eventTypes }, `ep:${input.institutionId}:${input.idempotencyKey ?? url}`).catch((e: unknown) => {
       throw toDomain(e, () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint that was deleted'));
     });
+    // A repeated creation hands out the secret only until the first rotation; after it nothing is written or answered.
+    if (ep.rotatedAt) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint whose secret has since been rotated');
     // A reused key answers its first endpoint only for the same request.
     if (ep.url !== url || [...ep.eventTypes].sort().join() !== [...input.eventTypes].sort().join()) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created a different endpoint');
     await this.db.query('insert into notify.outbound_endpoint (endpoint_id, institution_id, url, event_types, created_by, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (endpoint_id) do nothing', [ep.endpointId, input.institutionId, url, [...input.eventTypes], input.createdBy, now]);
     return ep;
   }
 
-  async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<Endpoint> {
+  async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<RotatedEndpoint> {
     const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`).catch((e: unknown) => {
       throw toDomain(e);
     });
@@ -343,7 +345,7 @@ export function webhookHandlers(d: WebhookHandlerDeps): Record<string, Handler> 
     if (admin && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only institution admins manage webhook endpoints');
     return { institutionId, partyId: p.partyId };
   };
-  const secretBody = (ep: Endpoint) => ({ endpointId: ep.endpointId, url: ep.url, eventTypes: ep.eventTypes, secret: ep.secret, ...(ep.previousSecretValidUntil ? { previousSecretValidUntil: ep.previousSecretValidUntil } : {}) });
+  const secretBody = (ep: Endpoint & { rotatedAt?: string }) => ({ endpointId: ep.endpointId, url: ep.url, eventTypes: ep.eventTypes, secret: ep.secret, ...(ep.previousSecretValidUntil ? { previousSecretValidUntil: ep.previousSecretValidUntil } : {}), ...(ep.rotatedAt ? { rotatedAt: ep.rotatedAt } : {}) });
   return {
     createWebhookEndpoint: route(async (req) => {
       const { institutionId, partyId } = await own(req, true);

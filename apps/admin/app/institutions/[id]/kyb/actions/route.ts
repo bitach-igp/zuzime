@@ -1,18 +1,21 @@
 // The KYB page's actions (T-0926): add a person (T-1796), record a check or run the
 // provider checks (T-1797), dispose of a hit, decide, or give a high-risk approval its second approval.
 // Compliance only; the API holds every rule, and a refusal comes back on the redirect as a code the page puts
-// in words. The decide form is checked here first, and its key makes a double submit decide once. It lives
-// under /actions because Next.js serves a page or a route handler at one path, not both.
+// in words. The decide form is checked here first, and its key makes a double submit decide once. A write with
+// that key and no clear answer is answered in place, so the key stays (T-2203). It lives under /actions because
+// Next.js serves a page or a route handler at one path, not both.
 import { getAdminData } from '../../../../../src/data/index.ts';
 import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError } from '../../../../../src/data/types.ts';
-import { parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm } from '../../../../../src/institutions/kyb.ts';
-import { currentActor } from '../../../../../src/ui/actor.ts';
+import { kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm } from '../../../../../src/institutions/kyb.ts';
+import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
+import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
 
 /** The code the page puts in words: some refusals read differently on each form. */
 function errorCode(action: string | undefined, e: AdminDataError): string {
   if (e instanceof KybOutcomeUnknownError) return 'OUTCOME_UNKNOWN';
+  if (e.field === 'rate') return 'RATE_LIMITED';
   const own = (codes: Partial<Record<AdminDataError['code'], string>>) => codes[e.code] ?? e.code;
   switch (action) {
     case 'add-person':
@@ -46,7 +49,13 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
       }
       // The registry number, names and evidence references stay in the body too.
       case 'record-check': {
-        const k = await data.getKyb(id, by);
+        let k;
+        try {
+          k = await data.getKyb(id, by);
+        } catch (e) {
+          if (!(e instanceof AdminDataError)) throw e;
+          return to(`error=${e.field === 'rate' ? 'RATE_LIMITED' : 'CHECK_NOT_SENT'}`);
+        }
         if (!k) return to('error=NOT_FOUND');
         const [kind, about] = (field(form, 'check') ?? '').split(':');
         const parsed = parseCheckForm({ kind, about, result: field(form, 'result'), evidenceRef: field(form, 'evidenceRef'), reason: field(form, 'reason') }, k);
@@ -79,8 +88,14 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
         return to('error=NOT_FOUND');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${errorCode(action, e)}`);
-    throw e;
+    if (!(e instanceof AdminDataError)) throw e;
+    const code = errorCode(action, e);
+    // A write with an attempt key is answered in place, so the next press sends the same key (T-2203).
+    if (code !== 'OUTCOME_UNKNOWN' || !field(form, 'key')) return to(`error=${code}`);
+    const words = kybErrorWords(code)!;
+    if (request.headers.get(STEP_UP_PROMPT_HEADER)) return problem(503, code, words);
+    const entries = [...form].map(([name, value]) => [name, String(value)] as const);
+    return new Response(kybRetryPage(`${back}/actions`, back, entries, words), { status: 503, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
   }
 }
 

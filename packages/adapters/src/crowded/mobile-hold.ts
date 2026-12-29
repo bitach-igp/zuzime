@@ -60,7 +60,7 @@ async function readContact(s: ContactScope, contactId: string): Promise<Record<s
   return data;
 }
 
-/** True when the vendor's contact carries the caller's names and email: asked before a contact is taken for a mobile once released. */
+/** True when the vendor's contact carries the caller's names and email: asked before a contact this call did not create is taken for a mobile once released. */
 export async function contactIsFor(s: ContactScope, contactId: string, v: ContactDetails): Promise<boolean> {
   const c = await readContact(s, contactId);
   return low(c['firstName']) === low(v.firstName) && low(c['lastName']) === low(v.lastName) && low(c['email']) === low(v.email);

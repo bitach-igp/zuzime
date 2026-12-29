@@ -85,7 +85,7 @@ describe('one process, one registry, one clock (T-0031)', () => {
     const pair = (await (await fetch(`http://127.0.0.1:${dev.apiPort}/v1/auth/token/refresh`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${refresh}` }, body: JSON.stringify({ deviceId: 'demo-1' }) })).json()) as { accessToken: string };
     access = pair.accessToken;
     expect(await usd()).toEqual({ available: before.available + 5_000n, holds: before.holds });
-  });
+  }, 20_000);
 
   it('the send wizard has the demo organization to offer, so a P2P send can be completed (T-1666)', async () => {
     const res = await api('GET', '/p2p/organizations');

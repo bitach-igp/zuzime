@@ -4,6 +4,7 @@
 // order runs every time and a split with a zero fails; (d) T-1345's
 // `for share` on the member's `ops.account_balance` row waits for a posting that has written its upsert; (e) T-1351's load journal guard
 // (`for share` on the user row) orders a load's credit against the closure in both orders. Test and handoff only: a probe that fails is a FINDING.
+// T-2089 (REQ-WAL-016) adds (h): the send turn of a per-diem top-up (`for share` on the user row) and the closure, each order forced, then unforced.
 // PGlite runs one transaction at a time, so `closure-per-diem-race.test.ts` and `member-closed.test.ts` can only drive the two sides one after the
 // other; here the row lock on `identity.user_account` orders them. The closure takes `for update`; the leg claim and `open` take `for share`.
 // Runs only when TEST_PG_URL (owner: seeds, `pg_stat_activity`) and TEST_PG_URL_APP (`club_app`: every service under test) name a migrated Postgres 16;
@@ -23,6 +24,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { TransferService } from '../transfers/service.ts';
@@ -35,6 +37,7 @@ import { creditPerDiem, type PerDiemCreditOutcome } from './per-diem-credit.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { PG_WAIT_MS, roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { PAYMENT_REF } from './per-diem-leg.ts';
+import { PER_DIEM_LOADS_FLAG, PER_DIEM_RAIL, RAIL_MARKER, topUpCaseKey, topUpKey, topUpPerDiem, type TopUpOutcome } from './per-diem-topup.ts';
 import { legKey, MOVE_FLAG, runPerDiemMove, type PerDiemMoveOutcome } from './per-diem-move.ts';
 
 const url = process.env['TEST_PG_URL'];
@@ -582,6 +585,8 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
           [institution],
         )
       ).rows.map((r) => r.party_id);
+    /** Whether the member's staff row is still active, whatever the account's status. */
+    const seatStands = async (m: Member): Promise<boolean | undefined> => (await one<{ active: boolean }>('select active from org.staff where party_id = $1', [m.partyId]))?.active;
     const LAST = { state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' };
     const HELD_WRITE = { removed: /update org\.staff set active = false/, demoted: /insert into org\.staff /, approved: /insert into org\.staff / };
     type Kind = keyof typeof HELD_WRITE;
@@ -661,7 +666,18 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
       const p = await adminPair();
       const change = await prepare(kind, p);
       const side = roundNames('t2120', 'closure', 'change');
-      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      // The closure ends the closer's staff row in a transaction after the one that closes the account. It is held between the two (at the
+      // sessions step's lock of the user row) until the change has answered, so the change reads a closed account with its admin row standing.
+      const between = barrier();
+      let closedRow = false;
+      const hooks: Hooks = {
+        name: side.closure,
+        afterClose: barrier(),
+        afterQuery: async (t) => {
+          if (SET_CLOSED.test(t)) closedRow = true;
+          else if (closedRow && FOR_UPDATE.test(t)) await between.hold();
+        },
+      };
       let closing: Promise<unknown> | undefined;
       let changing: Promise<unknown> | undefined;
       try {
@@ -669,12 +685,47 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
         await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
         changing = quiet(change(closureApp({ name: side.change })));
         await waiting('%pg_advisory_xact_lock%', side.change, side.closure);
+        hooks.afterClose!.release();
+        await within(Promise.race([between.entered, closing]), WAIT_MS, 'closure after its commit');
+        await within(Promise.allSettled([changing]), ROUND_MS, 'change');
+        expect(await seatStands(p.first)).toBe(true);
       } finally {
         hooks.afterClose!.release();
+        between.release();
       }
       const [closed, changed] = await within(Promise.allSettled([closing!, changing!]), ROUND_MS, 'closure and change');
       expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
       expect(changed).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await activeAdmins(p.institution)).toEqual([p.second.partyId]);
+    }, 60_000);
+
+    it('the closure finishes, its staff step too, then the other admin approved: the closer no longer counts, so the grant waits and no seat changes', async () => {
+      const p = await adminPair();
+      const change = await prepare('approved', p);
+      const side = roundNames('t2120', 'closure', 'change');
+      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      // The change's first advisory lock is granted when the closure commits; the change is held there until the closure has answered.
+      const held = barrier();
+      const changer = closureApp({ name: side.change, afterQuery: async (t) => (/pg_advisory_xact_lock/.test(t) ? held.hold() : undefined) });
+      let closing: Promise<unknown> | undefined;
+      let changing: Promise<unknown> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(p.first.partyId, NOW));
+        await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        changing = quiet(change(changer));
+        await waiting('%pg_advisory_xact_lock%', side.change, side.closure);
+        hooks.afterClose!.release();
+        await within(Promise.race([held.entered, changing]), WAIT_MS, 'change after its lock');
+        await within(Promise.allSettled([closing]), ROUND_MS, 'closure');
+        expect(await seatStands(p.first)).toBe(false);
+      } finally {
+        hooks.afterClose!.release();
+        held.release();
+      }
+      const [closed, changed] = await within(Promise.allSettled([closing!, changing!]), ROUND_MS, 'closure and change');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
+      expect(changed).toMatchObject({ status: 'fulfilled', value: { grant: { status: 'awaiting_second_approval' } } });
+      expect((changed as PromiseFulfilledResult<{ staff?: unknown }>).value.staff).toBeUndefined();
       expect(await activeAdmins(p.institution)).toEqual([p.second.partyId]);
     }, 60_000);
 
@@ -781,5 +832,80 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
       expect(refreshed).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED' } });
       expect(await live(m)).toBe(0);
     }, 60_000);
+  });
+
+  describe('(h) T-2089: the send turn of a per-diem top-up against the closure', () => {
+    /** A load of the member on the per-diem rail as the provider left it, `submitted`, so the closure's gate passes. `collect` ends its hold. */
+    async function railLoad(m: Member): Promise<{ id: string; collect: () => Promise<void> }> {
+      const transfers = new TransferService(app);
+      const { id } = await transfers.create({ idempotencyKey: `t2089-load-${uuidv7()}`, kind: 'load', fromPartyId: m.partyId, toPartyId: m.partyId, amount: money(2_500n, 'USD') }, NOW);
+      await putMarker(app, { kind: RAIL_MARKER, subjectId: id, value: PER_DIEM_RAIL });
+      await putMarker(app, { kind: 'load_hosted_enrolment', subjectId: id, value: m.enrolmentId });
+      await transfers.apply(id, 'submit', NOW);
+      return { id, collect: async () => void (await transfers.apply(id, 'hold', NOW), await transfers.apply(id, 'release_hold', NOW)) };
+    }
+    const topUpFlags = new StaticFlags(undefined, { [PER_DIEM_FLAG]: true, [PER_DIEM_LOADS_FLAG]: true });
+    const topUp = (db: Database, id: string): Promise<TopUpOutcome> =>
+      topUpPerDiem({ db, flags: topUpFlags, transfers: new TransferService(db), port: bank, provider: PROVIDER, homeOf: async () => HOME }, { load: { id }, net: money(2_400n, 'USD') }, NOW);
+    const caseWhy = async (id: string) => (await one<{ why: string }>(`select payload->>'why' as why from ops.case where dedupe_key = $1`, [topUpCaseKey(id)]))?.why;
+
+    it('the send turn first: the closure waits for it, then blocks, and the payment is sent once', async () => {
+      const m = await member();
+      const load = await railLoad(m);
+      const side = roundNames('t2089', 'closure', 'topup');
+      const hooks: Hooks = { name: side.closure, beforeLock: barrier() };
+      const held = barrier();
+      let closing: Promise<unknown> | undefined;
+      let sending: Promise<TopUpOutcome> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(m.partyId, NOW));
+        await within(Promise.race([hooks.beforeLock!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        await load.collect();
+        sending = quiet(topUp(wrap(app, { name: side.topup, afterQuery: async (t) => (FOR_SHARE_USER.test(t) ? held.hold() : undefined) }), load.id));
+        await within(Promise.race([held.entered, sending]), WAIT_MS, 'send turn after its lock');
+        hooks.beforeLock!.release();
+        await waiting('%identity.user_account%for update%', side.closure, side.topup);
+      } finally {
+        hooks.beforeLock!.release();
+        held.release();
+      }
+      const [view, sent] = await within(Promise.all([closing!, sending!]), ROUND_MS, 'closure and top-up');
+      expect(view).toMatchObject({ state: 'blocked', blockedReason: 'PER_DIEM_OPEN' });
+      expect((await closureCase(m))?.payload.why).toBe('money_in_flight');
+      expect(sent).toMatchObject({ status: 'pending' });
+      expect([await userStatus(m), bank.movesOf(topUpKey(load.id, 1))]).toEqual(['active', 1]);
+    }, 60_000);
+
+    it('the closure first: the send turn waits for it, then sends nothing and opens the case', async () => {
+      const m = await member();
+      const load = await railLoad(m);
+      const side = roundNames('t2089', 'closure', 'topup');
+      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      let closing: Promise<unknown> | undefined;
+      let sending: Promise<TopUpOutcome> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(m.partyId, NOW));
+        await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        await load.collect();
+        sending = quiet(topUp(wrap(app, { name: side.topup }), load.id));
+        await waiting('%identity.user_account%for share%', side.topup, side.closure);
+      } finally {
+        hooks.afterClose!.release();
+      }
+      const [view, sent] = await within(Promise.all([closing!, sending!]), ROUND_MS, 'closure and top-up');
+      expect(view).toMatchObject({ state: 'closed' });
+      expect(sent).toEqual({ status: 'stuck' });
+      expect([await userStatus(m), bank.movesOf(topUpKey(load.id, 1)), await caseWhy(load.id)]).toEqual(['closed', 0, 'member_closed']);
+    }, 60_000);
+
+    it(`${ROUNDS} rounds with no forced order, the load collected as the closure runs: exactly one of the two is done`, async () => {
+      for (let i = 0; i < ROUNDS; i += 1) {
+        const m = await member();
+        const load = await railLoad(m);
+        const [view] = await within(Promise.all([closureApp().services.closure.close(m.partyId, NOW), load.collect().then(() => topUp(wrap(app), load.id))]), ROUND_MS, `round ${i}`);
+        const closed = (view as { state: string }).state === 'closed';
+        expect([await userStatus(m), bank.movesOf(topUpKey(load.id, 1))]).toEqual(closed ? ['closed', 0] : ['active', 1]);
+      }
+    }, ROUNDS * ROUND_MS);
   });
 });

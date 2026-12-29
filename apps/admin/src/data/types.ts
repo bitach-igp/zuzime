@@ -199,7 +199,7 @@ export interface DepositInput {
 }
 
 /** The ops queue (A12, T-0930/T-0931): every ops case that is not a compliance alert. */
-export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed' | 'payout_stranded' | 'fx_rate_deviation' | 'platform_fee_charge_unconfirmed' | 'subaccount_quota_full' | 'membership_orphan_subscription' | 'apple_revoke_failed' | 'addon_fulfilment_unknown' | 'addon_refund_closed' | 'closure_refund_by_hand';
+export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed' | 'payout_stranded' | 'fx_rate_deviation' | 'platform_fee_charge_unconfirmed' | 'subaccount_quota_full' | 'membership_orphan_subscription' | 'apple_revoke_failed' | 'addon_fulfilment_unknown' | 'addon_refund_closed' | 'closure_refund_by_hand' | 'per_diem_topup_stuck';
 export type OpsCaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 export interface OpsCase {
   id: string;
@@ -1133,6 +1133,134 @@ export class AddonResolutionOutcomeUnknownError extends AdminDataError {
     super('UNAVAILABLE', message);
   }
 }
+// A closure refund that is paid by hand (T-2135): the read and the two-person settlement of T-2134. The member is a party id.
+export type ClosureRefundOutcome = 'paid' | 'not_paid';
+export type ClosureRefundState = 'created' | 'submitted' | 'pending' | 'pending_hold' | 'settled' | 'failed' | 'reversed' | 'cancelled';
+/** A proposal that waits for its second finance member. A paid one carries the bank's payment reference and the day. */
+export interface ClosureRefundProposal {
+  id: string;
+  outcome: ClosureRefundOutcome;
+  reference?: string | undefined;
+  paidOn?: string | undefined;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+}
+export interface ClosureRefundDetail {
+  id: string;
+  /** The market whose API holds the refund: what a write names. */
+  market: Market;
+  partyId: string;
+  loadTransferId: string;
+  /** In the member's purse. */
+  amount: Money;
+  /** In the currency the load was paid in: what goes to the member's bank. */
+  sourceAmount: Money;
+  state: ClosureRefundState;
+  waitsByHand: boolean;
+  createdAt: string;
+  failureCode?: string | undefined;
+  proposal?: ClosureRefundProposal | undefined;
+}
+export interface ClosureRefundDecisionInput {
+  refundId: string;
+  market: Market;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+export type ClosureRefundProposalInput = ClosureRefundDecisionInput & ({ outcome: 'not_paid' } | { outcome: 'paid'; reference: string; paidOn: string });
+export interface ClosureRefundResolutionRow {
+  id: string;
+  status: LedgerCorrectionStatus;
+  outcome: ClosureRefundOutcome;
+  refundState: ClosureRefundState;
+}
+/** A settlement write with no clear answer: it may or may not have been recorded, and the refund may or may not have ended. */
+export class ClosureRefundOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Reads are for any staff member; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`; CONFLICT
+ * `open`, `payable`, `not_waiting`, `moved`, `key_used`, `decided` or `rate`; INVALID `reference_account`, `reference_shape`,
+ * `paid_on_range`, `paid_on_format`, `reason_account` or `reason_length`.
+ */
+export interface AdminData {
+  /** Looked for in every market; undefined when none holds it. */
+  getClosureRefund(id: string, by: AdminActor): Promise<ClosureRefundDetail | undefined>;
+  proposeClosureRefundResolution(input: ClosureRefundProposalInput, by: AdminActor, now: Date): Promise<ClosureRefundResolutionRow>;
+  approveClosureRefundResolution(input: ClosureRefundDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<ClosureRefundResolutionRow>;
+  rejectClosureRefundResolution(input: ClosureRefundDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<ClosureRefundResolutionRow>;
+}
+
+/** A payout held as unconfirmed (T-2165): the bank did not give its outcome, and finance ends it by hand (T-2163, T-2164). */
+export type PayoutEndOutcome = 'paid' | 'not_paid';
+export type HeldPayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
+/** A proposal that waits for its second finance member. A paid one carries the bank's payment reference and the day. */
+export interface PayoutEndProposal {
+  id: string;
+  outcome: PayoutEndOutcome;
+  reference?: string | undefined;
+  paidOn?: string | undefined;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+}
+export interface HeldPayout {
+  id: string;
+  /** The market whose API holds the payout: what a write names. */
+  market: Market;
+  payerKind: 'member' | 'institution';
+  amount: Money;
+  ibanLast4?: string | undefined;
+  state: HeldPayoutState;
+  createdAt: string;
+  heldAt: string;
+  /** The key the payout was sent under: what the bank is asked by. */
+  payoutKey: string;
+  bankReference?: string | undefined;
+  proposal?: PayoutEndProposal | undefined;
+}
+/** One market's held payouts, oldest first; `unread` when its API did not answer, which says nothing about what it holds. */
+export interface HeldPayoutMarket {
+  market: Market;
+  items: HeldPayout[];
+  nextCursor?: string | undefined;
+  unread?: boolean | undefined;
+}
+export interface PayoutEndDecisionInput {
+  payoutId: string;
+  market: Market;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+export type PayoutEndProposalInput = PayoutEndDecisionInput & ({ outcome: 'not_paid' } | { outcome: 'paid'; reference: string; paidOn: string });
+export interface PayoutEndRow {
+  id: string;
+  status: LedgerCorrectionStatus;
+  outcome: PayoutEndOutcome;
+  payoutState: HeldPayoutState;
+}
+/** A decision write with no clear answer: it may or may not have been recorded, and the payout may or may not have ended. */
+export class PayoutEndOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Reads are for admin, finance and ops; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`; CONFLICT
+ * `open`, `key_used`, `not_waiting`, `not_held`, `going_back`, `closed`, `not_returnable`, `decided` or `rate`; INVALID
+ * `reference_account`, `reference_shape`, `paid_on_range`, `paid_on_format`, `reason_account` or `reason_length`.
+ */
+export interface AdminData {
+  /** Every configured market's first page, or with `market` that one, from `cursor` on. */
+  listHeldPayouts(query: { market?: Market | undefined; cursor?: string | undefined }, by: AdminActor): Promise<{ markets: HeldPayoutMarket[] }>;
+  proposePayoutEnd(input: PayoutEndProposalInput, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+  approvePayoutEnd(input: PayoutEndDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+  rejectPayoutEnd(input: PayoutEndDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+}
+
 /**
  * Reads are for support, ops and finance; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`;
  * CONFLICT `open`, `vendor_id_used`, `iccid_used`, `not_unknown`, `key_used`, `decided` or `rate`.

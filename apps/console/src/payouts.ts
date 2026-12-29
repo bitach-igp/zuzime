@@ -2,10 +2,13 @@
 // verified bank account (T-0625, REQ-INS-012), so the form asks only for an amount and a reference; the API
 // fills the payee. A new account over ₪2,000 cools off for 24 hours and says until when; over ₪5,000 a second
 // finance member approves; the requester is never offered Approve; a reject needs a reason; a payout the
-// bank returned shows as reversed, with the money back in the account.
+// bank returned shows as reversed, with the money back in the account. A press with no clear answer is said as
+// not confirmed (T-2222): a withdrawal keeps its key (src/keyed.ts), a decision is looked up in the list.
 import { parseMajor, type Currency } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
+import type { CopyKey } from './i18n.ts';
+import { press, UNCONFIRMED, type Kept } from './keyed.ts';
 import { withStepUp } from './step-up.ts';
 
 export type InstitutionPayout = Schemas['InstitutionPayout'];
@@ -48,7 +51,7 @@ export const destination = (a: OwnAccount): Destination =>
 /** Approve and reject are for a different finance member, on a payout waiting for one. */
 export const canDecide = (p: InstitutionPayout, role: Role): boolean => p.state === 'awaiting_second_approval' && !p.requestedByMe && role === 'finance';
 
-export type Outcome = { kind: 'done'; payout: InstitutionPayout } | { kind: 'invalid'; problems: DraftProblem[] } | { kind: 'cancelled' } | { kind: 'error'; code: string };
+export type Outcome = { kind: 'done'; payout: InstitutionPayout } | { kind: 'invalid'; problems: DraftProblem[] } | { kind: 'cancelled' } | { kind: 'unknown' } | { kind: 'error'; code: string };
 
 export interface PayoutDeps {
   create(body: PayoutRequest, idempotencyKey: string): Promise<Result<InstitutionPayout>>;
@@ -58,25 +61,51 @@ export interface PayoutDeps {
   newKey(): string;
 }
 
-const outcome = (r: Result<InstitutionPayout>): Outcome => (r.ok ? { kind: 'done', payout: r.value } : r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : { kind: 'error', code: r.code });
+const refused = (code: string): Outcome => (code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : { kind: 'error', code });
 
-/** Checks the draft, then creates the payout once per attempt key, with one step-up when asked. */
-export async function submitPayout(d: PayoutDeps, draft: Draft, available: bigint): Promise<Outcome> {
-  const checked = checkDraft(draft, available);
-  if (!checked.ok) return { kind: 'invalid', problems: checked.problems };
+/** A passkey call that fails moves nothing, as a cancelled one. */
+const stepped = (d: PayoutDeps) => (): Promise<boolean> => d.stepUp().catch(() => false);
+
+/**
+ * Checks the draft, then creates the payout, with one step-up when asked. `kept` is the form's own, for as long as it is on the page: the key
+ * stays with these contents until they have a clear answer.
+ */
+export async function submitPayout(d: PayoutDeps, draft: Draft, available: bigint, kept: Kept): Promise<Outcome> {
+  let checked = checkDraft(draft, available);
+  if (!checked.ok) {
+    // A press that was not confirmed may itself have taken the money: the same contents still go, and the API answers them by their key.
+    const whole = checkDraft(draft, parseShekels(draft.amountText) ?? 0n);
+    if (!whole.ok || !kept.get(JSON.stringify(whole.body))?.unclear) return { kind: 'invalid', problems: checked.problems };
+    checked = whole;
+  }
+  const { body } = checked;
+  const r = await press(kept, JSON.stringify(body), d.newKey, (key) => withStepUp(() => d.create(body, key), stepped(d)));
+  return r.kind === 'done' ? { kind: 'done', payout: r.value } : r.kind === 'unknown' ? r : refused(r.code);
+}
+
+/** An approval or a rejection. With no clear answer it is not confirmed, and the list says where the payout stands. */
+async function decide(d: PayoutDeps, call: (key: string) => Promise<Result<InstitutionPayout>>): Promise<Outcome> {
   const key = d.newKey();
-  return outcome(await withStepUp(() => d.create(checked.body, key), d.stepUp));
+  const r = await withStepUp(() => call(key), stepped(d)).catch((): Result<InstitutionPayout> => ({ ok: false, code: UNCONFIRMED }));
+  return r.ok ? { kind: 'done', payout: r.value } : r.code === UNCONFIRMED ? { kind: 'unknown' } : refused(r.code);
 }
 
 export async function approvePayout(d: PayoutDeps, id: string): Promise<Outcome> {
-  const key = d.newKey();
-  return outcome(await withStepUp(() => d.approve(id, key), d.stepUp));
+  return decide(d, (key) => d.approve(id, key));
 }
 
 /** A reject says why, or it is not sent. */
 export async function rejectPayout(d: PayoutDeps, id: string, reason: string): Promise<Outcome> {
   const why = reason.trim();
   if (!why) return { kind: 'invalid', problems: ['reference'] };
-  const key = d.newKey();
-  return outcome(await withStepUp(() => d.reject(id, why, key), d.stepUp));
+  return decide(d, (key) => d.reject(id, why, key));
+}
+
+/** The sentence for a press the API did not answer with a payout. */
+export function noteKey(o: Extract<Outcome, { kind: 'cancelled' | 'unknown' | 'error' }>, of: 'withdrawal' | 'decision'): CopyKey {
+  if (o.kind === 'cancelled') return 'payouts.cancelled';
+  if (o.kind === 'unknown') return of === 'withdrawal' ? 'payouts.unknown' : 'payouts.decide.unknown';
+  if (o.code === 'UNAUTHENTICATED') return 'error.signedOut';
+  if (o.code === 'INSUFFICIENT_FUNDS') return 'payouts.insufficient';
+  return o.code === 'FORBIDDEN' || o.code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic';
 }

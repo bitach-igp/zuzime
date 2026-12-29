@@ -1,7 +1,8 @@
 // A signed-in member links and unlinks Apple or Google (T-1918, REQ-AUTH-013, REQ-AUTH-006). Linking takes a fresh step-up at its start and
 // ends where it began: the browser part is social-flow.ts, and the link is written by the completion, which only the member, session and
 // device that started it can make, and by nothing else. The code is taken first and stays spent; then one transaction, in the lock order
-// of closure.ts (the account row, the session, the links), judges everything again on its own reads and writes the link with its event.
+// of docs/ops/lock-order.md (the account row, the session, the links), judges everything again on its own reads and writes the link with its
+// event.
 // The provider is asked with no transaction open: the Apple token of a refused completion is revoked after the rollback, that of a removal
 // before its transaction, which then ends exactly the link that held it.
 import { DomainError, uuidv7 } from '@zuz/domain';

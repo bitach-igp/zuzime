@@ -529,6 +529,21 @@ describe('simulators in production (T-0043)', () => {
     expect(vi.mocked(createApp).mock.calls.map(([o]) => o.webOrigins)).toEqual([{ memberApp: 'https://app.example.com', console: 'https://console.example.com' }]);
   });
 
+  it('the origin a payer is sent back to reaches the app, and is absent while unset (T-2096, TST-WAL-002)', async () => {
+    const funding = {
+      PROVIDER_FUNDING: 'crowded', PROVIDER_MEMBER_ACCOUNT: 'crowded', CROWDED_BASE_URL: 'https://crowded.test/api/v1', CROWDED_API_TOKEN: 'crowded-api-token-do-not-print', CROWDED_WEBHOOK_SECRETS: 'whsec-current-0123456789',
+      CROWDED_MEMBER_HMAC_KEY: 'member-hmac-key-do-not-print-0123456789', CROWDED_FUNDING_HMAC_KEY: 'funding-hmac-key-do-not-print-0123456789', CROWDED_ACH_HOLD_DAYS: '3', CROWDED_REDIRECT_HOSTS: 'app.example.com',
+    };
+    vi.mocked(createApp).mockClear();
+    for (const e of [{ PAYMENT_RETURN_ORIGIN: 'https://app.example.com' }, {}]) {
+      await new Promise((r) => setTimeout(r, 250));
+      await (await main({ ...env, ...funding, ...e, PORT: String(await freePort()) })).shutdown();
+    }
+    const [on, off] = vi.mocked(createApp).mock.calls.map(([o]) => o);
+    expect(on!.paymentReturnOrigin).toBe('https://app.example.com');
+    expect(off).not.toHaveProperty('paymentReturnOrigin');
+  });
+
   it('refuses to start while a simulator port has a flag on, naming both, and listens on nothing', async () => {
     await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
     await setFlags(true, ['billing.stripe']);

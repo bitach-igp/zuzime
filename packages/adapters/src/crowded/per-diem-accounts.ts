@@ -307,9 +307,12 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       // The mobile is claimed BEFORE any request, and read back: the first enrolment to write it keeps it (T-2044), until staff release it.
       if ((await claimMobile(this.ledger, mobileK, subjectMac)) !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       const scope = this.scope(v.chapter);
-      const contactId = await this.call(async () => safe(await findOrCreateContact(scope, v)), { refusal: true });
-      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's.
-      if ((await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      const { id: contactId, created } = await this.call(async () => {
+        const c = await findOrCreateContact(scope, v);
+        return { id: safe(c.id), created: c.created };
+      }, { refusal: true });
+      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's. One this call created is the caller's (T-2068).
+      if (!created && (await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       if (!(await ownContact(this.ledger, this.contactKey(v.chapter, contactId), subjectMac))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       binding = { contactId };
       await this.ledger.put(subjectK, { body: dataMac, result: binding });

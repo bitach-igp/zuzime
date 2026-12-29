@@ -57,6 +57,12 @@ export interface CrowdedFundingOptions {
   achHoldDays: number;
   /** Our own hosts a payer may be sent back to: bare lower-case host names, exact match (no wildcard, scheme, path or credentials). Required, at least one. */
   redirectHosts: readonly string[];
+  /**
+   * The vendor hosts whose payment page a page of ours may frame (T-2083): bare lower-case host names, exact match, none of them in `redirectHosts`.
+   * Given, a page on one of them also carries `action.embedUrl`, and no return address is sent with an intent (T-2096): our own site refuses to be
+   * framed, so our payment page makes that move. Left out, neither holds.
+   */
+  embedHosts?: readonly string[];
   /** Remembers keys, claims and loads. In memory by default; production wires one that persists (as for the other Crowded adapters). */
   ledger?: KeyLedger;
   /** The contact at Crowded that pays for a customer, as a `c:<id>` ref (T-0699). Default: the customer id already is one. */
@@ -97,6 +103,12 @@ interface LoadRecord {
   intentId: string;
   expiresAt?: string;
 }
+
+/**
+ * T-2083: what we ask of the embeddable page, by the option names in docs/vendors/crowded/api-inventory.md section 4.16. The title is the
+ * collection's, which is our load reference, so it is hidden. `style` is left out: the names inside it are not recorded there.
+ */
+const EMBED_OPTIONS = encodeURIComponent(Buffer.from(JSON.stringify({ showTitle: false, showPayButton: true, showACHButton: true, showCompletionPage: true }), 'utf8').toString('base64'));
 
 const MIN_CENTS = 100n;
 const MAX_TITLE = 50;
@@ -153,6 +165,7 @@ export class CrowdedFunding implements FundingPort {
   private readonly ledger: KeyLedger;
   private readonly holdDays: number;
   private readonly hosts: ReadonlySet<string>;
+  private readonly embedHosts: ReadonlySet<string>;
   private readonly contactOf: (customerId: string) => Promise<string>;
   private readonly ttl: number | undefined;
   private readonly now: () => Date;
@@ -170,6 +183,9 @@ export class CrowdedFunding implements FundingPort {
     if (!Array.isArray(opts.redirectHosts) || opts.redirectHosts.length === 0 || !opts.redirectHosts.every((h) => typeof h === 'string' && HOST.test(h))) {
       throw new Error('CrowdedFunding needs redirectHosts: one or more bare lower-case host names');
     }
+    if (opts.embedHosts !== undefined && (!Array.isArray(opts.embedHosts) || opts.embedHosts.length === 0 || !opts.embedHosts.every((h) => typeof h === 'string' && HOST.test(h) && !opts.redirectHosts.includes(h)))) {
+      throw new Error('CrowdedFunding embedHosts must be one or more bare lower-case host names, none of them in redirectHosts');
+    }
     if (opts.pageTtlMs !== undefined && (!Number.isSafeInteger(opts.pageTtlMs) || opts.pageTtlMs <= 0)) throw new Error('CrowdedFunding pageTtlMs must be a positive integer');
     this.c = opts.client;
     this.chapterId = opts.chapterId;
@@ -177,6 +193,7 @@ export class CrowdedFunding implements FundingPort {
     this.ledger = guardLedger(opts.ledger ?? new InMemoryKeyLedger(), () => fail('PROVIDER_UNAVAILABLE', 'The funding provider is not available'));
     this.holdDays = opts.achHoldDays;
     this.hosts = new Set(opts.redirectHosts);
+    this.embedHosts = new Set(opts.embedHosts ?? []);
     this.contactOf = opts.contactOf ?? (async (customerId) => customerId);
     this.ttl = opts.pageTtlMs;
     this.now = opts.now ?? (() => new Date());
@@ -249,7 +266,9 @@ export class CrowdedFunding implements FundingPort {
     if (input.method !== 'hosted') return fail('UNSUPPORTED_METHOD', 'Crowded loads are hosted only');
     const v = this.validate(input, idempotencyKey);
     // The payer's address is validated but not bound: it is the connection's, so a retry of one key from another network is the same load.
-    const mac = this.mac('load', v.customerId, v.amount.toString(), v.successUrl ?? '', v.failureUrl ?? '');
+    // The return addresses are not bound either (T-2096): they are our configuration's, so a key outlives a change of it. The two empty parts
+    // stand where they were, so a key made before, which had none, keeps its MAC. The customer and the amount stay bound.
+    const mac = this.mac('load', v.customerId, v.amount.toString(), '', '');
     const running = this.inFlight.get(idempotencyKey);
     if (running) {
       if (running.mac !== mac) return fail('VALIDATION_FAILED', 'The idempotency key was used with different input');
@@ -278,6 +297,8 @@ export class CrowdedFunding implements FundingPort {
     if (h['userConsented'] !== true) return fail('VALIDATION_FAILED', 'The payer must have consented');
     const successUrl = this.redirect(h['successUrl'], 'successUrl');
     const failureUrl = this.redirect(h['failureUrl'], 'failureUrl');
+    // Checked in both cases, sent only for a page that is opened in full (T-2096).
+    if (this.embedHosts.size > 0) return { customerId: i.customerId, amount: a.minor, payerIp: h['payerIp'] };
     return { customerId: i.customerId, amount: a.minor, payerIp: h['payerIp'], ...(successUrl ? { successUrl } : {}), ...(failureUrl ? { failureUrl } : {}) };
   }
 
@@ -416,6 +437,17 @@ export class CrowdedFunding implements FundingPort {
     }
   }
 
+  /**
+   * The embeddable form of a payment page (T-2083): `/collection/<id>/embedded` with the page's own query kept as sent, and our `options`. Only for a page
+   * on a configured host whose path is this load's own collection; a page of any other shape has none, and is opened in full as before.
+   */
+  private embedUrl(page: string, collectionId: string): string | undefined {
+    const u = new URL(page);
+    if (!this.embedHosts.has(u.host) || (u.pathname !== `/collection/${collectionId}` && u.pathname !== `/collection/${collectionId}/embedded`)) return undefined;
+    const kept = u.search.slice(1).split('&').filter((p) => p !== '' && paramName(p) !== 'options');
+    return `${u.origin}/collection/${collectionId}/embedded?${[...kept, `options=${EMBED_OPTIONS}`].join('&')}`;
+  }
+
   // ---- getLoad ------------------------------------------------------------------------------------------------
 
   async getLoad(loadId: string): Promise<CrowdedLoad> {
@@ -470,7 +502,9 @@ export class CrowdedFunding implements FundingPort {
     if (!p) {
       if (intentStatus === 'returned') return base({ method: 'hosted', status: 'failed', failureCode: 'RETURNED' });
       if (intentStatus === 'cancelled' || intentStatus === 'canceled') return base({ method: 'hosted', status: 'failed' });
-      return base({ method: 'hosted', status: 'requires_action', action: { type: 'payment_page', url: this.pageUrl(data['paymentUrl'], true), ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}) } });
+      const url = this.pageUrl(data['paymentUrl'], true);
+      const embedUrl = this.embedUrl(url, record.collectionId);
+      return base({ method: 'hosted', status: 'requires_action', action: { type: 'payment_page', url, ...(embedUrl ? { embedUrl } : {}), ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}) } });
     }
 
     // Remember EVERY payment seen on the intent for this load (a failed first attempt too), so a webhook that names any of them

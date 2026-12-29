@@ -9,7 +9,7 @@ import { notFound } from 'next/navigation';
 import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
-import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
+import { actionsFor, caseLink, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, noDecisionWords, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
 import { ConversionEnd } from './ConversionEnd.tsx';
@@ -31,13 +31,14 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const offered = actionsFor(c, actor);
   const can = onOrder ? { ...offered, resolve: false, dismiss: false } : offered;
   const prefill = depositPrefill(c);
+  const link = caseLink(c);
   const institutions = can.record ? await data.listInstitutions() : [];
   // T-1970: the one case from which finance ends a conversion.
   const returned = c.kind === 'fx_conversion_unclear' && c.payload['reason'] === 'reserve_returned' && actor.roles.includes('finance');
   const transferId = returned && typeof c.payload['transferId'] === 'string' ? c.payload['transferId'] : undefined;
   const ends = transferId ? await data.listFxConversionEnds(transferId, actor) : [];
   const action = `/ops/${encodeURIComponent(c.id)}/actions`;
-  const error = errorWords(one('error'));
+  const error = errorWords(one('error'), c);
   const done = doneWords(one('done'));
   return (
     <>
@@ -57,7 +58,12 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
           {done}
         </p>
       ) : null}
-      <p className="muted">{KIND_WORDS[c.kind].hint}</p>
+      <p className="muted">{hintOf(c)}</p>
+      {link ? (
+        <p>
+          <a href={link.href}>{link.words}</a>
+        </p>
+      ) : null}
       <div className="grid">
         <div className="card">
           <h2>{c.summary}</h2>
@@ -180,12 +186,14 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
               Resolve
             </button>
           ) : null}{' '}
-          <button type="submit" name="decision" value="dismissed">
-            Dismiss
-          </button>
+          {can.dismiss ? (
+            <button type="submit" name="decision" value="dismissed">
+              Dismiss
+            </button>
+          ) : null}
         </form>
       ) : !onOrder && (c.status === 'open' || c.status === 'investigating') ? (
-        <p className="muted">Only Zuz ops or finance work cases.</p>
+        <p className="muted">{noDecisionWords(c, actor)}</p>
       ) : null}
     </>
   );

@@ -243,3 +243,23 @@ members only.
    entity, and the finance staff member's step-up (`POST /v1/institutions/{id}/members/{memberId}/per-diem`).
 
 To stop, remove the variable and deploy: new opens are refused. Accounts already opened stay as they are.
+
+## An existing sandbox account as one institution's US account (T-2257)
+
+Outside production, one institution can take a bank account that already exists as its US account, with no US entity and no application form.
+
+    US_BANKING_SANDBOX_LINK=<institution id>:<account holder id at the bank>
+
+The institution id is a lower-case uuid. The account holder id is 1 to 64 letters, digits, `_` or `-`: with `PROVIDER_INSTITUTION_BANKING=crowded`
+it is the chapter's id, and that chapter needs an open checking account. The API reads the setting from its environment. It does not start when
+the setting is present with `APP_ENV=prod` or `CROWDED_BINDING=live`, or when the value has another shape.
+
+1. Set it before the institution first links its US account. An institution that already has one linked is left as it is.
+2. With `institutions.usBanking` on, an admin of that institution links it with `holder: institution`, with step-up and an `Idempotency-Key`
+   (`POST /v1/institutions/{id}/us-banking`). The request needs no `usEntity`.
+3. The answer says `approved`. The link is refused, and nothing is written, when the bank does not answer for that account with an open account
+   of its own, or when another institution holds it.
+4. Money features still wait for the institution's KYB decision (`moneyOpen`).
+
+Every other institution, and `holder: platform`, links the usual way.
+

@@ -6,17 +6,21 @@ import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, LEAVE_NO_ADMIN_REMOVE_WORDS, LEAVE_NO_ADMIN_ROLE_WORDS, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
+import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
 export default async function InstitutionStaffPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
   const sp = await searchParams;
   const actor = await currentActor();
-  const inst = await (await getAdminData()).getInstitution(id, actor);
-  if (!inst) notFound();
+  const data = await getAdminData();
+  const read = await tryRead(() => data.getInstitution(id, actor));
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = staffErrorWords(one('error'));
   const done = staffDoneWords(one('done'), one('sessions'));
   const problems = (one('problem') ?? '').split(',').map(staffProblem).filter((p) => p !== undefined);
+  if (!read) return <ReadFailed title="Staff" path={`/institutions/${encodeURIComponent(id)}/staff`} query={sp} error={error} done={done} problems={problems.map(staffProblemWords)} />;
+  const inst = read.value;
+  if (!inst) notFound();
   const base = `/institutions/${encodeURIComponent(inst.id)}`;
   const action = `${base}/staff/actions`;
   const manages = canManageStaff(actor);
@@ -35,25 +39,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
       <h1>
         Staff · <bdi>{inst.name}</bdi> <span className="tag">{inst.market}</span>
       </h1>
-      {error ? (
-        <p className="tag red" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {done ? (
-        <p className="tag green" role="status">
-          {done}
-        </p>
-      ) : null}
-      {problems.length ? (
-        <ul role="alert">
-          {problems.map((p) => (
-            <li key={p} className="tag red">
-              {staffProblemWords(p)}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <ActionNotices error={error} done={done} problems={problems.map(staffProblemWords)} />
 
       <h2>Open grants</h2>
       {inst.pendingGrants.length === 0 ? <p className="muted">No role is waiting for a second admin.</p> : null}

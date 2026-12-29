@@ -2,7 +2,9 @@
 // Order of checks, cheapest refusal first: the card and its status, the controls (channel, MCC,
 // country, agent mode), the daily and monthly limits, the purse balance, the plan's card entitlement,
 // a velocity rule; then one hold journal wallet → pending keyed by the authorisation id. Anything that
-// throws or runs past the budget declines TIMEOUT: a decline is cheap to reverse, an approval is not.
+// throws or runs past the budget declines TIMEOUT: a decline is cheap to reverse, an approval is not. A declined authorisation leaves no
+// hold (T-2264): the plan's allowance is counted, an agent approval claimed again and the budget looked at as the last step of the hold's
+// posting transaction.
 // Signature verification and the wire shapes belong to the port; PAN never appears here.
 // Which purse pays (T-0409, ADR-007, ADR-014 decision 10): the shekel purse first for a merchant in Israel,
 // the authorisation's own currency elsewhere; when that purse is short, the other one pays, converted at the
@@ -85,6 +87,12 @@ interface CardRow {
   controls: WireControls;
 }
 
+/** Shared by the budget and the hold's posting, whichever comes first: once `expired` no hold is posted, once `posting` the budget no longer answers. */
+interface Turn {
+  expired: boolean;
+  posting: boolean;
+}
+
 const decline = (reason: Extract<JitDecision, { approve: false }>['reason']): JitDecision => ({ approve: false, reason });
 
 export class JitService {
@@ -117,15 +125,19 @@ export class JitService {
     const started = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failed = false;
+    const turn: Turn = { expired: false, posting: false };
     const budget = new Promise<JitOutcome>((resolve) => {
       timer = setTimeout(() => {
+        // The hold has passed its last step and only commits: the answer is what the commit does.
+        if (turn.posting) return;
+        turn.expired = true;
         failed = true;
         resolve({ decision: decline('TIMEOUT'), elapsedMs: performance.now() - started });
       }, this.budgetMs);
     });
     let outcome: JitOutcome;
     try {
-      outcome = await Promise.race([this.evaluate(req, now, started), budget]);
+      outcome = await Promise.race([this.evaluate(req, now, started, turn), budget]);
     } catch {
       failed = true;
       outcome = { decision: decline('TIMEOUT'), elapsedMs: performance.now() - started };
@@ -137,7 +149,7 @@ export class JitService {
     return outcome;
   }
 
-  private async evaluate(req: JitAuthorizationRequest, now: Date, started: number): Promise<JitOutcome> {
+  private async evaluate(req: JitAuthorizationRequest, now: Date, started: number, turn: Turn): Promise<JitOutcome> {
     const done = (decision: JitDecision, journalId?: string): JitOutcome => ({ decision, ...(journalId ? { journalId } : {}), elapsedMs: performance.now() - started });
     if (req.amount.minor <= 0n) return done(decline('LIMIT_EXCEEDED'));
 
@@ -145,7 +157,7 @@ export class JitService {
     // the wallet balance. A replay answers what the first one did, without a second hold.
     const lookup = await this.d.db.query<LookupRow>(
       `select (select id from ledger.journal where idempotency_key = $1) as prior_journal,
-              c.id, c.party_id, c.status, c.currency, c.controls, c.workflow_id,
+              c.id, c.party_id, c.type, c.status, c.currency, c.controls, c.workflow_id,
               w.id as wallet_id, wb.balance_minor::text as wallet_balance, p.id as pending_id, t.status as token_status,
               o.id as other_wallet_id, ob.balance_minor::text as other_balance
          from (select 1) as one
@@ -198,8 +210,8 @@ export class JitService {
     const pending = row.pending_id ?? (await this.d.accounts.findMemberAccount(card.party_id, 'pending', currency));
 
     // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. No hold is read when no limit applies.
-    // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777).
-    const replaced = await replacedCards(this.d.db, row.workflow_id ?? '', now);
+    // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777, T-2241).
+    const replaced = row.type === 'physical' ? await closedPhysicalCards(this.d.db, card.party_id, now) : await replacedCards(this.d.db, row.workflow_id ?? '', now);
     if (await firstSpendLimitHit(this.d.db, { cardId: card.id, replaced, pendingAccount: pending, now, amount: req.amount, ...(controls.dailyLimit ? { dailyLimit: controls.dailyLimit } : {}), ...(controls.monthlyLimit ? { monthlyLimit: controls.monthlyLimit } : {}) })) return done(decline('LIMIT_EXCEEDED'));
 
     const funding = await this.funding(card.party_id, req, row, now);
@@ -251,15 +263,30 @@ export class JitService {
               }
             : {}),
         },
+      }, undefined, async (tx) => {
+        // The allowance counter's row is locked after the balance rows, the order of every other writer of it (release, late claim, correction).
+        // A refusal is thrown on, so the journal, the balances and the consumption row roll back together.
+        if (active && capped) await this.d.entitlements.consume(active, CARD_SPEND_ENTITLEMENT, req.amount.minor, holdKey(req.authId), now, tx);
+        // Claimed again, on this transaction: another attempt of this authorisation may have given the approval back since it was spent above.
+        // The intent's row stays locked until the commit, so a release waits and then sees the hold.
+        if (approvalToSpend && !(await this.d.intents.consumeAgentPurchase(approvalToSpend, req.authId, tx))) throw new DomainError('AGENT_NOT_ALLOWED', 'The approval is no longer free');
+        // Last, with only the commit left: a decision already answered TIMEOUT posts no hold.
+        if (turn.expired) throw new Error('The decision budget ran out before the hold was posted');
+        turn.posting = true;
       });
     } catch (e) {
+      // Past the last step a failure does not say whether the commit took: the hold's key does. A read that fails too is thrown on, so the
+      // answer is TIMEOUT and the approval stays claimed.
+      if (turn.posting) {
+        const posted = await this.d.db.query<{ id: string }>('select id::text as id from ledger.journal where idempotency_key = $1', [holdKey(req.authId)]);
+        if (posted.rows[0]) return done({ approve: true, holdAmount: req.amount }, posted.rows[0].id);
+      }
       // The hold did not happen: the approval goes back, so the member's yes is not burned by a refusal.
       // Best effort: a failure to give it back must not hide why the hold failed (the same authorisation finds its approval again on a retry).
       if (approvalToSpend) await this.d.intents.releaseAgentPurchase(approvalToSpend, req.authId).catch(() => undefined);
-      if (e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS') return done(decline('INSUFFICIENT_FUNDS'));
+      if (e instanceof DomainError && (e.code === 'INSUFFICIENT_FUNDS' || e.code === 'LIMIT_EXCEEDED' || e.code === 'AGENT_NOT_ALLOWED')) return done(decline(e.code));
       throw e;
     }
-    if (active && capped) await this.d.entitlements.consume(active, CARD_SPEND_ENTITLEMENT, req.amount.minor, holdKey(req.authId), now);
     return done({ approve: true, holdAmount: req.amount }, journal.id);
   }
 
@@ -325,6 +352,8 @@ export class JitService {
 
 /** Covers the last minute before a month begins, and an approval given while the issuer was still closing the card. */
 const CLOSE_MARGIN_MS = 86_400_000;
+/** A card closed before this holds nothing that a limit or the per-minute rule still counts. */
+const closedSince = (now: Date): Date => new Date(startOfUtcMonth(now).getTime() - CLOSE_MARGIN_MS);
 
 /**
  * The cards that the card of this workflow replaced, back to those closed a day before the start of the UTC month: an older one holds
@@ -341,8 +370,17 @@ export async function replacedCards(db: SqlClient, workflowId: string, now: Date
        select c.id, c.workflow_id from replaced r join cards.card c on c.id = case when r.workflow_id like 'card-replace:%' then split_part(r.workflow_id, ':', 2)::uuid end and c.updated_at >= $2
      )
      select id::text as id from replaced`,
-    [first, new Date(startOfUtcMonth(now).getTime() - CLOSE_MARGIN_MS)],
+    [first, closedSince(now)],
   );
+  return r.rows.map((x) => x.id);
+}
+
+/**
+ * The member's closed physical cards, back to the same bound. One physical card is open at a time, so these are the cards the open one
+ * replaced (T-2241). A physical card's workflow id does not name the one before it.
+ */
+export async function closedPhysicalCards(db: SqlClient, partyId: string, now: Date): Promise<string[]> {
+  const r = await db.query<{ id: string }>(`select id::text as id from cards.card where party_id = $1 and type = 'physical' and status = 'closed' and updated_at >= $2`, [partyId, closedSince(now)]);
   return r.rows.map((x) => x.id);
 }
 
@@ -351,7 +389,7 @@ export type SpendLimitHit = 'daily' | 'monthly';
 /**
  * The first spend limit the authorisation would break, the daily one before the monthly one, or undefined.
  * A limit applies only in the authorisation's currency. One read-only statement sums what this card, and the cards it
- * replaced (`replacedCards`), held on the pending purse, in the holds that count (`holdCounts`): from the start of the UTC month, and
+ * replaced (`replacedCards`, `closedPhysicalCards`), held on the pending purse, in the holds that count (`holdCounts`): from the start of the UTC month, and
  * (`filter`) from the start of the UTC day, which is never before it. No limit applying means no query. The caller maps either hit to LIMIT_EXCEEDED.
  */
 export async function firstSpendLimitHit(
@@ -377,6 +415,7 @@ interface LookupRow {
   prior_journal: string | null;
   id: string | null;
   party_id: string | null;
+  type: 'virtual' | 'physical' | null;
   status: CardRow['status'] | null;
   currency: Currency | null;
   controls: WireControls | null;

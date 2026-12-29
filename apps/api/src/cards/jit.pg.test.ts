@@ -15,6 +15,7 @@ import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { IntentService } from '../intents/service.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { PG_WAIT_MS, roundNames, tagTransaction } from '../test-pg-wait.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
@@ -201,4 +202,58 @@ run('club_jit on real Postgres', () => {
     expect(await intents(jit).consumeAgentPurchase(i.id, 'auth-2')).toBe(false);
     expect(await intents(jit).consumeAgentPurchase(i.id, 'auth-1')).toBe(true);
   }, 20_000);
+
+  describe('the posting of a hold takes the claim again (T-2264)', () => {
+    /** An approval that one authorisation holds, and that authorisation's hold, not yet posted: two accounts that are no wallets. */
+    async function claimed() {
+      const i = await approved();
+      const authId = `auth-${uuidv7()}`;
+      expect(await intents(jit).consumeAgentPurchase(i.id, authId)).toBe(true);
+      const [from, to] = [uuidv7(), uuidv7()];
+      for (const id of [from, to]) await owner.query(`insert into ledger.account (id, owner_party_id, type, currency, normal_side) values ($1, $2, 'pending', 'ILS', 'C')`, [id, uuidv7()]);
+      /** Posts the hold on `db`, taking the claim again as its last step. */
+      const post = (db: Database) =>
+        new PostgresLedger(db).postNoOverdraft(
+          { idempotencyKey: holdKey(authId), kind: 'adjustment', postings: [{ accountId: from, currency: 'ILS', amountMinor: 100n }, { accountId: to, currency: 'ILS', amountMinor: -100n }] },
+          undefined,
+          async (tx) => expect(await intents(db).consumeAgentPurchase(i.id, authId, tx)).toBe(true),
+        );
+      const holds = async () => (await owner.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = $1`, [holdKey(authId)])).rows[0]!.n;
+      return { ...i, authId, post, holds };
+    }
+    /** Reads outside the posting run as they are; the posting transaction is the tagged one. */
+    const posting = (base: PgDatabase, tagged: Database): Database => ({ query: (t, p) => base.query(t, p), transaction: (fn) => tagged.transaction(fn) });
+
+    it('the posting first: a release waits for it, sees its hold and keeps the claim', async () => {
+      const c = await claimed();
+      const names = roundNames('t2264', 'post', 'release');
+      const first = side(jit, names.post, true);
+      const posted = c.post(posting(jit, first.db));
+      await first.entered;
+      const releasing = intents(side(member, names.release).db).releaseAgentPurchase(c.id, c.authId);
+      const waited = await waits(names.release, names.post);
+      first.release();
+      await posted;
+      await releasing;
+      expect(waited).toBe(true);
+      expect(await c.holds()).toBe(1);
+      expect(await row(c.id)).toEqual({ status: 'approved', used: c.authId });
+    }, 20_000);
+
+    it('the release first: the posting waits for it and takes the claim again, so the hold spends the approval', async () => {
+      const c = await claimed();
+      const names = roundNames('t2264', 'release', 'post');
+      const first = side(member, names.release, true);
+      const releasing = intents(first.db).releaseAgentPurchase(c.id, c.authId);
+      await first.entered;
+      const posted = c.post(posting(member, side(member, names.post).db));
+      const waited = await waits(names.post, names.release);
+      first.release();
+      await releasing;
+      await posted;
+      expect(waited).toBe(true);
+      expect(await c.holds()).toBe(1);
+      expect(await row(c.id)).toEqual({ status: 'approved', used: c.authId });
+    }, 20_000);
+  });
 });

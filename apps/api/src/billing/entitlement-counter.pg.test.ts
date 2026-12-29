@@ -3,7 +3,7 @@
 // by an owner transaction: exactly one passes (the upsert's `where` re-reads the committed row). G2: two consumes under ONE key: one row, +30, neither
 // throws. G3: the same service as `club_jit` (card.spend's role): consume, a refusal and giveBack with no privilege error. G4 and G5 (T-2173): the
 // credit's use and the order's row are one transaction, so a second order waits for the first: one that is written keeps the credit (G4), one that is
-// not written uses none of it (G5). G6: the same key twice at once answers the one order.
+// not written uses none of it (G5). G6: the same key twice at once answers the one order. Each order expects the price with the credit: in G4 the second is 409 (T-2225).
 // Runs only when TEST_PG_URL (owner: seeds, the row lock, `pg_stat_activity`), TEST_PG_URL_APP (`club_app`: every service in G1 and G2) and
 // TEST_PG_JIT_URL (`club_jit`, G3) all name a migrated Postgres 16; see handoff/desktop/T-1429-entitlement-counter-race.md. A skip is a failure there.
 // "Waiting" is observed in `pg_stat_activity` (bounded 10 s), never slept for. Every plan code, party and key is random per run.
@@ -201,7 +201,8 @@ run('the entitlement counter on real Postgres', () => {
       await gate;
       if (firstFails) throw new Error('the order is not written');
     });
-    const order = (db: Database, key: string) => orderService(db).create({ idempotencyKey: key, memberPartyId, membership, sku }, NOW);
+    // Each request expects the price with the credit (T-2225).
+    const order = (db: Database, key: string) => orderService(db).create({ idempotencyKey: key, memberPartyId, membership, sku, expectedPrice: money(0n, 'USD') }, NOW);
     const first = order(firstDb, `${tag}-first`);
     const firstEnd = Promise.allSettled([first]);
     await Promise.race([parked, first.then(() => { throw new Error('it ended before its order insert'); })]);
@@ -216,10 +217,10 @@ run('the entitlement counter on real Postgres', () => {
     return { tag, membership, a: a!, b: b!, written };
   }
 
-  it('G4 two orders at once against one credit: the one written has it, the other is refused and uses nothing', async () => {
+  it('G4 two orders at once against one credit: the one written has it, the other is answered with the price now and leaves nothing', async () => {
     const r = await twoOrders(false);
     expect(r.a).toMatchObject({ status: 'fulfilled', value: { state: 'charged', credit: money(1_000n, 'USD'), price: money(0n, 'USD') } });
-    expect(r.b).toMatchObject({ status: 'rejected', reason: { code: 'LIMIT_EXCEEDED' } });
+    expect(r.b).toMatchObject({ status: 'rejected', reason: { code: 'QUOTE_EXPIRED', extra: { price: '1000', currency: 'USD' } } });
     expect(r.written).toMatchObject([{ key: `${r.tag}-first`, credit: '1000', state: 'charged' }]);
     expect(await usedKey(r.membership)).toBe('5');
     expect(await consumptionKeys(r.membership)).toEqual([`addon:${r.written[0]!.id}`]);

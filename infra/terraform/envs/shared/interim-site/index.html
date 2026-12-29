@@ -4,33 +4,133 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="robots" content="noindex">
-<title>ZuZ — coming soon</title>
+<meta name="description" content="ZuZ is a money and everyday-services app for Americans living in Israel, from ZuZ LLC.">
+<title>ZuZ — money and services for Americans in Israel</title>
 <style>
-  :root { --bg: #f7f7f5; --fg: #16181d; --muted: #5a6070; --accent: #1a56db; }
+  :root { --bg: #f7f7f5; --card: #ffffff; --fg: #16181d; --muted: #5a6070; --accent: #1a56db; --line: #e3e4e8; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #101216; --fg: #f1f2f4; --muted: #a3a9b8; --accent: #7aa2ff; }
+    :root { --bg: #101216; --card: #181b21; --fg: #f1f2f4; --muted: #a3a9b8; --accent: #7aa2ff; --line: #2a2e36; }
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html { scroll-behavior: smooth; }
   body {
-    display: flex; align-items: center; justify-content: center; padding: 2rem;
-    background: var(--bg); color: var(--fg);
+    margin: 0; background: var(--bg); color: var(--fg);
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    line-height: 1.5; text-align: center;
+    line-height: 1.6;
   }
-  main { max-width: 32rem; }
-  h1 { margin: 0 0 .5rem; font-size: clamp(2rem, 8vw, 3rem); letter-spacing: -.02em; }
-  h1 span { color: var(--accent); }
-  p { margin: .5rem 0; font-size: 1.125rem; color: var(--muted); }
-  .he { margin-top: 1.5rem; }
+  a { color: var(--accent); }
+  .wrap { max-width: 60rem; margin: 0 auto; padding: 0 1.5rem; }
+  header { border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; justify-content: space-between; height: 4rem; }
+  .logo { font-weight: 800; font-size: 1.5rem; letter-spacing: -.02em; color: var(--accent); text-decoration: none; }
+  nav a { margin-left: 1.25rem; color: var(--muted); text-decoration: none; font-size: .95rem; }
+  nav a:hover { color: var(--fg); }
+  .hero { padding: 4.5rem 0 3rem; }
+  .hero h1 { margin: 0 0 1rem; font-size: clamp(2rem, 6vw, 3.25rem); line-height: 1.15; letter-spacing: -.02em; }
+  .hero p { margin: 0; max-width: 40rem; font-size: 1.2rem; color: var(--muted); }
+  .badge { display: inline-block; margin-bottom: 1.25rem; padding: .25rem .75rem; border: 1px solid var(--line); border-radius: 999px; font-size: .85rem; color: var(--muted); }
+  section { padding: 2.5rem 0; }
+  h2 { margin: 0 0 1.25rem; font-size: 1.6rem; letter-spacing: -.01em; }
+  .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1.25rem 1.35rem; }
+  .card h3 { margin: 0 0 .4rem; font-size: 1.1rem; }
+  .card p { margin: 0; color: var(--muted); }
+  ol.steps { margin: 0; padding-left: 1.25rem; color: var(--muted); }
+  ol.steps li { margin: .4rem 0; }
+  .he { direction: rtl; text-align: right; }
+  dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1.25rem; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+  footer { border-top: 1px solid var(--line); margin-top: 2rem; padding: 2rem 0; color: var(--muted); font-size: .9rem; }
+  footer p { margin: .3rem 0; }
 </style>
 </head>
 <body>
-<main>
-  <h1><span>ZuZ</span> — coming soon</h1>
-  <p>Money and services for Americans living in Israel.</p>
-  <p class="he" dir="rtl" lang="he">בקרוב: כסף ושירותים לאמריקאים החיים בישראל.</p>
+<header>
+  <div class="wrap">
+    <a class="logo" href="#top">ZuZ</a>
+    <nav>
+      <a href="#what">What we do</a>
+      <a href="#how">How it works</a>
+      <a href="#company">Company</a>
+      <a href="#contact">Contact</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <span class="badge">Launching in 2027 · iOS and Android</span>
+    <h1>Money and everyday services for Americans living in Israel.</h1>
+    <p>About half a million Americans live in Israel, with family, income and obligations on both sides of the ocean. ZuZ brings the things they need into one app: US dollar and shekel money, sending money to Israel, and the everyday services that come with living between two countries.</p>
+  </div>
+
+  <section id="what">
+    <div class="wrap">
+      <h2>What we do</h2>
+      <div class="grid">
+        <div class="card"><h3>Dollars and shekels</h3><p>One place to see and use your US dollar and Israeli shekel money, built for people whose lives run on both currencies.</p></div>
+        <div class="card"><h3>Send money to Israel</h3><p>Move money from the US to Israel for students, yeshiva and seminary programs, family and everyday needs, with clear fees shown up front.</p></div>
+        <div class="card"><h3>Support for students</h3><p>Parents in the US and institutions in Israel can fund a student's spending account and see that support arrive.</p></div>
+        <div class="card"><h3>Payment card</h3><p>A debit card for spending in Israel and abroad, managed from the app.</p></div>
+        <div class="card"><h3>Travel essentials</h3><p>Mobile data plans (eSIM) and travel insurance for trips abroad and for family visiting Israel.</p></div>
+        <div class="card"><h3>Help in English and Hebrew</h3><p>The app and our support team work in both languages.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <ol class="steps">
+        <li>Download the ZuZ app and create your account.</li>
+        <li>Verify your identity, as financial regulations require.</li>
+        <li>Add money, send it to Israel, and use the services you need, all in one place.</li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="he" class="he" lang="he">
+    <div class="wrap">
+      <h2>כסף ושירותים לאמריקאים החיים בישראל</h2>
+      <p>ZuZ מרכזת באפליקציה אחת כסף בדולרים ובשקלים, העברת כספים מארצות הברית לישראל, ושירותים יומיומיים למי שחי בין שתי המדינות. השקה צפויה ב-2027.</p>
+    </div>
+  </section>
+
+  <section id="company">
+    <div class="wrap">
+      <h2>Company</h2>
+      <p>ZuZ is built by ZuZ LLC, an Arizona limited liability company. ZuZ is a technology company, not a bank. Accounts, cards and money movement are provided through regulated banking and payments partners, who will be named in the app and in our terms at launch.</p>
+      <div class="card" style="margin-top:1rem">
+        <dl>
+          <dt>Legal name</dt><dd>ZuZ LLC</dd>
+          <dt>Address</dt><dd>14614 N Kierland Blvd, Suite 320, Scottsdale, AZ 85254, United States</dd>
+          <dt>D-U-N-S</dt><dd>150195102</dd>
+          <dt>Website</dt><dd><a href="https://zuzime.com">zuzime.com</a></dd>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <section id="contact">
+    <div class="wrap">
+      <h2>Contact</h2>
+      <div class="card">
+        <dl>
+          <dt>Email</dt><dd><a href="mailto:support@zuzime.com">support@zuzime.com</a></dd>
+          <dt>Phone</dt><dd><a href="tel:+17868716711">+1 (786) 871-6711</a></dd>
+          <dt>Mail</dt><dd>ZuZ LLC, 14614 N Kierland Blvd, Suite 320, Scottsdale, AZ 85254</dd>
+        </dl>
+      </div>
+    </div>
+  </section>
 </main>
+
+<footer>
+  <div class="wrap">
+    <p>© 2026 ZuZ LLC. All rights reserved.</p>
+    <p>ZuZ is a technology company, not a bank.</p>
+  </div>
+</footer>
 </body>
 </html>

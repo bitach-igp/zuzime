@@ -16,6 +16,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { perDiemHome } from '../wallet/per-diem-home.ts';
 import { clientIp } from '../client-ip.ts';
 import type { HttpRequest } from '../http.ts';
 import { InstitutionUsBanking } from './us-banking.ts';
@@ -397,9 +398,9 @@ describe('the bank is asked with nothing held (T-2177, TST-INS-022)', () => {
     expect(await outcome(linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001'))).toBe('IDEMPOTENCY_CONFLICT');
     await age(inst, 15);
     expect(await linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001')).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    // The entity was held before the process stopped: the next try goes on with it (T-2236).
     const answers = await Promise.all(made.mock.results.map((r) => r.value as Promise<{ entityRef: string }>));
-    expect(answers).toHaveLength(2);
-    expect(answers[1]).toEqual(answers[0]);
+    expect(answers).toHaveLength(1);
     expect(await refs(inst)).toEqual([{ external_id: answers[0]!.entityRef }]);
     expect(await rows(inst)).toEqual([{ status: 'pending', holder: 'institution' }]);
     made.mockRestore();
@@ -536,6 +537,294 @@ describe('the bank is asked with nothing held (T-2177, TST-INS-022)', () => {
     expect([await rows(theirs), await refs(theirs)]).toEqual([[], []]);
     made.mockRestore();
     form.mockRestore();
+  });
+
+  /** A first link whose entity is made and whose form then fails; answers the entity. */
+  async function formFails(inst: string, legalName: string, key: string): Promise<string> {
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const form = vi.spyOn(sim(host), 'startApplication').mockImplementationOnce(() => Promise.reject(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down')));
+    expect(await outcome(linkAs(inst, ownBody(legalName), key))).toBe('PROVIDER_UNAVAILABLE');
+    const { entityRef } = await (made.mock.results[0]!.value as Promise<{ entityRef: string }>);
+    made.mockRestore();
+    form.mockRestore();
+    return entityRef;
+  }
+  const renamed = { holder: 'institution', usEntity: { legalName: 'Renamed Friends', ein: '66-7777777' } };
+
+  it('a retry after the form failed makes no second entity, whatever name and EIN it gives: the form of the first opens and it is linked (T-2236)', async () => {
+    for (const [i, retry] of [renamed, { holder: 'institution' }].entries()) {
+      const [inst, other] = [await school(), await school()];
+      const entity = await formFails(inst, `First Name Friends ${i}`, 'one-entity-0001');
+      const made = vi.spyOn(sim(host), 'createEntity');
+      const form = vi.spyOn(sim(host), 'startApplication');
+      // What is held for one institution is not another's: it gets its own.
+      expect(await linkAs(other, ownBody(`Neighbour Friends ${i}`), 'one-entity-0001')).toMatchObject({ status: 'pending' });
+      expect((await refs(other))[0]!.external_id).not.toBe(entity);
+      made.mockClear();
+      form.mockClear();
+      expect(await linkAs(inst, retry, 'one-entity-0002')).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+      expect(made).not.toHaveBeenCalled();
+      expect(form.mock.calls.map((c) => c[0].entityRef)).toEqual([entity]);
+      expect(await refs(inst)).toEqual([{ external_id: entity }]);
+      expect(await rows(inst)).toEqual([{ status: 'pending', holder: 'institution' }]);
+      made.mockRestore();
+      form.mockRestore();
+    }
+  });
+
+  it('two such retries at once make no second entity and link the first (T-2236)', async () => {
+    const inst = await school();
+    const entity = await formFails(inst, 'Twice Retried Friends', 'two-retries-0001');
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const answers = await Promise.all([linkAs(inst, renamed, 'two-retries-0002'), linkAs(inst, ownBody('Third Name Friends'), 'two-retries-0003')].map(outcome));
+    expect(answers).toContain('linked');
+    for (const a of answers) expect(['linked', 'IDEMPOTENCY_CONFLICT']).toContain(a);
+    expect(made).not.toHaveBeenCalled();
+    expect(await refs(inst)).toEqual([{ external_id: entity }]);
+    expect(await rows(inst)).toHaveLength(1);
+    made.mockRestore();
+  });
+
+  it('an entity held for an institution and linked to another is refused; a retry goes on only with one that is its own (T-2236)', async () => {
+    const [theirs, mine] = [await school(), await school()];
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('institution_us_banking', $1, 'simulator', 'ent_linked_elsewhere')`, [theirs]);
+    const made = vi.spyOn(sim(host), 'createEntity').mockResolvedValueOnce({ entityRef: 'ent_linked_elsewhere' });
+    const form = vi.spyOn(sim(host), 'startApplication');
+    expect(await outcome(linkAs(mine, ownBody('Elsewhere Friends'), 'elsewhere-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+    // The bank hands back the same one: refused again.
+    made.mockResolvedValueOnce({ entityRef: 'ent_linked_elsewhere' });
+    expect(await outcome(linkAs(mine, renamed, 'elsewhere-0002'))).toBe('IDEMPOTENCY_CONFLICT');
+    expect(form).not.toHaveBeenCalled();
+    expect([await rows(mine), await refs(mine)]).toEqual([[], []]);
+    // An entity of its own links.
+    expect(await linkAs(mine, renamed, 'elsewhere-0003')).toMatchObject({ status: 'pending' });
+    expect((await refs(mine))[0]!.external_id).not.toBe('ent_linked_elsewhere');
+    made.mockRestore();
+    form.mockRestore();
+  });
+
+  it('an entity held at another provider is not asked of the bound one (T-2236)', async () => {
+    const inst = await school();
+    await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('us_banking_entity', $1, 1000, 'held', 'elsewhere:ent_of_another_provider')`, [inst]);
+    const made = vi.spyOn(sim(host), 'createEntity');
+    expect(await linkAs(inst, ownBody('Another Provider Friends'), 'other-provider-0001')).toMatchObject({ status: 'pending' });
+    expect(made).toHaveBeenCalledTimes(1);
+    made.mockRestore();
+  });
+});
+
+describe('an existing account as one institution\'s US account, outside production (T-2257, TST-INS-022)', () => {
+  const SBX = uuidv7(NOW);
+  let sbx: App;
+  let named = '';
+  const ACTOR = uuidv7(NOW);
+  const OWN = { holder: 'institution' };
+  const APPROVED = { status: 'approved', holder: 'institution', sharesPlatformAccount: false };
+
+  async function school(id = uuidv7(NOW)): Promise<string> {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Sandbox School', 'IL')`, [id]);
+    return id;
+  }
+  /** An entity of its own at the bank, decided unless `decided` is false. */
+  async function atBank(decided = true): Promise<string> {
+    const { entityRef } = await sim(host).createEntity({ holder: 'institution', institutionId: uuidv7(NOW), legalName: 'Existing Friends', ein: '12-3456789', idempotencyKey: `existing-${uuidv7(NOW)}` });
+    if (decided) sim(host).decide(entityRef);
+    return entityRef;
+  }
+  async function admin(app: App, who: string, phone: string, inst: string): Promise<void> {
+    await person(app, who, phone, ['member', 'org_admin']);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [people[who]!.partyId, inst]);
+  }
+  const svc = (inst: string, account: string) =>
+    new InstitutionUsBanking({ db, flags: new StaticFlags(undefined, { [FLAG]: true }), audit: main.services.audit, kyb: main.services.kybGate, registry: host.registry, platformEntityRef: () => undefined, sandboxLink: { institutionId: inst, accountHolderId: account } });
+  const linkAs = (s: InstitutionUsBanking, inst: string, body: unknown, key: string, ip?: string) => s.link(inst, ACTOR, body, key, ip, NOW);
+  const outcome = (p: Promise<unknown>) => p.then(() => 'linked', (e: { code?: string }) => e.code);
+  const banked = async (inst: string) => ({
+    events: await rows(inst),
+    refs: await refs(inst),
+    keys: (await db.query('select key from org.us_banking_key where key like $1 order by key', [`link:${inst}:%`])).rows,
+    markers: (await db.query('select kind, seq, claim from ops.workflow_marker where subject_id = $1 order by kind, seq', [inst])).rows,
+  });
+  const NOTHING = { events: [], refs: [], keys: [], markers: [] };
+  const audited = async (inst: string) => (await db.query<{ reason: string; payload: Record<string, unknown> }>(`select reason, payload from audit.entry where subject = $1 and action = 'institution.us_banking.link' order by seq`, [inst])).rows;
+  const opening = () => [vi.spyOn(sim(host), 'createEntity'), vi.spyOn(sim(host), 'createSubAccount'), vi.spyOn(sim(host), 'startApplication')];
+
+  beforeAll(async () => {
+    await school(SBX);
+    named = await atBank();
+    sim(host).post(named, 'credit', { minor: 250_000n, currency: 'USD' }, 'Wire in');
+    sbx = createApp({ db, market: 'IL', issuer: 'https://api.zuz.example', clock: () => NOW, registry: host.registry, signingKey: await generateSigningKey(), flags: new StaticFlags(undefined, { [FLAG]: true }), usBankingSandboxLink: { institutionId: SBX, accountHolderId: named } });
+    await admin(sbx, 'sbxAdmin', '+972501240041', SBX);
+  }, 60_000);
+
+  it('the named institution links it with no US entity, address, new entity or form; it is approved and read, and is a per-diem home', async () => {
+    const calls = opening();
+    const first = await link('sbxAdmin', SBX, OWN, 'sbx-link-0001', { ip: false });
+    expect(first).toMatchObject({ status: 201 });
+    expect(first.body).toEqual(APPROVED);
+    for (const c of calls) expect(c).not.toHaveBeenCalled();
+    expect(await refs(SBX)).toEqual([{ external_id: named }]);
+    expect(await rows(SBX)).toEqual([{ status: 'approved', holder: 'institution' }]);
+    const [entry] = await audited(SBX);
+    expect(entry).toMatchObject({ reason: 'US banking: institution, an existing account attached', payload: { institutionId: SBX, holder: 'institution', status: 'approved', existingAccount: true } });
+    expect(JSON.stringify(entry)).not.toContain(named);
+
+    expect(await status('sbxAdmin', SBX)).toMatchObject({ status: 200, body: { ...APPROVED, moneyOpen: false, last4: '4821', balance: { minor: '250000', currency: 'USD' } } });
+    const home = () => perDiemHome({ banking: sbx.services.usBanking, kyb: sbx.services.kybGate, provider: 'simulator' })(SBX);
+    expect(await home()).toBeUndefined();
+    await db.query(`insert into org.kyb_decision (id, institution_id, status, risk, decided_by, decided_at) values ($1, $2, 'approved', 'low', $3, $4)`, [uuidv7(NOW), SBX, uuidv7(NOW), NOW]);
+    expect(await home()).toBe(`h:${named}`);
+    for (const c of calls) c.mockRestore();
+  });
+
+  it('a later pending reading leaves an attached account approved; a rejection is still recorded', async () => {
+    const inst = await school();
+    const account = await atBank();
+    const s = svc(inst, account);
+    await linkAs(s, inst, OWN, 'attached-then-pending');
+    await s.onProviderApplication(account, 'pending', NOW);
+    expect((await rows(inst)).map((r) => r.status)).toEqual(['approved']);
+    expect(await s.read(inst, NOW)).toMatchObject({ status: 'approved', holder: 'institution' });
+    await s.onProviderApplication(account, 'rejected', NOW);
+    expect((await rows(inst)).map((r) => r.status)).toEqual(['approved', 'rejected']);
+  });
+
+  it('a repeat of the request answers the same and writes nothing more to the link', async () => {
+    const before = await banked(SBX);
+    const read = vi.spyOn(sim(host), 'account');
+    const replay = await link('sbxAdmin', SBX, OWN, 'sbx-link-0001', { ip: false });
+    expect(replay).toMatchObject({ status: 201 });
+    expect(replay.body).toEqual(APPROVED);
+    expect(await banked(SBX)).toEqual(before);
+    expect(read).not.toHaveBeenCalled();
+    expect((await audited(SBX)).map((e) => e.reason)).toEqual(Array(2).fill('US banking: institution, an existing account attached'));
+    read.mockRestore();
+  });
+
+  it('another institution goes the usual way', async () => {
+    const other = await school();
+    await admin(sbx, 'sbxOtherAdmin', '+972501240042', other);
+    expect((await link('sbxOtherAdmin', other, OWN, 'sbx-other-0001')).status).toBe(422);
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const r = await link('sbxOtherAdmin', other, { holder: 'institution', usEntity: OHR_ENTITY }, 'sbx-other-0002');
+    expect(r).toMatchObject({ status: 201, body: { status: 'pending', formUrl: expect.any(String) } });
+    expect(made).toHaveBeenCalledTimes(1);
+    expect((await refs(other))[0]!.external_id).not.toBe(named);
+    made.mockRestore();
+  });
+
+  it('without the setting nothing changes', async () => {
+    const inst = await school();
+    await admin(main, 'noSettingAdmin', '+972501240043', inst);
+    const read = vi.spyOn(sim(host), 'account');
+    expect((await link('noSettingAdmin', inst, OWN, 'no-setting-0001', { ip: false })).status).toBe(422);
+    expect(read).not.toHaveBeenCalled();
+    expect([await rows(inst), await refs(inst)]).toEqual([[], []]);
+    read.mockRestore();
+  });
+
+  it('an account the bank does not answer for as open and its own writes nothing; once it does, the same key links', async () => {
+    const { entityRef: pooledPlatform } = await sim(host).createEntity({ holder: 'platform', institutionId: uuidv7(NOW), legalName: 'holder_platform_pooled Sandbox Pay, LLC', ein: '98-7654321', idempotencyKey: `platform-${uuidv7(NOW)}` });
+    sim(host).decide(pooledPlatform);
+    const pooledUnit = (await sim(host).createSubAccount({ entityRef: pooledPlatform, institutionId: uuidv7(NOW), idempotencyKey: `pooled-${uuidv7(NOW)}` })).subAccountRef;
+    const undecided = await atBank(false);
+    const cases = [
+      ['ent_unknown_to_the_bank', 'PROVIDER_UNAVAILABLE'],
+      [undecided, 'VALIDATION_FAILED'],
+      [pooledUnit, 'VALIDATION_FAILED'],
+    ] as const;
+    for (const [account, code] of cases) {
+      const inst = await school();
+      expect(await outcome(linkAs(svc(inst, account), inst, OWN, 'unread-0001'))).toBe(code);
+      expect(await banked(inst)).toEqual(NOTHING);
+      expect(await audited(inst)).toEqual([]);
+    }
+    const inst = await school();
+    const late = await atBank(false);
+    expect(await outcome(linkAs(svc(inst, late), inst, OWN, 'unread-0002'))).toBe('VALIDATION_FAILED');
+    sim(host).decide(late);
+    expect(await linkAs(svc(inst, late), inst, OWN, 'unread-0002')).toEqual(APPROVED);
+  });
+
+  it('an account another institution holds is refused with nothing written', async () => {
+    const linkedElsewhere = await atBank();
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('institution_us_banking', $1, 'simulator', $2)`, [await school(), linkedElsewhere]);
+    const heldElsewhere = await atBank();
+    await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('us_banking_entity', $1, 1, 'held', $2)`, [await school(), `simulator:${heldElsewhere}`]);
+    for (const account of [linkedElsewhere, heldElsewhere]) {
+      const inst = await school();
+      expect(await outcome(linkAs(svc(inst, account), inst, OWN, 'taken-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+      expect(await banked(inst)).toEqual(NOTHING);
+      expect(await audited(inst)).toEqual([]);
+    }
+  });
+
+  it('the account is one institution\'s once linked: another handed it meanwhile is refused', async () => {
+    const inst = await school();
+    const account = await atBank();
+    await linkAs(svc(inst, account), inst, OWN, 'mine-0001');
+    const other = await school();
+    expect(await outcome(linkAs(svc(other, account), other, OWN, 'mine-0002'))).toBe('IDEMPOTENCY_CONFLICT');
+    expect(await banked(other)).toEqual(NOTHING);
+  });
+
+  it('an account another institution takes hold of while the bank is being read is not linked here', async () => {
+    const [inst, other] = [await school(), await school()];
+    const account = await atBank();
+    const real = sim(host).account.bind(sim(host));
+    const read = vi.spyOn(sim(host), 'account').mockImplementationOnce(async (ref) => {
+      const answer = await real(ref);
+      // Held after the account was read and before this link holds it.
+      vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+        vi.mocked(db.transaction).mockRestore();
+        await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('us_banking_entity', $1, 1, 'held', $2)`, [other, `simulator:${account}`]);
+        return db.transaction(fn);
+      });
+      return answer;
+    });
+    expect(await outcome(linkAs(svc(inst, account), inst, OWN, 'taken-late-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+    expect([await rows(inst), await refs(inst)]).toEqual([[], []]);
+    read.mockRestore();
+  });
+
+  it('an institution that already has an account linked is left as it is', async () => {
+    const inst = await school();
+    await linkAs(main.services.usBanking, inst, { holder: 'institution', usEntity: OHR_ENTITY }, 'already-0001', IP);
+    const before = await refs(inst);
+    const read = vi.spyOn(sim(host), 'account');
+    const account = await atBank();
+    const again = await linkAs(svc(inst, account), inst, OWN, 'already-0002', IP);
+    expect(again).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    expect(read).not.toHaveBeenCalled();
+    expect(await refs(inst)).toEqual(before);
+    expect(await rows(inst)).toHaveLength(1);
+    expect((await audited(inst)).at(-1)!.reason).toBe('US banking: institution');
+    read.mockRestore();
+  });
+
+  it('an institution linked while the bank was being read behaves as any linked one', async () => {
+    const inst = await school();
+    const account = await atBank();
+    const real = sim(host).account.bind(sim(host));
+    const read = vi.spyOn(sim(host), 'account').mockImplementationOnce(async (ref) => {
+      const answer = await real(ref);
+      await linkAs(main.services.usBanking, inst, { holder: 'institution', usEntity: OHR_ENTITY }, 'meanwhile-0001', IP);
+      return answer;
+    });
+    expect(await linkAs(svc(inst, account), inst, OWN, 'meanwhile-0002', IP)).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    expect((await refs(inst))[0]!.external_id).not.toBe(account);
+    expect((await audited(inst)).at(-1)!.reason).toBe('US banking: institution');
+    read.mockRestore();
+  });
+
+  it('a platform link of the named institution is the usual sub-account', async () => {
+    const inst = await school();
+    const account = await atBank();
+    const read = vi.spyOn(sim(host), 'account');
+    expect(await outcome(linkAs(svc(inst, account), inst, { holder: 'platform' }, 'as-platform-0001'))).toBe('VALIDATION_FAILED');
+    expect(read).not.toHaveBeenCalled();
+    expect([await rows(inst), await refs(inst)]).toEqual([[], []]);
+    read.mockRestore();
   });
 });
 

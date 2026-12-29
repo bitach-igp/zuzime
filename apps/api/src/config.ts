@@ -76,8 +76,25 @@ const perDiemTestEnrolments = z.string().transform((raw, ctx): readonly string[]
   return z.NEVER;
 });
 
+const SANDBOX_LINK = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([A-Za-z0-9_-]{1,64})$/;
+
+/** T-2257: `<institution id>:<account holder id at the bank>`. The message never quotes the value. */
+const usBankingSandboxLink = z.string().transform((raw, ctx): { institutionId: string; accountHolderId: string } => {
+  const m = SANDBOX_LINK.exec(raw);
+  if (m) return { institutionId: m[1]!, accountHolderId: m[2]! };
+  ctx.addIssue({ code: 'custom', message: 'must be <lower-case institution uuid>:<account holder id of 1 to 64 letters, digits, _ or ->' });
+  return z.NEVER;
+});
+
 /** A bare lower-case host name (T-1453): no scheme, path, port, wildcard or credentials. */
 const REDIRECT_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const hostList = () =>
+  z.string().transform((raw, ctx): string[] => {
+    const hosts = raw.split(',');
+    if (hosts.every((h) => REDIRECT_HOST.test(h))) return hosts;
+    ctx.addIssue({ code: 'custom', message: 'must be a comma list of bare lower-case hosts: no scheme, path or wildcard, and no empty entry' });
+    return z.NEVER;
+  });
 
 /** A 32-byte key, standard base64. Decoding is strict: Node's base64 decoder skips junk, so re-encode and compare. */
 const key32 = () =>
@@ -575,15 +592,11 @@ const shared = {
   CROWDED_ACH_HOLD_DAYS: z.string().regex(/^[0-9]+$/, 'must be a whole number').transform(Number).pipe(z.number().int('must be a whole number').min(1, 'must be from 1 to 10').max(10, 'must be from 1 to 10')).optional(),
   /** T-1460: how long a hosted payment page lives, in minutes (15 to 10080). Optional and not in FUNDING_CROWDED_KEYS: unset means no `expiresAt`, so nothing expires. */
   CROWDED_PAGE_TTL_MINUTES: z.string().regex(/^[0-9]+$/, 'must be a whole number').transform(Number).pipe(z.number().int('must be a whole number').min(15, 'must be from 15 to 10080').max(10080, 'must be from 15 to 10080')).optional(),
-  CROWDED_REDIRECT_HOSTS: z
-    .string()
-    .transform((raw, ctx): string[] => {
-      const hosts = raw.split(',');
-      if (hosts.every((h) => REDIRECT_HOST.test(h))) return hosts;
-      ctx.addIssue({ code: 'custom', message: 'must be a comma list of bare lower-case hosts: no scheme, path or wildcard, and no empty entry' });
-      return z.NEVER;
-    })
-    .optional(),
+  CROWDED_REDIRECT_HOSTS: hostList().optional(),
+  /** T-2083: the vendor hosts whose payment page our own page (`/pay/{token}`) may frame. Optional and not in FUNDING_CROWDED_KEYS: unset, the vendor's page is opened in full. */
+  CROWDED_EMBED_HOSTS: hostList().optional(),
+  /** T-2096: our web origin, on a host of CROWDED_REDIRECT_HOSTS, whose /payment/done and /payment/not-completed end a hosted payment. Optional and not in FUNDING_CROWDED_KEYS: unset, nobody is sent there. */
+  PAYMENT_RETURN_ORIGIN: webOrigin().optional(),
   STRIPE_API_KEY: secret().refine((k) => /^(sk|rk)_test_\S+$/.test(k.reveal()), 'must be a Stripe test-mode key (sk_test_ or rk_test_); live keys wait for the production guard (T-0043)').optional(),
   /** The endpoint signing secret and, during a rotation, the previous one, comma-separated. Both Stripe ports verify with it. */
   STRIPE_WEBHOOK_SECRET: secretPair().optional(),
@@ -754,7 +767,10 @@ export const STAFF_MAIL_TEMPLATES = ['zuz_staff.sign_in_failures', 'zuz_staff.su
  * T-2174: the notice templates a provider's map may leave out, each beside the flag that is off while no process can send it (`{ template: flag }`).
  * A closed list: a name is left out here and nowhere else. `config.test.ts` fails for a name the copy no longer has and for a flag that is not off.
  */
-export const TEMPLATES_LEFT_OUT: Readonly<Record<string, string>> = {};
+export const TEMPLATES_LEFT_OUT: Readonly<Record<string, string>> = {
+  'account.per_diem_opened': 'notify.memberMail',
+  'wallet.load.receipt': 'notify.memberMail',
+};
 
 /** The names of the copy that a provider's map has to hold and does not. The one-time code has its own rule, beside the leg that sends it. */
 export const absentTemplates = (names: readonly string[], map: object, leftOut = TEMPLATES_LEFT_OUT): string[] =>
@@ -844,8 +860,12 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
     if (hmac !== undefined && [c['CROWDED_MEMBER_HMAC_KEY'], c.PII_DATA_KEY, c.PII_INDEX_KEY].some((o) => (o as Secret | undefined)?.reveal() === hmac)) {
       ctx.addIssue({ code: 'custom', path: ['CROWDED_FUNDING_HMAC_KEY'], message: 'must differ from CROWDED_MEMBER_HMAC_KEY, PII_DATA_KEY and PII_INDEX_KEY' });
     }
+    const own = (c['CROWDED_REDIRECT_HOSTS'] ?? []) as readonly string[];
+    if (((c['CROWDED_EMBED_HOSTS'] ?? []) as readonly string[]).some((h) => own.includes(h))) ctx.addIssue({ code: 'custom', path: ['CROWDED_EMBED_HOSTS'], message: 'must name none of CROWDED_REDIRECT_HOSTS (a framed page of ours would not be sandboxed)' });
+    const back = c['PAYMENT_RETURN_ORIGIN'] as string | undefined;
+    if (back !== undefined && c['CROWDED_REDIRECT_HOSTS'] !== undefined && !(URL.canParse(back) && own.includes(new URL(back).host))) ctx.addIssue({ code: 'custom', path: ['PAYMENT_RETURN_ORIGIN'], message: 'must be on a host of CROWDED_REDIRECT_HOSTS' });
   } else {
-    for (const k of FUNDING_ONLY_KEYS) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
+    for (const k of [...FUNDING_ONLY_KEYS, 'CROWDED_EMBED_HOSTS', 'PAYMENT_RETURN_ORIGIN']) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
   }
   // auth.social.enabled is both or neither (REQ-AUTH-004). The issue sits on a key that IS present, because loadConfig reports an absent
   // key by name only and drops its message.
@@ -950,6 +970,8 @@ export const apiConfigSchema = defineConfig({
     .string()
     .regex(/^sha-[0-9a-f]{12}$/, 'must be a release tag: sha- and 12 lowercase hex characters')
     .optional(),
+  /** T-2257: outside production, the one institution whose US account is an existing account at the bank. Unset or empty: none. Refused in production or with a live binding (`load`). */
+  US_BANKING_SANDBOX_LINK: usBankingSandboxLink.optional(),
 }).superRefine(processRules);
 export const workerConfigSchema = defineConfig(shared).superRefine(processRules);
 
@@ -977,21 +999,22 @@ const missingProviderKeys = (env: Record<string, string | undefined>): string[] 
   return missing;
 };
 
-/**
- * T-1902: production and a live bank binding take no test enrolments. Read from the raw env, because `loadConfig` drops an empty string and
- * the key is refused even when present and empty.
- */
-const testEnrolmentProblems = (env: Record<string, string | undefined>): string[] => {
-  if (env['PERDIEM_TEST_ENROLMENTS'] === undefined) return [];
-  return [
-    ...(env['APP_ENV'] === 'prod' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when APP_ENV=prod'] : []),
-    ...(env['CROWDED_BINDING'] === 'live' ? ['PERDIEM_TEST_ENROLMENTS: must not be set when CROWDED_BINDING=live'] : []),
-  ];
-};
+/** The test settings of a sandbox: per-diem test enrolments (T-1902) and the existing US account of one institution (T-2257). */
+const SANDBOX_ONLY_KEYS = ['PERDIEM_TEST_ENROLMENTS', 'US_BANKING_SANDBOX_LINK'] as const;
 
-/** `loadConfig`, plus the raw-env checks (provider credential sets, test enrolments) reported alongside any other problem rather than behind it. */
+/**
+ * Production and a live bank binding take none of `SANDBOX_ONLY_KEYS`. Read from the raw env, because `loadConfig` drops an empty string and
+ * a key is refused even when present and empty.
+ */
+const sandboxOnlyProblems = (env: Record<string, string | undefined>): string[] =>
+  SANDBOX_ONLY_KEYS.filter((k) => env[k] !== undefined).flatMap((k) => [
+    ...(env['APP_ENV'] === 'prod' ? [`${k}: must not be set when APP_ENV=prod`] : []),
+    ...(env['CROWDED_BINDING'] === 'live' ? [`${k}: must not be set when CROWDED_BINDING=live`] : []),
+  ]);
+
+/** `loadConfig`, plus the raw-env checks (provider credential sets, sandbox-only keys) reported alongside any other problem rather than behind it. */
 const load = <S extends Parameters<typeof loadConfig>[0]>(schema: S, env: Record<string, string | undefined>): Config<S> => {
-  const refused = testEnrolmentProblems(env);
+  const refused = sandboxOnlyProblems(env);
   let config: Config<S>;
   try {
     config = loadConfig(schema, env);

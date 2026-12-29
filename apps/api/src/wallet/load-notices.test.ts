@@ -15,12 +15,14 @@ import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
 import { LOAD_NOTICE_MAX_PAGES, LOAD_NOTICE_MAX_THROWS, LoadNotices, type LoadNoticesDeps } from './load-notices.ts';
 import type { LoadInput } from './loads.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
+import { PER_DIEM_RAIL, RAIL_MARKER } from './per-diem-topup.ts';
 
 const HOUR = 3_600_000;
 const START = Date.parse('2026-11-02T09:00:00Z');
@@ -267,6 +269,59 @@ describe('TST-WAL-003 load notices (T-1782)', () => {
     expect(await sweep(now, build({ db: counted, flags: new StaticFlags() }))).toEqual(counts());
     expect(queries).toBe(0);
     expect(port.keys).toHaveLength(0);
+  });
+});
+
+// T-2091 (REQ-WAL-016): a load on the per-diem rail. Its credit is told by the per-diem notices, so `released` would tell the same money twice.
+describe('TST-WAL-016 load notices of a rail load (T-2091)', () => {
+  /** A rail load by the events per-diem-load.ts applies, with no journal: collected, held (a card one until now), and over its hold when `due`. */
+  async function rail(who: Person, o: { holdMs?: number; due?: boolean; marked?: string } = {}): Promise<Transfer> {
+    const t = await submitted(who);
+    await putMarker(db, { kind: RAIL_MARKER, subjectId: t.id, value: o.marked ?? PER_DIEM_RAIL });
+    const { transfers } = app.services;
+    const held = await transfers.apply(t.id, 'hold', now, { holdReleasesAt: new Date(now.getTime() + (o.holdMs ?? 0)) });
+    return o.due === false ? held : transfers.apply(t.id, 'release_hold', now);
+  }
+  const end = (t: Transfer) => app.services.transfers.apply(t.id, 'settle', now, { reason: 'topped up' });
+  const back = (t: Transfer) => app.services.transfers.apply(t.id, 'fail', now, { failureCode: 'RETURNED' });
+
+  it('a settled one gets no load notice, by card or by bank, and a purse load released beside it still gets its own', async () => {
+    const a = await person();
+    const card = await end(await rail(a));
+    const bank = await end(await rail(a, { holdMs: 72 * HOUR }));
+    expect([card.state, bank.state]).toEqual(['settled', 'settled']);
+    const purse = await load(a);
+    await release(purse);
+    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.released', purse)]);
+    expect(await Promise.all([card, bank].map(marker))).toEqual([undefined, undefined]);
+  });
+
+  it('one that came back gets one notice, in its hold days or while it waited for its top-up', async () => {
+    const a = await person();
+    const b = await person();
+    const inHold = await back(await rail(a, { holdMs: 72 * HOUR, due: false }));
+    const waiting = await back(await rail(b));
+    expect(await sweep()).toEqual(counts({ scanned: 2, sent: 2 }));
+    expect(await sweep()).toEqual(counts());
+    expect(port.sent).toHaveLength(2);
+    expect(messages()).toEqual(expect.arrayContaining([sms(a, 'wallet.load.returned', inHold), sms(b, 'wallet.load.returned', waiting)]));
+  });
+
+  it('one that failed before it was collected gets one notice', async () => {
+    const a = await person();
+    const t = await submitted(a);
+    await putMarker(db, { kind: RAIL_MARKER, subjectId: t.id, value: PER_DIEM_RAIL });
+    await back(t);
+    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  });
+
+  it('only the per-diem rail is left out: a load marked with another one is told of its release', async () => {
+    const a = await person();
+    const t = await end(await rail(a, { marked: 'another' }));
+    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.released', t)]);
   });
 });
 

@@ -4,12 +4,13 @@ import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from './auth/tokens.ts';
 import { createApp, type AppOptions } from './app.ts';
 import { createTestDatabase, type TestDatabase } from './test-db.ts';
+import { testPii } from './test-accounts.ts';
 
 let db: TestDatabase;
 let base: AppOptions;
 beforeAll(async () => {
   db = await createTestDatabase();
-  base = { db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example' } as AppOptions;
+  base = { db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', pii: testPii } as AppOptions;
 }, 120_000);
 afterAll(async () => db.close());
 

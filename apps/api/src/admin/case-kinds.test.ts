@@ -158,7 +158,7 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
   return out;
 }
 
-/** The kinds a later card brings into a queue: none now. */
+/** The kinds a later card brings into a queue. */
 const LATER: readonly string[] = [];
 /** What the scan cannot read, by file and expression, with the kinds it can be. */
 const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {

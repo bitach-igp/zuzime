@@ -36,6 +36,7 @@ locals {
     "per-diem-moves"        = { cycle_s = 300, money = true }
     "p2p-expire-requests"   = { cycle_s = 900, money = false }
     "p2p-expire-invites"    = { cycle_s = 900, money = false }
+    "join-expire-requests"  = { cycle_s = 900, money = false }
     "auto-reload"           = { cycle_s = 900, money = true }
     "agent-expire-intents"  = { cycle_s = 900, money = false }
     "agent-notify-intents"  = { cycle_s = 60, money = false }

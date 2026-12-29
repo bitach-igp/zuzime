@@ -7,6 +7,7 @@
 // T-2008: it clears the push token of every device of the account; a device registers its own again after its sign-in.
 // T-2122 (REQ-CRD-004/005): in the hold no card is unfrozen and no card limit is raised.
 // T-2141 (REQ-CRD-001): nor is a closed virtual card replaced.
+// T-2256 (REQ-CRD-009): nor is a physical card ordered or activated.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
@@ -23,10 +24,10 @@ import type { TokenPair, TokenService } from './tokens.ts';
 export const RECOVERY_HOLD_MS = 24 * 3_600_000;
 
 /** Actions blocked during the hold. Everything else (loads in, freezing or closing a card, lowering its limit, viewing, removing a sign-in method) stays open. */
-export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace';
+export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace' | 'card_physical_order' | 'card_activate';
 export type OpenAction = 'load' | 'card_freeze' | 'view' | 'addon_purchase';
 
-const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace']);
+const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace', 'card_physical_order', 'card_activate']);
 
 export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'>, action: RestrictedAction | OpenAction, now: Date): void {
   if (!RESTRICTED.has(action)) return;
@@ -95,11 +96,11 @@ export class RecoveryService {
    * its commit leaves the account as it was and the otp-session unspent. Notices, the Apple revoke, then tokens, come after the commit; a
    * member whose tokens could not be issued signs in with the new passkey.
    *
-   * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
-   * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
+   * Lock order (docs/ops/lock-order.md holds the shared list): the `identity.otp_session` row, the `identity.user_account` row `for update`,
+   * then that member's passkey and session rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
    * their `identity.social_flow` rows, the new `identity.social_revocation` row of each revoke (a key of its own token only),
-   * the member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
-   * first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
+   * the member's `agent.grant` rows (T-1991) and their pending proposals (T-2172), the member's card-purchase rows of `agent.pending_intent` in
+   * id order (T-2126: the user row first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -124,7 +125,7 @@ export class RecoveryService {
 
       const devices = await tx.listDevices(partyId);
       await tx.removePasskeys(partyId);
-      await this.tokens.revokeAll(partyId, 'otp_recovery', tx);
+      await this.tokens.revokeSessionsOnly(partyId, 'otp_recovery', tx);
 
       // T-1917: ending a link deletes its token, so the token is read first and kept for its revoke with the end (T-2169).
       const sealed = await tx.findFederatedToken(partyId, 'apple');
@@ -141,9 +142,13 @@ export class RecoveryService {
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       // T-2008: the recovering device's own row too. A token is set only under a share of the account row, so none is written after this read.
-      // One that another member of the same install took over since is theirs: it is not cleared, and gets no notice.
+      // One that another member of the same install took over since has left this row: theirs stays, and no notice goes to it.
+      // A value that cannot be read is cleared all the same, and that device gets no notice (T-2242).
       const cleared: { deviceId: string; pushToken: string }[] = [];
-      for (const { deviceId: id, pushToken } of devices) if (pushToken && (await tx.clearPushTokenIf(partyId, id, pushToken))) cleared.push({ deviceId: id, pushToken });
+      for (const { deviceId: id } of devices) {
+        const pushToken = await tx.takePushToken(partyId, id);
+        if (pushToken) cleared.push({ deviceId: id, pushToken });
+      }
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
       return { cleared, appleToken, flowTokens };
     });

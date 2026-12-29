@@ -4,7 +4,7 @@
 import { fromWire, toWire } from '@zuz/domain';
 import type { Money } from '@zuz/domain';
 import { addMs, type Clock, DAY, fixedClock, IdempotencyStore, Sequence } from './base.ts';
-import { BillingError, type BillingCustomer, type BillingEvent, type BillingPort, type PaymentSheet, type Subscription, type WalletButtons } from './billing.ts';
+import { BillingError, type BillingCustomer, type BillingEvent, type BillingPort, type PaymentSheet, type Subscription, type SubscriptionsByKey, type WalletButtons } from './billing.ts';
 
 export class BillingSimulator implements BillingPort {
   private readonly customers = new Map<string, BillingCustomer>();
@@ -57,6 +57,13 @@ export class BillingSimulator implements BillingPort {
     this.started.set(idempotencyKey, s);
     this.subs.set(s.subscriptionId, s);
     return s;
+  }
+
+  async subscriptionsByKey(customerId: string, requestKey: string): Promise<SubscriptionsByKey> {
+    if (!this.customers.has(customerId)) throw new BillingError('UNKNOWN_CUSTOMER', customerId);
+    const made = this.started.get(requestKey);
+    // Every subscription made here has its key.
+    return { keyed: made && made.customerId === customerId ? [{ ...this.must(made.subscriptionId) }] : [], unkeyed: [] };
   }
 
   async pause(id: string, key: string): Promise<Subscription> {

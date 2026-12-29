@@ -42,7 +42,7 @@ beforeAll(async () => {
   dan = await signIn('+972501000052', 'iphone-dan');
   await db.query(
     `insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, attributes, cost_minor, price_minor, currency, synced_at) values
-      ($1, 'esim', 'prv-zzz', 'vnd-sku-zzz', 'Israel 5 GB', '{"dataGb": 5}', 1973, 2500, 'USD', now()),
+      ($1, 'esim', 'prv-zzz', 'vnd-sku-zzz', 'Israel 5 GB', '{"dataGb": 5}', 197319731973, 2500, 'USD', now()),
       ($2, 'insurance', 'prv-yyy', 'vnd-sku-yyy', 'Gadget cover', '{}', 373, 499, 'USD', now())`,
     [SKU, COVER],
   );
@@ -81,7 +81,7 @@ async function seed(member: { partyId: string }, o: Seed = {}): Promise<string> 
   const id = uuidv7(at);
   await db.query(
     `insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, quantity, state, cost_minor, price_minor, list_price_minor, credit_minor, currency, fulfilment, failure_code, created_at, updated_at, market)
-     values ($1, $2, $3, $4, $5, $6, 1, $7, 1973, $8, 2500, $9, 'USD', $10, $11, $12, $12, 'IL')`,
+     values ($1, $2, $3, $4, $5, $6, 1, $7, 197319731973, $8, 2500, $9, 'USD', $10, $11, $12, $12, 'IL')`,
     [id, `key-${id}`, member.partyId, o.sku ?? SKU, o.kind ?? 'esim', o.provider ?? 'prv-zzz', o.state ?? 'charged', (o.price ?? 2500n).toString(), (o.credit ?? 0n).toString(), o.fulfilment ? JSON.stringify(o.fulfilment) : null, o.failureCode ?? null, at],
   );
   return id;
@@ -273,7 +273,7 @@ describe('reading own add-on orders (T-1834)', () => {
     const orderIds = [
       await seed(noa, { state: 'failed', failureCode: 'VENDOR_REFUSED_ZZZ' }),
       await seed(noa, { state: 'fulfilling' }),
-      await seed(noa, { state: 'fulfilled', fulfilment: { ...activation, vendorOrderId: 'vnd-order-zzz', cost: '1973', provider: 'prv-zzz' } }),
+      await seed(noa, { state: 'fulfilled', fulfilment: { ...activation, vendorOrderId: 'vnd-order-zzz', cost: '197319731973', provider: 'prv-zzz' } }),
     ];
     for (const [i, id] of orderIds.entries()) {
       await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('addon_order', $1, 'prv-zzz', $2)`, [id, `vnd-ref-zzz-${i}`]);
@@ -282,7 +282,7 @@ describe('reading own add-on orders (T-1834)', () => {
     const bodies = [await page(), ...(await Promise.all(orderIds.map(async (id) => (await get(`/addon-orders/${id}`)).body)))];
     expect((bodies[0] as Page).items).toHaveLength(3);
     const whole = JSON.stringify(bodies);
-    for (const hidden of ['1973', 'prv-zzz', 'vnd-sku-zzz', 'vnd-order-zzz', 'vnd-ref-zzz', 'attempt-zzz', 'VENDOR_REFUSED_ZZZ', 'key-', noa.partyId]) expect(whole).not.toContain(hidden);
+    for (const hidden of ['197319731973', 'prv-zzz', 'vnd-sku-zzz', 'vnd-order-zzz', 'vnd-ref-zzz', 'attempt-zzz', 'VENDOR_REFUSED_ZZZ', 'key-', noa.partyId]) expect(whole).not.toContain(hidden);
     expect(whole).not.toMatch(/"(cost|margin|provider|failureCode|vendorOrderId|idempotencyKey|memberPartyId|listPrice|quantity|market)/i);
   });
 

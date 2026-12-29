@@ -5,7 +5,7 @@
 // Idempotency: Stripe's Idempotency-Key header plus a local IdempotencyStore (same key, same result).
 // Vendor ids only leave this adapter as `customerId` / `subscriptionId` for ops.external_ref.
 import { money, type Currency, type Money } from '@zuz/domain';
-import { BillingError, type BillingCustomer, type BillingEvent, type BillingPort, type Clock, IdempotencyStore, type PaymentSheet, type Subscription, type SubscriptionStatus, type WalletButtons } from '@zuz/ports';
+import { BillingError, type BillingCustomer, type BillingEvent, type BillingPort, type Clock, IdempotencyStore, type PaymentSheet, type Subscription, type SubscriptionsByKey, type SubscriptionStatus, type WalletButtons } from '@zuz/ports';
 import { isRecord, str } from '../json.ts';
 import { int, isoToUnix, StripeApiError, StripeClient, StripeTransportError, unixToIso } from './client.ts';
 import { DEFAULT_TOLERANCE_SECONDS, headerValue, STRIPE_SIGNATURE_HEADER, verifyStripeSignature } from './signature.ts';
@@ -92,7 +92,7 @@ export class StripeBillingAdapter implements BillingPort {
               items: [{ price_data: { currency: input.price.currency.toLowerCase(), product, unit_amount: input.price.minor, recurring: { interval: 'month' } } }],
               cancel_at: termEndsAt,
               payment_behavior: 'error_if_incomplete',
-              metadata: { planCode: input.planCode, termMonths: String(input.termMonths), termEndsAt: termEndsAt.toString() },
+              metadata: { planCode: input.planCode, termMonths: String(input.termMonths), termEndsAt: termEndsAt.toString(), requestKey: idempotencyKey },
             },
             idempotencyKey,
           ),
@@ -100,6 +100,40 @@ export class StripeBillingAdapter implements BillingPort {
       );
       return mapSubscription(s);
     })) as Subscription;
+  }
+
+  async subscriptionsByKey(customerId: string, requestKey: string): Promise<SubscriptionsByKey> {
+    const found: SubscriptionsByKey = { keyed: [], unkeyed: [] };
+    let after: string | undefined;
+    for (;;) {
+      // `status: all`: without it Stripe leaves the cancelled ones out.
+      const page = await this.call(
+        () => this.client.get('/v1/subscriptions', { customer: customerId, status: 'all', limit: 100n, ...(after ? { starting_after: after } : {}) }),
+        // T-2259: UNKNOWN_CUSTOMER says the customer holds nothing, so only Stripe naming the customer as missing on the first page is
+        // one. A bare 404, or something missing on a later page (the cursor), is a list that was not read.
+        { missing: (e) => (!after && e.code === 'resource_missing' && (e.param ?? 'customer') === 'customer' ? new BillingError('UNKNOWN_CUSTOMER', customerId) : undefined) },
+      );
+      if (!Array.isArray(page['data']) || typeof page['has_more'] !== 'boolean') throw unexpected('subscription list shape');
+      let last: string | undefined;
+      for (const row of page['data'] as unknown[]) {
+        if (!isRecord(row)) throw unexpected('subscription row');
+        last = str(row['id']);
+        // Nobody paid an `incomplete` one within Stripe's 23 hours: it never starts.
+        const expired = str(row['status']) === 'incomplete_expired';
+        const key = isRecord(row['metadata']) ? str(row['metadata']['requestKey']) : undefined;
+        if (key === requestKey) {
+          const mapped = mapSubscription(row);
+          found.keyed.push(expired ? { ...mapped, status: 'cancelled' } : mapped);
+        } else if (!key && !expired && str(row['status']) !== 'canceled') {
+          // Only its id is read: one made by hand need not have what a subscription of ours has.
+          if (!last) throw unexpected('subscription without id');
+          found.unkeyed.push(last);
+        }
+      }
+      if (!page['has_more']) return found;
+      if (!last) throw unexpected('has_more without rows');
+      after = last;
+    }
   }
 
   async pause(subscriptionId: string, idempotencyKey: string): Promise<Subscription> {
@@ -196,7 +230,7 @@ export class StripeBillingAdapter implements BillingPort {
   }
 
   /** Runs one vendor call and maps vendor failures to BillingError. Never retries. `refused` names a request the vendor would not run (400, 402). */
-  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => BillingError; refused?: (why: string) => BillingError } = {}): Promise<Record<string, unknown>> {
+  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: (e: StripeApiError) => BillingError | undefined; refused?: (why: string) => BillingError } = {}): Promise<Record<string, unknown>> {
     try {
       return await fn();
     } catch (e) {
@@ -204,7 +238,8 @@ export class StripeBillingAdapter implements BillingPort {
       if (e instanceof StripeTransportError) throw new BillingError('PROVIDER_UNAVAILABLE', e.message);
       if (e instanceof StripeApiError) {
         if (e.isOutage || NO_ANSWER.has(e.status)) throw new BillingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
-        if (e.isMissing && map.missing) throw map.missing();
+        const missing = e.isMissing ? map.missing?.(e) : undefined;
+        if (missing) throw missing;
         if (e.type === 'card_error') throw new BillingError('CARD_DECLINED', e.declineCode ?? e.code ?? 'card_declined');
         if (e.type === 'idempotency_error') throw new BillingError('INVALID_STATE', 'Idempotency key reused with different parameters');
         const why = `Stripe refused the request (${e.code ?? e.type})`;
