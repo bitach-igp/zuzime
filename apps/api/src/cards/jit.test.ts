@@ -1307,6 +1307,7 @@ describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-0
     expect(await used(who)).toEqual({ [NOVEMBER]: 1_800n });
   });
 
+  // The release at a later date takes every hold the tests above left open, so this test's time grows with them (T-2272).
   it('a release and a claim in later months move the month the hold was counted in', async () => {
     const who = await spender();
     const authId = await spend(who, 600n, day('2026-11-28'));
@@ -1315,7 +1316,7 @@ describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-0
     expect(await used(who)).toEqual({ [NOVEMBER]: 0n, '2026-12-01': 50n });
     await clear(authId, 650n, day('2027-01-03'));
     expect(await used(who)).toEqual({ [NOVEMBER]: 650n, '2026-12-01': 50n });
-  });
+  }, 30_000);
 
   it('a hold that was never counted changes nothing when released, corrected or claimed late', async () => {
     const who = await spender('uncapped');
