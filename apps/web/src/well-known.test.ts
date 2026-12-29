@@ -72,9 +72,9 @@ describe('the domain-association files come from the one ids module (T-0048)', (
 describe('build configuration (T-0048)', () => {
   const ok = { appIds: REAL_LOOKING, supportEmail: 'help@example.test' };
 
-  it('a local build passes with the placeholders in place', () => {
+  it('a local build passes with a placeholder in place, and the support address is the company mailbox (T-2274)', () => {
     expect(loadBuildConfig({ WEB_ENV: 'local', LEGAL_API_URL: 'http://127.0.0.1:1/v1' }).webEnv).toBe('local');
-    expect(SUPPORT_EMAIL).toContain('PLACEHOLDER');
+    expect(SUPPORT_EMAIL).toBe('support@zuzime.com');
   });
 
   it('a production build refuses the placeholders, naming the keys and no values', () => {
@@ -86,15 +86,16 @@ describe('build configuration (T-0048)', () => {
       const text = (e as SiteConfigError).problems.join('\n');
       expect(text).toContain('appleTeamId');
       for (const field of ['iosBundleId', 'androidPackage', 'androidCertSha256']) expect(text).not.toContain(field);
-      expect(text).toContain('SUPPORT_EMAIL');
+      expect(text).not.toContain('SUPPORT_EMAIL');
+      expect(text).not.toContain('JOIN_APP_URL');
       expect(text).not.toContain('T0058_APPLE_TEAM_ID');
     }
   });
 
-  it('the join link of the request-link page (T-1109) is a placeholder until the store page exists, and a non-local build refuses it', () => {
-    expect(JOIN_APP_URL).toContain('PLACEHOLDER');
+  it('the join link of the request-link page (T-1109) is the company site until a store page exists (T-2274), and a placeholder is refused', () => {
+    expect(JOIN_APP_URL).toBe('https://zuzime.com/');
     const env = { WEB_ENV: 'staging', LEGAL_API_URL: 'https://x.test/v1' };
-    expect(() => loadBuildConfig(env, { ...ok, joinUrl: JOIN_APP_URL })).toThrow(/JOIN_APP_URL/);
+    expect(() => loadBuildConfig(env, { ...ok, joinUrl: 'https://PLACEHOLDER-link.invalid/' })).toThrow(/JOIN_APP_URL/);
     expect(() => loadBuildConfig(env, { ...ok, joinUrl: 'http://store.example.test/app' })).toThrow(/JOIN_APP_URL/);
     expect(loadBuildConfig(env, { ...ok, joinUrl: 'https://store.example.test/app' }).webEnv).toBe('staging');
   });
