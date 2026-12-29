@@ -251,3 +251,9 @@ GET /admin/cases added the new `closure_refund_by_hand` enum value to the `items
 GET /admin/cases/{id} added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
+
+# T-2088 (REQ-WAL-016, REQ-ADM-004): a per-diem top-up that needs a person joins the ops queue, so OpsCaseKind gains `per_diem_topup_stuck`. OpsCase is read only by the admin console, which names the kind.
+GET /admin/cases added the new `per_diem_topup_stuck` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`

@@ -32,6 +32,7 @@ import { PAYMENT_CONFLICT_CASE, LATE_LEG_CASE } from '../institutions/allowance/
 import { US_FEE_CASE } from '../institutions/us-collections.ts';
 import { US_FUNDING_CASE } from '../institutions/us-funding.ts';
 import { OWNER_REJECTED_CASE, OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_BANK_ANSWERED, PERDIEM_OPEN_OUTCOME, PERDIEM_OPEN_REPLAY, PERDIEM_OPEN_UNCONFIRMED_CASE } from '../wallet/member-accounts.ts';
+import { TOPUP_STUCK_CASE } from '../wallet/per-diem-topup.ts';
 import { PER_DIEM_CLOSURE_CASE } from '../wallet/closure.ts';
 import { LOAD_ACCOUNT_CONFLICT_CASE } from '../wallet/load-accounts.ts';
 import { LOAD_CREDIT_REFUSED_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE, LOAD_PAID_TWICE_CASE, LOAD_RETURNED_CASE, LOAD_UNKNOWN_CASE } from '../wallet/load-cases.ts';
@@ -73,6 +74,9 @@ export const OPS_CASE_KINDS = [
   ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE,
   // T-2132: a closure refund the provider cannot make, for finance to pay by hand. No decision is taken while its refund is open.
   BY_HAND_CASE,
+  // T-2088: a per-diem top-up that needs a person. A decision writes the case and its audit row only; the top-up reads it back: `resolved` lets a new
+  // attempt follow a refusal, `dismissed` stops every payment that was not yet asked for or not answered.
+  TOPUP_STUCK_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -158,7 +162,7 @@ const money = (v: unknown): string => {
 };
 /** The words the load cases' payloads use for a stage and for a load's, a refund's or the provider's state (T-1765); any other word is not echoed. */
 const LOAD_WORDS: ReadonlySet<string> = new Set([
-  'after_release', 'before_journal', 'after_credit', 'awaiting_vendor', 'refund', 'before_refusal', 'after_refusal',
+  'after_release', 'before_journal', 'after_topup', 'after_credit', 'awaiting_vendor', 'refund', 'before_refusal', 'after_refusal',
   'created', 'submitted', 'pending', 'pending_hold', 'settled', 'failed', 'reversed', 'cancelled', 'none',
   'requires_action', 'processing', 'on_hold', 'succeeded',
 ]);
@@ -231,6 +235,8 @@ function summaryOf(r: Row): string {
         return ['payment after the page expired', amountText(p['amount']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
       case LOAD_PAID_AFTER_FAILURE_CASE:
         return [p['reason'] === 'journal_reversed' ? 'payment on a load with a reversed journal' : 'payment on an ended load', amountText(p['amount']), codeText(p['failureCode']), loadWord(p['vendorStatus']), paymentsText(p['paymentIds']), uuidText(p['transferId'])];
+      case TOPUP_STUCK_CASE:
+        return ['per-diem top-up stuck', amountText(p['amount']), countOf(p['attempt']) ? `attempt ${countOf(p['attempt'])}` : '', spaced(codeText(p['why'])), named('load', uuidText(p['loadId']))];
       case CLOSED_CASE:
         return ['load for a closed member', loadWord(p['stage']), uuidText(p['transferId'])];
       case CLOSED_REFUND_FAILED_CASE:

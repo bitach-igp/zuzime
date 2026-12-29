@@ -158,8 +158,8 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
   return out;
 }
 
-/** The kinds a later card brings into a queue: none now. */
-const LATER: readonly string[] = ['per_diem_topup_stuck']; // a queue for it is T-2088
+/** The kinds a later card brings into a queue. */
+const LATER: readonly string[] = [];
 /** What the scan cannot read, by file and expression, with the kinds it can be. */
 const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {
   // A finding of the monitoring rules: `CaseKind` of monitoring/rules.ts.

@@ -5,7 +5,10 @@
 // then everything else is read under them and the write-once `topup_send` marker of `n` is stored with the amount and a digest of the home. A
 // failure of the load takes the same row lock and reads `mayHaveToppedUp`, so either it comes first and nothing is ever sent, or it sees the attempt.
 // Once the marker is stored the attempt may have reached the bank: every later run resumes it from the marker under the same key, whatever the flags,
-// the load's state or the member's account say now. So the leg gets no `admit`: a refusal there would call an unanswered payment unsent.
+// the load's state or the member's account say now. Only a `dismissed` case stops it (T-2088): the leg's `admit` reads the case `for share` in the
+// transaction of the bank call and throws, so once a dismissal of a case that was there when the call began is stored, no call is under way and none
+// follows. It throws and never answers false:
+// that would fail the leg, and call an unanswered payment unsent. A payment the bank already has is still read to its end, which asks for nothing.
 //
 // An attempt gets a successor only when its transfer is `failed`, which PerDiemLeg writes only on the bank's own rejection; one that is pending or
 // unanswered never does. `INSUFFICIENT_FUNDS` starts the next one by itself, up to MAX_ATTEMPTS; every other rejection waits for its case to be
@@ -15,7 +18,6 @@ import { DomainError, type Money } from '@zuz/domain';
 import { isMemberAccountPort, type MemberAccountPort, type MoveRejection } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
-import type { CaseKind } from '../ops/cases.ts';
 import { refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
@@ -223,6 +225,11 @@ class TopUp {
           if (homeTag(refs.fromRef) !== a.home) throw new CannotSend('home_changed');
           return refs;
         },
+        admit: async (tx) => {
+          const c = (await tx.query<{ status: string }>('select status from ops.case where dedupe_key = $1 for share', [topUpCaseKey(this.load.id)])).rows[0];
+          if (c?.status === 'dismissed') throw new CannotSend('dismissed');
+          return true;
+        },
         refine: (reason) => this.confirmed(reason),
         stuck: async (why, ids) => {
           told = await this.openStuck(why, a.n, ids[0]);
@@ -277,8 +284,7 @@ class TopUp {
     const c = (await tx.query<{ status: string }>('select status from ops.case where dedupe_key = $1 for update', [dedupeKey])).rows[0];
     if (c?.status === 'dismissed') return outcome;
     await reopenableCase(tx, {
-      // T-2088 lists the kind in the ops queue; until then it is not a `CaseKind`.
-      kind: TOPUP_STUCK_CASE as string as CaseKind, dedupeKey, severity: 'high', now: this.now,
+      kind: TOPUP_STUCK_CASE, dedupeKey, severity: 'high', now: this.now,
       payload: { loadId: this.load.id, ...(transferId ? { transferId } : {}), attempt, amount: { minor: this.net.minor.toString(), currency: this.net.currency }, why },
     });
     return outcome;

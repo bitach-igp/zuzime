@@ -221,6 +221,40 @@ describe('topUpPerDiem (T-2086, TST-WAL-016)', () => {
     expect(seen.sent).toBeGreaterThan(15);
   }, 60_000);
 
+  it('U9: once the case is `dismissed` no payment is asked for, by a new attempt or by a resume; one the bank already has is read to its end (T-2088)', async () => {
+    const dismiss = (w: World) => db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'per_diem_topup_stuck', $2, 'high', 'dismissed', '{}', $3) on conflict (dedupe_key) do update set status = 'dismissed'`, [uuidv7(), topUpCaseKey(w.load.id), NOW]);
+    // No answer, paid at the bank or not: before the decision the same key is asked again, after it nobody is.
+    for (const [outage, got] of [['before', 0n], ['after', 2_400n]] as const) {
+      const w = await world();
+      bank.outage = outage;
+      await run(w);
+      bank.outage = 'before';
+      await run(w, { at: later(24 * HOUR) });
+      expect([calls(w), (await caseOf(w))!.status]).toEqual([[1, 1], 'open']);
+      await decide(w, 'dismissed');
+      for (const at of [NOW, later(48 * HOUR)]) expect([(await run(w, { at })).status, calls(w), await credited(w)], outage).toEqual(['stuck', [1, 1], got]);
+      expect([await caseOf(w), await mayHaveToppedUp(db, w.load.id)]).toMatchObject([{ status: 'dismissed', payload: { why: 'provider_unavailable' } }, true]);
+    }
+    const slow = await world();
+    bank.pendingPayment(topUpKey(slow.load.id, 1));
+    await run(slow);
+    await dismiss(slow);
+    expect([(await run(slow)).status, calls(slow), await credited(slow)]).toEqual(['settled', [1], 2_400n]);
+
+    // Stopped at any step and then dismissed: the rerun asks for no payment.
+    const ends = new Set<string>();
+    for (let k = 1, stopped = true; stopped; k++) {
+      const w = await world();
+      stopped = await run(w, { db: crashing(k) }).then(() => false, (e: unknown) => { if (!(e instanceof Crash)) throw e; return true; });
+      await dismiss(w);
+      const before = [calls(w), await credited(w)];
+      const { status } = await run(w);
+      expect([calls(w), await credited(w)], `step ${k}`).toEqual(before);
+      ends.add(`${status}, ${before[0]!.toString() ? 'asked' : 'not asked'}`);
+    }
+    expect([...ends].sort()).toEqual(['settled, asked', 'stuck, asked', 'stuck, not asked']);
+  }, 60_000);
+
   it('U7: a home or a binding that is not the one of the send turn pays nothing and opens the case', async () => {
     for (const [reason, change] of [['home_changed', (w: World) => homes.set(w.institution, 'h:another')], ['missing_ref', (w: World) => homes.delete(w.institution)], ['missing_binding', () => undefined]] as const) {
       const w = await world();
