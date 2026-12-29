@@ -455,7 +455,7 @@ function buildServices(o: AppOptions) {
   // The processor's token lifecycle events and clearings land on /hooks/card-issuing and are applied at
   // receipt; the worker's token-events job sweeps anything left pending within its cycle (REQ-CRD-007).
   // A clearing settles its authorisation's hold (T-0410).
-  const settlement = new CardSettlementService(o.db, ledger, accounts);
+  const settlement = new CardSettlementService(o.db, ledger, accounts, entitlements);
   const cardEvents = cardIssuingProcessor({ provisioning, settlement, disputes: new CardDisputeService(o.db) });
   webhooks.bind(TOKEN_EVENT_PROVIDER, { verifier: ProvisioningService.verifier(o.registry.bindingFor('card-issuing', o.market)?.mode), process: (e) => cardEvents(e, clock.now()).then(() => undefined) });
   // The KYC provider's decisions arrive on /hooks/kyc; the port verifies and parses, the service applies,
@@ -684,7 +684,7 @@ export function createApp(o: AppOptions): App {
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
     ...fxConversionEndHandlers(new FxConversionEnds(o.db, s.approvals, s.audit, o.market)),
-    ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
+    ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit, s.entitlements)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
     ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),

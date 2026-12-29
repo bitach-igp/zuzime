@@ -19,10 +19,14 @@
 // reversal are one transaction: when the wallet is short the approval is not recorded either, so the request stays open. Its row is locked
 // first, then the `wallet:{id}` locks of the wallets taken from, then the locks above in their order.
 // Finance lists every correction with its state (T-1808).
+// The plan's monthly card allowance follows a card hold's money (T-2261), in the reversal's transaction: correcting the hold takes it off the
+// counter, correcting its release counts it again, and putting that release back takes it off again.
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { AuditService } from '../audit/service.ts';
-import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
+import { EntitlementService } from '../billing/entitlements.ts';
+import { PlanService } from '../billing/plans.ts';
+import { CLEARING_JOURNAL_KIND, correctionReturnKey, lockHold, RELEASE_JOURNAL_KIND, releaseReturnKey } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { inForce, reserveKey, reserveOf, settlementOf } from '../fx/service.ts';
@@ -161,6 +165,18 @@ async function holdRule(db: SqlClient, root: FirstJournal): Promise<Rule | undef
   };
 }
 
+/** What the correction of `journalId` does to the plan's card counter, on the reversal's transaction; undefined when nothing. */
+function counterStep(entitlements: EntitlementService, root: FirstJournal, journalId: string): ((tx: SqlClient, reversalId: string) => Promise<void>) | undefined {
+  if (root.kind === 'auth_hold' && root.depth === 0) return (tx) => entitlements.giveBack(root.key, correctionReturnKey(root.key), tx);
+  if (root.kind !== RELEASE_JOURNAL_KIND) return undefined;
+  const hold = root.key.slice(0, -':end'.length);
+  const putBackReturnKey = (id: string) => `${releaseReturnKey(hold)}:${id}`;
+  // A correction at an odd depth puts the release back in force.
+  if (root.depth % 2 === 1) return (tx, reversalId) => entitlements.giveBack(hold, putBackReturnKey(reversalId), tx);
+  const gaveBack = root.depth === 0 ? releaseReturnKey(hold) : putBackReturnKey(journalId);
+  return (tx, reversalId) => entitlements.countAgain(hold, [gaveBack], `${hold}:again:${reversalId}`, tx);
+}
+
 export interface LedgerCorrection {
   id: string;
   journalId: string;
@@ -216,11 +232,13 @@ export class LedgerCorrections {
   private readonly approvals: ApprovalService;
   private readonly ledger: PostgresLedger;
   private readonly audit: AuditService;
-  constructor(db: Database, approvals: ApprovalService, ledger: PostgresLedger, audit: AuditService) {
+  private readonly entitlements: EntitlementService;
+  constructor(db: Database, approvals: ApprovalService, ledger: PostgresLedger, audit: AuditService, entitlements: EntitlementService = new EntitlementService(db, new PlanService(db))) {
     this.db = db;
     this.approvals = approvals;
     this.ledger = ledger;
     this.audit = audit;
+    this.entitlements = entitlements;
   }
 
   /** Finance proposes the reversal of one journal. Idempotent per key: a replay returns the same request. */
@@ -327,11 +345,15 @@ export class LedgerCorrections {
     // request approved with no reversal. A second execution that waited for a lock finds the first reversal, or is refused by a rule that reads
     // what the first one posted: either way there is one reversal.
     const rules = (await rulesFor(db, journalId)) ?? [];
+    const root = await standsOn(db, journalId);
+    const count = root && counterStep(this.entitlements, root, journalId);
     const guard = async (tx: SqlClient): Promise<void> => {
       for (const rule of rules) await rule.lock(tx);
       for (const rule of rules) await rule.require(tx);
     };
     const entry = async (tx: SqlClient, reversalJournalId: string): Promise<void> => {
+      // Ahead of the audit entry: the audit chain's lock stays the last one taken.
+      await count?.(tx, reversalJournalId);
       await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy } }, now, inTx(tx));
     };
     await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry, walletsMustHold: true, ...(within ? { within } : {}) });
