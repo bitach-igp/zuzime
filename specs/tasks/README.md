@@ -1554,3 +1554,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2259](T-2259.md) | BIL | A request for a customer the billing provider does not know ends, and its case is not dismissed (after T-2162; reviewer-money) | REQ-BIL-002, REQ-ADM-005 | BUILT 2026-12-29 (#1704). |
 | [T-2140](T-2140.md) | INS | The funder and recipient invite flags name the approval their messages need (reviewer-money) | REQ-INS-002, REQ-NOT-001 | BUILT 2026-12-29 (#1699). |
 | [T-2263](T-2263.md) | TEST | The add-on order test looks for a cost that a random id does not contain (reviewer) | REQ-MKT-001 | BUILT 2026-12-29 (#1707). |
+| [T-2264](T-2264.md) | API | A declined card authorisation leaves no hold (reviewer-money) | REQ-CRD-003 | READY 2026-12-29 (build-ready). |

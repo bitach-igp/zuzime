@@ -344,6 +344,20 @@ describe('PostgresLedger last step of the posting transaction (T-2113)', () => {
     expect(await count('journal')).toBe(before.journals + 1);
     expect((await ledger.reverse(j.id, 'last-throw-1:reverse')).reversesId).toBe(j.id);
   });
+
+  it('postNoOverdraft takes the same last step: a throw writes no journal and moves no balance, and a replayed key does not run it (T-2264)', async () => {
+    const held = -(await ledger.balance(acct['wallet:noa']!, 'USD'));
+    await ledger.post(move('last-nod-load', held - 3n)); // the wallet holds exactly what is posted below
+    const before = await both();
+    const failure = new Error('the last step failed');
+    await expect(ledger.postNoOverdraft(move('last-nod-1', 3n), undefined, async () => { throw failure; })).rejects.toBe(failure);
+    expect((await db.query('select 1 from ledger.journal where idempotency_key = $1', ['last-nod-1'])).rowCount).toBe(0);
+    expect(await both()).toEqual(before);
+    const seen: Seen[] = [];
+    const j = await ledger.postNoOverdraft(move('last-nod-1', 3n), undefined, looking(seen));
+    expect((await ledger.postNoOverdraft(move('last-nod-1', 3n), undefined, looking(seen))).id).toBe(j.id);
+    expect(seen).toHaveLength(1);
+  });
 });
 
 describe('PostgresLedger.reverse() while the wallets hold the amount (T-2150)', () => {
