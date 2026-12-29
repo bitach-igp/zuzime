@@ -110,10 +110,10 @@ export class PostgresLedger {
    * comes after the idempotency replay (a replayed key answers its first journal whatever the wallet holds now) and after the lock,
    * so two requests for one wallet are serialised and exactly one of two full-balance debits succeeds. Locks are taken in account-id
    * order, so journals touching the same wallets cannot deadlock. `extraGuard` runs under the same locks, before anything is
-   * written (a limit that must hold across parallel requests). A caller must not hold the lock across a vendor call: the
-   * transaction is only the check and the writes.
+   * written (a limit that must hold across parallel requests). `last` is the last step of `post` (T-2264): what it locks is taken after
+   * the balance rows. A caller must not hold the lock across a vendor call: the transaction is only the check and the writes.
    */
-  async postNoOverdraft(input: JournalInput, extraGuard?: (tx: SqlClient) => Promise<void>): Promise<PostedJournal> {
+  async postNoOverdraft(input: JournalInput, extraGuard?: (tx: SqlClient) => Promise<void>, last?: LastStep): Promise<PostedJournal> {
     const debited = debitedBy(input.postings);
     return this.write(input, async (tx) => {
       await lockWallets(tx, debited);
@@ -134,7 +134,7 @@ export class PostgresLedger {
       }
       if (extraGuard) await extraGuard(tx);
       return true;
-    });
+    }, last);
   }
 
   /**

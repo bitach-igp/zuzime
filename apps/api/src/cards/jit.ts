@@ -2,7 +2,9 @@
 // Order of checks, cheapest refusal first: the card and its status, the controls (channel, MCC,
 // country, agent mode), the daily and monthly limits, the purse balance, the plan's card entitlement,
 // a velocity rule; then one hold journal wallet → pending keyed by the authorisation id. Anything that
-// throws or runs past the budget declines TIMEOUT: a decline is cheap to reverse, an approval is not.
+// throws or runs past the budget declines TIMEOUT: a decline is cheap to reverse, an approval is not. A declined authorisation leaves no
+// hold (T-2264): the plan's allowance is counted, an agent approval claimed again and the budget looked at as the last step of the hold's
+// posting transaction.
 // Signature verification and the wire shapes belong to the port; PAN never appears here.
 // Which purse pays (T-0409, ADR-007, ADR-014 decision 10): the shekel purse first for a merchant in Israel,
 // the authorisation's own currency elsewhere; when that purse is short, the other one pays, converted at the
@@ -85,6 +87,12 @@ interface CardRow {
   controls: WireControls;
 }
 
+/** Shared by the budget and the hold's posting, whichever comes first: once `expired` no hold is posted, once `posting` the budget no longer answers. */
+interface Turn {
+  expired: boolean;
+  posting: boolean;
+}
+
 const decline = (reason: Extract<JitDecision, { approve: false }>['reason']): JitDecision => ({ approve: false, reason });
 
 export class JitService {
@@ -117,15 +125,19 @@ export class JitService {
     const started = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failed = false;
+    const turn: Turn = { expired: false, posting: false };
     const budget = new Promise<JitOutcome>((resolve) => {
       timer = setTimeout(() => {
+        // The hold has passed its last step and only commits: the answer is what the commit does.
+        if (turn.posting) return;
+        turn.expired = true;
         failed = true;
         resolve({ decision: decline('TIMEOUT'), elapsedMs: performance.now() - started });
       }, this.budgetMs);
     });
     let outcome: JitOutcome;
     try {
-      outcome = await Promise.race([this.evaluate(req, now, started), budget]);
+      outcome = await Promise.race([this.evaluate(req, now, started, turn), budget]);
     } catch {
       failed = true;
       outcome = { decision: decline('TIMEOUT'), elapsedMs: performance.now() - started };
@@ -137,7 +149,7 @@ export class JitService {
     return outcome;
   }
 
-  private async evaluate(req: JitAuthorizationRequest, now: Date, started: number): Promise<JitOutcome> {
+  private async evaluate(req: JitAuthorizationRequest, now: Date, started: number, turn: Turn): Promise<JitOutcome> {
     const done = (decision: JitDecision, journalId?: string): JitOutcome => ({ decision, ...(journalId ? { journalId } : {}), elapsedMs: performance.now() - started });
     if (req.amount.minor <= 0n) return done(decline('LIMIT_EXCEEDED'));
 
@@ -251,15 +263,30 @@ export class JitService {
               }
             : {}),
         },
+      }, undefined, async (tx) => {
+        // The allowance counter's row is locked after the balance rows, the order of every other writer of it (release, late claim, correction).
+        // A refusal is thrown on, so the journal, the balances and the consumption row roll back together.
+        if (active && capped) await this.d.entitlements.consume(active, CARD_SPEND_ENTITLEMENT, req.amount.minor, holdKey(req.authId), now, tx);
+        // Claimed again, on this transaction: another attempt of this authorisation may have given the approval back since it was spent above.
+        // The intent's row stays locked until the commit, so a release waits and then sees the hold.
+        if (approvalToSpend && !(await this.d.intents.consumeAgentPurchase(approvalToSpend, req.authId, tx))) throw new DomainError('AGENT_NOT_ALLOWED', 'The approval is no longer free');
+        // Last, with only the commit left: a decision already answered TIMEOUT posts no hold.
+        if (turn.expired) throw new Error('The decision budget ran out before the hold was posted');
+        turn.posting = true;
       });
     } catch (e) {
+      // Past the last step a failure does not say whether the commit took: the hold's key does. A read that fails too is thrown on, so the
+      // answer is TIMEOUT and the approval stays claimed.
+      if (turn.posting) {
+        const posted = await this.d.db.query<{ id: string }>('select id::text as id from ledger.journal where idempotency_key = $1', [holdKey(req.authId)]);
+        if (posted.rows[0]) return done({ approve: true, holdAmount: req.amount }, posted.rows[0].id);
+      }
       // The hold did not happen: the approval goes back, so the member's yes is not burned by a refusal.
       // Best effort: a failure to give it back must not hide why the hold failed (the same authorisation finds its approval again on a retry).
       if (approvalToSpend) await this.d.intents.releaseAgentPurchase(approvalToSpend, req.authId).catch(() => undefined);
-      if (e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS') return done(decline('INSUFFICIENT_FUNDS'));
+      if (e instanceof DomainError && (e.code === 'INSUFFICIENT_FUNDS' || e.code === 'LIMIT_EXCEEDED' || e.code === 'AGENT_NOT_ALLOWED')) return done(decline(e.code));
       throw e;
     }
-    if (active && capped) await this.d.entitlements.consume(active, CARD_SPEND_ENTITLEMENT, req.amount.minor, holdKey(req.authId), now);
     return done({ approve: true, holdAmount: req.amount }, journal.id);
   }
 

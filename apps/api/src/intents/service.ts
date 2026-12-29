@@ -30,6 +30,7 @@ import type { Database, SqlClient } from '../db.ts';
 import { clientHost } from '../mcp/cimd.ts';
 import type { HttpRequest, Principal } from '../http.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
+import { holdKey } from '../cards/jit.ts';
 import type { StepUpService } from '../auth/step-up.ts';
 import { requireStepUp } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -333,10 +334,11 @@ export class IntentService {
   /**
    * Spends an approval for one authorisation, in one conditional update: of two racing authorisations exactly one gets true. The same
    * authorisation asking again gets true (it already holds the approval); a second authorisation needs a new approval. The update reads the
-   * status too: one that is no longer approved (an account recovery ends it) is not taken.
+   * status too: one that is no longer approved (an account recovery ends it) is not taken. With `db`, the hold's posting transaction, the
+   * row stays locked until that commits (T-2264).
    */
-  async consumeAgentPurchase(intentId: string, authId: string): Promise<boolean> {
-    const r = await this.db.query(
+  async consumeAgentPurchase(intentId: string, authId: string, db: SqlClient = this.db): Promise<boolean> {
+    const r = await db.query(
       `update agent.pending_intent set payload = payload || jsonb_build_object('consumedAuthId', $2::text)
         where id = $1 and status = 'approved' and (payload->>'consumedAuthId' is null or payload->>'consumedAuthId' = $2)`,
       [intentId, authId],
@@ -346,10 +348,18 @@ export class IntentService {
 
   /**
    * Gives the approval back when the hold it was spent for was refused: only the authorisation that spent it can. One that an account
-   * recovery found spent stays with that authorisation.
+   * recovery found spent stays with that authorisation, and so does one whose authorisation has its hold posted (T-2264).
    */
   async releaseAgentPurchase(intentId: string, authId: string): Promise<void> {
-    await this.db.query(`update agent.pending_intent set payload = payload - 'consumedAuthId' where id = $1 and payload->>'consumedAuthId' = $2 and payload->>'keptAtRecovery' is null`, [intentId, authId]);
+    await this.db.transaction(async (tx) => {
+      // The row first, then the hold in a statement of its own: a posting that holds the row has committed by the time this reads.
+      await tx.query('select 1 from agent.pending_intent where id = $1 for update', [intentId]);
+      await tx.query(
+        `update agent.pending_intent set payload = payload - 'consumedAuthId' where id = $1 and payload->>'consumedAuthId' = $2 and payload->>'keptAtRecovery' is null
+          and not exists (select 1 from ledger.journal where idempotency_key = $3)`,
+        [intentId, authId, holdKey(authId)],
+      );
+    });
   }
 
   /**
