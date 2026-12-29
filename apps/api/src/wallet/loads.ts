@@ -30,6 +30,9 @@
 // the load's row (`noteSend`), and the sweep looks the load up by its key (`findUnlinked`): found, it is linked and goes on; not there, and the last
 // request long enough ago, it fails under the same lock. So a request and that decision never cross, and an ended load is never sent.
 //
+// A hosted load on the per-diem rail (T-2087, REQ-WAL-016) posts none of these journals: `settle`, `hold`, `release` and `fail` hand it to
+// per-diem-load.ts as their first step. `begin` chooses the rail once, with the `load_rail` marker.
+//
 // `runLoad` is the deterministic workflow body, pure over `LoadActivities`, so the scheduler (ADR-002) runs
 // it and tests drive it without a vendor; `LoadService` is both the activities and the HTTP-facing entry. The vendor's
 // client secret leaves in the response and is never stored or logged. A hosted load (T-1430) carries the payer's consent from the body and
@@ -59,6 +62,8 @@ import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCr
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { CANNOT_LOAD } from './load-permission.ts';
 import { claimQuote, destination, legs, loadedByQuote, parse, price, quoteSpentBy } from './load-pricing.ts';
+import { PerDiemLoads, RAIL_RECHECK_MS, type PerDiemRailBinding } from './per-diem-load.ts';
+import { perDiemRailSql } from './per-diem-topup.ts';
 import {
   ACH_FLAG, applyVendorState, FUNDING_PROVIDER, HELD_RECHECK_MS, HOLD_JOURNAL_KIND, INSTITUTION_DEPOSIT_JOURNAL_KIND, LOAD_JOURNAL_KIND, LOAD_METHODS, LoadMoved, PURSE_CURRENCIES, RELEASE_JOURNAL_KIND, runLoad, WALLET_FLAG,
   type LoadActivities, type LoadInput, type LoadRun, type LoadState, type LoadView,
@@ -230,6 +235,8 @@ interface Deps {
   credit?: FundingCreditPort;
   /** The per-diem payer source (T-1450). With it a hosted load is admitted through the payer's enrolment and `fundingAccounts`/`details` are not used. */
   hostedPayer?: HostedPayer;
+  /** The per-diem binding a load on the per-diem rail is topped up through (T-2087). Without it no load is put on that rail. */
+  perDiemRail?: PerDiemRailBinding;
   /** The funding binding takes hosted loads only (Crowded): any other method is refused in `begin`, before a transfer exists (T-1450). */
   hostedOnly?: boolean;
   /** Our own payment page (T-2083). With it, a page that can be framed is answered as an address of ours; without it, or for any other page, the vendor's is. */
@@ -241,8 +248,10 @@ export class LoadService implements LoadActivities {
   private reads = 0;
   private credits = 0;
   private refusals = 0;
+  private readonly perDiem: PerDiemLoads;
   constructor(d: Deps) {
     this.d = d;
+    this.perDiem = new PerDiemLoads(d, d.perDiemRail, this);
   }
 
   /** What the closed-load refund poll (T-1352) posts and reads with: the same ledger, accounts, transfers and funding provider this service uses. */
@@ -353,6 +362,8 @@ export class LoadService implements LoadActivities {
     if (!found && this.d.hostedOnly && input.method !== 'hosted') throw new DomainError('VALIDATION_FAILED', 'This funding method is not supported');
     // No new load for a closed member or payer, whoever creates it (auto-reload included); a replay of an existing load is settlement's to refuse (T-1351).
     if (!found && (await this.closedParty(input))) throw new DomainError('FORBIDDEN', CANNOT_LOAD);
+    const onPerDiem = await this.perDiem.wanted(input);
+    if (!found && onPerDiem) this.perDiem.assertTakes(input);
     const kind = input.kind ?? 'load';
     const t = found ?? (await this.create(input, kind, workflowId, now));
     // The order is fixed (T-1421), on the transfer held, found or created (a lost create race hands back the winner's): the kind, then the
@@ -363,6 +374,8 @@ export class LoadService implements LoadActivities {
     // First writer wins; a transfer with no marker (made before T-1421, or whose run stopped after the create) takes the next request's family.
     const family = methodFamily(input.method);
     if (!(await putMarker(this.d.db, { kind: FAMILY_MARKER, subjectId: t.id, value: family })) && (await getMarker(this.d.db, FAMILY_MARKER, t.id)) !== family) throw KEY_REUSED();
+    // The rail before the enrolment (T-2087): a run that stops between the two is admitted again and finds the rail it chose.
+    if (onPerDiem) await this.perDiem.choose(t);
     // Last, after every check above, so a refused request pins nothing; first writer wins and a later value is ignored. Before `submit`: no pull without the pin.
     if (input.hostedEnrolment) await putMarker(this.d.db, { kind: ENROLMENT_MARKER, subjectId: t.id, value: input.hostedEnrolment });
     // A request that names an enrolment goes on only with the one pinned (T-1780), read back after the write: of two requests at once, the one whose pin lost stops here.
@@ -476,6 +489,7 @@ export class LoadService implements LoadActivities {
   }
 
   async settle(transfer: Transfer, load: VendorLoad, workflowId: string, now: Date): Promise<Transfer> {
+    if (await this.perDiem.owns(transfer)) return this.perDiem.settle(transfer, load, now);
     // A held load, or a release that began and did not finish, settles through the release: its own journal, never a second credit.
     if (transfer.state === 'pending_hold' || transfer.state === 'pending') return this.release(transfer, now);
     // A closed member is refused before the vendor credits anything (T-1351); the journal's guard below catches a closure that commits after this read.
@@ -527,6 +541,7 @@ export class LoadService implements LoadActivities {
   }
 
   async hold(transfer: Transfer, holdUntil: string, now: Date): Promise<Transfer> {
+    if (await this.perDiem.owns(transfer)) return this.perDiem.hold(transfer, holdUntil, now);
     const workflowId = transfer.idempotencyKey;
     // The vendor holds the money (it is `on_hold` at the vendor): a closed member's hold is booked to suspense, not their pending purse (T-1351).
     const closed = await this.closedMember(transfer);
@@ -554,6 +569,7 @@ export class LoadService implements LoadActivities {
   }
 
   async release(transfer: Transfer, now: Date): Promise<Transfer> {
+    if (await this.perDiem.owns(transfer)) return this.perDiem.release(transfer, now);
     // A `pending` load is a release that began (the hold left, its journal is posted) and did not finish: it is finished here.
     if (transfer.state !== 'pending_hold' && transfer.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot release a load that is ${transfer.state}`);
     const workflowId = transfer.idempotencyKey;
@@ -639,6 +655,7 @@ export class LoadService implements LoadActivities {
    * failure back to reverse it. A failure that stops in between leaves its reversals, and the next one finishes the same work.
    */
   async fail(transfer: Transfer, code: string, now: Date): Promise<Transfer> {
+    if (await this.perDiem.owns(transfer)) return this.perDiem.fail(transfer, code, now);
     const workflowId = transfer.idempotencyKey;
     const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
     const held = current.state === 'pending_hold' || current.state === 'pending';
@@ -742,6 +759,8 @@ export class LoadService implements LoadActivities {
     const load: VendorLoad = { ...p.load, amount: fromWire(p.load.amount) };
     const transfer = await this.byVendorLoad(load.loadId);
     if (!transfer) return undefined;
+    // A load on the per-diem rail moves on what the provider says now, not on what a repeated or late event says (T-2087).
+    if (await this.perDiem.owns(transfer)) return this.applyVendorLoad(load.loadId, now);
     return (await this.applyToTransfer(transfer, load, now)).transfer;
   }
 
@@ -959,6 +978,12 @@ export class LoadService implements LoadActivities {
 
   // ---- lookups ----
 
+  /** One `getLoad` of the per-diem rail's release, counted in `vendorReads`. */
+  readVendor(loadId: string): Promise<VendorLoad> {
+    this.reads += 1;
+    return this.d.port.getLoad(loadId);
+  }
+
   async byVendorLoad(loadId: string): Promise<Transfer | undefined> {
     const id = await entityOf(this.d.db, 'transfer', this.d.provider, loadId);
     return id !== undefined ? this.d.transfers.get(id) : undefined;
@@ -1033,6 +1058,7 @@ export class LoadService implements LoadActivities {
    * HELD_RECHECK_MS ago or more, or its hold is due; `submitted` and `pending` loads are always returned, least recently asked first (never asked
    * first, T-1461; the worker marks each before it reads, so stuck ones rotate), except a `submitted` load refused for a closed
    * member while the vendor holds its money (its suspense journal `{workflowId}:closed` exists, T-1351): that one waits HELD_RECHECK_MS too, on our own records and not on its case.
+   * A `pending` load on the per-diem rail may wait days for its top-up, so it is returned at most once per RAIL_RECHECK_MS (T-2087).
    * A load the sweep failed as unpaid (`PAGE_EXPIRED`, `NO_CHARGE_FOUND`) is returned too, for LATE_PAYMENT_WATCH_MS after it failed and once per HELD_RECHECK_MS (T-1460).
    */
   async stale(now: Date, olderThanMs: number, limit = 100): Promise<Transfer[]> {
@@ -1051,8 +1077,10 @@ export class LoadService implements LoadActivities {
           and (t.state <> 'submitted'
             or not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
             or not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6))
+          and (t.state <> 'pending' or not ${perDiemRailSql('t.id')}
+            or not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $8))
         order by lc.last_asked_at asc nulls first, t.updated_at, t.id limit $2`,
-      [new Date(now.getTime() - olderThanMs), limit, this.d.transfers.market, this.d.provider, now, new Date(now.getTime() - HELD_RECHECK_MS), new Date(now.getTime() - LATE_PAYMENT_WATCH_MS)]);
+      [new Date(now.getTime() - olderThanMs), limit, this.d.transfers.market, this.d.provider, now, new Date(now.getTime() - HELD_RECHECK_MS), new Date(now.getTime() - LATE_PAYMENT_WATCH_MS), new Date(now.getTime() - RAIL_RECHECK_MS)]);
     return this.d.transfers.getMany(r.rows.map((row) => row.id));
   }
 

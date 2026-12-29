@@ -6,8 +6,8 @@
 // failure of the load takes the same row lock and reads `mayHaveToppedUp`, so either it comes first and nothing is ever sent, or it sees the attempt.
 // Once the marker is stored the attempt may have reached the bank: every later run resumes it from the marker under the same key, whatever the flags,
 // the load's state or the member's account say now. Only a `dismissed` case stops it (T-2088): the leg's `admit` reads the case `for share` in the
-// transaction of the bank call and throws, so once a dismissal of a case that was there when the call began is stored, no call is under way and none
-// follows. It throws and never answers false:
+// transaction of the bank call and throws, so no call follows a stored dismissal of a case that was there when the call began, and none is under way
+// then unless its database connection was lost, which releases the lock while the bank may still be answering. It throws and never answers false:
 // that would fail the leg, and call an unanswered payment unsent. A payment the bank already has is still read to its end, which asks for nothing.
 //
 // An attempt gets a successor only when its transfer is `failed`, which PerDiemLeg writes only on the bank's own rejection; one that is pending or
@@ -18,6 +18,7 @@ import { DomainError, type Money } from '@zuz/domain';
 import { isMemberAccountPort, type MemberAccountPort, type MoveRejection } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { openCase } from '../ops/cases.ts';
 import { refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
@@ -32,7 +33,7 @@ export const PER_DIEM_LOADS_FLAG = 'wallet.perDiemLoads';
 export const RAIL_MARKER = 'load_rail';
 export const PER_DIEM_RAIL = 'per_diem';
 /** The enrolment a hosted load was admitted through, as `loads.ts` pins it (T-1450). */
-const ENROLMENT_MARKER = 'load_hosted_enrolment';
+export const ENROLMENT_MARKER = 'load_hosted_enrolment';
 export const SEND_MARKER = 'topup_send';
 export const TOPUP_STUCK_CASE = 'per_diem_topup_stuck';
 export const topUpCaseKey = (loadId: string): string => `per-diem-topup:${loadId}`;
@@ -86,7 +87,7 @@ interface Attempt {
 }
 
 /** The attempts of a load, oldest first. Each has its marker; a transfer exists once its leg has begun. */
-async function attemptsOf(db: SqlClient, loadId: string): Promise<Attempt[]> {
+export async function attemptsOf(db: SqlClient, loadId: string): Promise<Attempt[]> {
   const r = await db.query<{ seq: number; value: string; id: string | null; state: TransferState; failure_code: string | null; updated_at: string | Date }>(
     `select m.seq, m.value, t.id, t.state, t.failure_code, t.updated_at from ops.workflow_marker m
        left join ops.transfer t on t.idempotency_key = 'topup:' || m.subject_id || ':' || m.seq
@@ -117,6 +118,39 @@ export async function topUpPerDiem(deps: PerDiemTopUpDeps, input: PerDiemTopUpIn
   const load = await deps.transfers.get(input.load.id);
   if (load?.kind !== 'load' || !load.toPartyId || !(await isPerDiemRail(deps.db, load.id))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This load is not on the per-diem rail');
   return new TopUp(deps, load, load.toPartyId, await getMarker(deps.db, ENROLMENT_MARKER, load.id), input.net, now).run();
+}
+
+/**
+ * Drives the load's last attempt to its end for the amount it was decided with, and never starts another: for a load whose payment came back, or whose
+ * net cannot be read. `undefined`: nothing was paid and nothing can be, because there is no attempt or the bank refused the last one.
+ */
+export async function finishTopUp(deps: PerDiemTopUpDeps, input: Pick<Transfer, 'id'>, now: Date): Promise<TopUpOutcome | undefined> {
+  const last = (await attemptsOf(deps.db, input.id)).at(-1);
+  if (!last || last.transfer?.state === 'failed') return undefined;
+  const load = await deps.transfers.get(input.id);
+  if (load?.kind !== 'load' || !load.toPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This load is not on the per-diem rail');
+  return new TopUp(deps, load, load.toPartyId, await getMarker(deps.db, ENROLMENT_MARKER, load.id), last.amount, now).drive(last);
+}
+
+export interface TopUpCase {
+  loadId: string;
+  transferId?: string;
+  attempt: number;
+  amount: Money;
+  why: string;
+}
+
+/**
+ * The load's one case: opened, or opened again after `resolved` while the load is still stuck. One that is `dismissed` stays so. A case that is not
+ * there at the read is only ever inserted: one that others opened and decided since keeps their decision.
+ */
+export async function openTopUpCase(tx: SqlClient, c: TopUpCase, now: Date): Promise<void> {
+  const dedupeKey = topUpCaseKey(c.loadId);
+  const found = (await tx.query<{ status: string }>('select status from ops.case where dedupe_key = $1 for update', [dedupeKey])).rows[0];
+  const { transferId, amount, attempt, why, loadId } = c;
+  const payload = { loadId, ...(transferId ? { transferId } : {}), attempt, amount: { minor: amount.minor.toString(), currency: amount.currency }, why };
+  if (!found) await openCase(tx, { kind: TOPUP_STUCK_CASE, dedupeKey, severity: 'high', now, payload });
+  else if (found.status === 'resolved') await reopenableCase(tx, { kind: TOPUP_STUCK_CASE, dedupeKey, severity: 'high', now, payload });
 }
 
 class TopUp {
@@ -207,7 +241,7 @@ class TopUp {
   }
 
   /** Runs the attempt's one leg as far as the bank lets it go; `undefined` when the bank rejected it. */
-  private async drive(a: Attempt): Promise<TopUpOutcome | undefined> {
+  async drive(a: Attempt): Promise<TopUpOutcome | undefined> {
     const { db, transfers, provider, port, stuckAfterMs } = this.d;
     const key = topUpKey(this.load.id, a.n);
     let told: TopUpOutcome | undefined;
@@ -277,16 +311,9 @@ class TopUp {
     return this.d.db.transaction((tx) => this.stuck(tx, why, n, transferId));
   }
 
-  /** The load's one case: opened, or opened again after `resolved` while the load is still stuck. One that is `dismissed` stays so. */
+  /** `openTopUpCase` for this load; the outcome is the same whether the case was opened now or stood before. */
   private async stuck(tx: SqlClient, why: string, attempt: number, transferId?: string): Promise<TopUpOutcome> {
-    const outcome: TopUpOutcome = { status: 'stuck', ...(transferId ? { transferId } : {}) };
-    const dedupeKey = topUpCaseKey(this.load.id);
-    const c = (await tx.query<{ status: string }>('select status from ops.case where dedupe_key = $1 for update', [dedupeKey])).rows[0];
-    if (c?.status === 'dismissed') return outcome;
-    await reopenableCase(tx, {
-      kind: TOPUP_STUCK_CASE, dedupeKey, severity: 'high', now: this.now,
-      payload: { loadId: this.load.id, ...(transferId ? { transferId } : {}), attempt, amount: { minor: this.net.minor.toString(), currency: this.net.currency }, why },
-    });
-    return outcome;
+    await openTopUpCase(tx, { loadId: this.load.id, ...(transferId ? { transferId } : {}), attempt, amount: this.net, why }, this.now);
+    return { status: 'stuck', ...(transferId ? { transferId } : {}) };
   }
 }
