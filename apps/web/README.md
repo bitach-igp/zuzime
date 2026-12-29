@@ -48,7 +48,7 @@ WEB_ENV=local LEGAL_API_URL=http://localhost:3000/v1 pnpm --filter @zuz/web dev
 
 ## Placeholders a person must set
 
-`src/app-ids.ts` holds `iosBundleId` and `androidPackage` (`com.zuzime.app`, T-0058) and `androidCertSha256` (the upload key certificate, T-1903; add the Play App Signing certificate when Google issues it), and, as a PLACEHOLDER (not invented), `appleTeamId`; see `docs/setup/mobile-release.md` for where each comes from. `src/site-config.ts` holds `SUPPORT_EMAIL` as a placeholder. A `staging` or `production` build fails naming each placeholder field until it is real
+`src/app-ids.ts` holds `iosBundleId` and `androidPackage` (`com.zuzime.app`, T-0058) and `androidCertSha256` (the upload key certificate, T-1903; add the Play App Signing certificate when Google issues it), and, as a PLACEHOLDER (not invented), `appleTeamId`; see `docs/setup/mobile-release.md` for where each comes from. `src/site-config.ts` holds `SUPPORT_EMAIL` and `JOIN_APP_URL` (the company site until a store listing exists, T-2274). A `staging` or `production` build fails naming each placeholder field until it is real
 (Team ID: 10 upper-case alphanumerics; fingerprint: 32 colon-separated hex bytes). The ids must equal `apps/mobile/app.json` (a mobile test checks it).
 
 ## Deploy

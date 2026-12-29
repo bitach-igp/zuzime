@@ -57,7 +57,7 @@ the tests that pin today's values must then be updated honestly), and publish wi
 
 ### Publishing only the Android file to staging (T-1903)
 
-The staging site cannot be built yet (Apple Team ID, support address and join link are placeholders, and the legal pages come from the
+The staging site cannot be built yet (the Apple Team ID is a placeholder, and the legal pages come from the
 API). `assetlinks.json` can go out alone. A person with the right to dispatch runs, after the change is on `main`:
 
 ```
