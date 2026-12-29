@@ -12,12 +12,17 @@
 // amount from the purse that paid, under `jit:{authId}:late`. A clearing that finance has corrected is not
 // charged again: another delivery of it answers the first journal.
 //
+// The plan's monthly card allowance follows the money (T-2261): a release takes the hold off the counter, and a late
+// claim counts the claimed amount again, each in the month the hold was counted in and in its journal's transaction.
+//
 // A converted hold (T-0409) clears in the authorisation's currency; the difference moves through
 // fx_position at the hold's own club rate. Money drawn converts with the hold's markup, as the hold did.
 // Money given back takes its markup with it (ADR-016, T-0411): the member ends up paying exactly what the
 // cleared amount costs at the hold's rate and markup, so a hold released unspent costs nothing.
 import { applyBps, DomainError, fromWire, money, type Currency, type Money, type Posting } from '@zuz/domain';
 import { applyRate } from '@zuz/ports';
+import { EntitlementService } from '../billing/entitlements.ts';
+import { PlanService } from '../billing/plans.ts';
 import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
@@ -31,6 +36,9 @@ export const CLEARING_JOURNAL_KIND = 'card_clearing';
 export const RELEASE_JOURNAL_KIND = 'auth_release';
 export const endKey = (authId: string): string => `${holdKey(authId)}:end`;
 export const lateKey = (authId: string): string => `${holdKey(authId)}:late`;
+/** The keys under which the plan's card counter hands a hold back (T-2261): for its release, and for the correction of the hold itself. */
+export const releaseReturnKey = (holdJournalKey: string): string => `${holdJournalKey}:return`;
+export const correctionReturnKey = (holdJournalKey: string): string => `${holdJournalKey}:corrected`;
 
 /**
  * The one lock of a hold, named by the hold journal's key. A writer that ends a hold takes it in its posting transaction, before it
@@ -100,14 +108,17 @@ export class CardSettlementService {
   private readonly db: Database;
   private readonly ledger: PostgresLedger;
   private readonly accounts: AccountService;
+  private readonly entitlements: EntitlementService;
   constructor(
     db: Database,
     ledger: PostgresLedger,
     accounts: AccountService,
+    entitlements: EntitlementService = new EntitlementService(db, new PlanService(db)),
   ) {
     this.db = db;
     this.ledger = ledger;
     this.accounts = accounts;
+    this.entitlements = entitlements;
   }
 
   /** Applies a verified clearing webhook once, however often it arrives. */
@@ -122,7 +133,9 @@ export class CardSettlementService {
     if (ended?.kind === CLEARING_JOURNAL_KIND) return { authId: c.authId, journalId: ended.id, late: false };
     // Released or corrected before the merchant claimed: the whole amount comes from the purse that paid. A hold that is over stays
     // over, so this journal needs no lock; its key keeps it single.
-    const late = await this.ledger.post({ idempotencyKey: lateKey(c.authId), kind: CLEARING_JOURNAL_KIND, effectiveAt: now, postings: await this.legs(hold, c.amount.minor, false), metadata: { ...metadata, late: true } });
+    const held = holdKey(c.authId);
+    const countClaim = (tx: SqlClient) => this.entitlements.countAgain(held, [releaseReturnKey(held), correctionReturnKey(held)], lateKey(c.authId), tx, c.amount.minor);
+    const late = await this.ledger.post({ idempotencyKey: lateKey(c.authId), kind: CLEARING_JOURNAL_KIND, effectiveAt: now, postings: await this.legs(hold, c.amount.minor, false), metadata: { ...metadata, late: true } }, undefined, countClaim);
     return { authId: c.authId, journalId: late.id, late: true };
   }
 
@@ -144,7 +157,8 @@ export class CardSettlementService {
         if (!hold) throw new Error('hold journal lacks its wallet or pending leg');
         const metadata = { authId: auth_id, held: hold.held.minor.toString(), currency: hold.held.currency, reason: 'no clearing within 7 days' };
         const postings = await this.legs(hold, 0n, true);
-        const j = await unlessCorrected(this.ledger.post({ idempotencyKey: endKey(auth_id), kind: RELEASE_JOURNAL_KIND, effectiveAt: now, postings, metadata }, endsHold(auth_id)));
+        const giveBack = (tx: SqlClient) => this.entitlements.giveBack(holdKey(auth_id), releaseReturnKey(holdKey(auth_id)), tx);
+        const j = await unlessCorrected(this.ledger.post({ idempotencyKey: endKey(auth_id), kind: RELEASE_JOURNAL_KIND, effectiveAt: now, postings, metadata }, endsHold(auth_id), giveBack));
         if (j?.kind === RELEASE_JOURNAL_KIND) released += 1;
       } catch (e) {
         errors.push({ authId: auth_id, error: (e as Error).message.slice(0, 200) });
