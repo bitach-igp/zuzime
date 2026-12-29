@@ -4,7 +4,7 @@
     "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
     "@zuz/web#build": {
       "dependsOn": ["^build"],
-      "env": ["WEB_ENV", "LEGAL_API_URL", "STRIPE_APPLE_PAY_DOMAIN_FILE", "WEB_DIST_DIR"],
+      "env": ["WEB_ENV", "LEGAL_API_URL", "STRIPE_APPLE_PAY_DOMAIN_FILE", "JOIN_NOTICE", "WEB_DIST_DIR"],
       "outputs": ["out/**"]
     },
     "typecheck": { "dependsOn": ["^typecheck"] },

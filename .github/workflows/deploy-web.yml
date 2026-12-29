@@ -63,6 +63,8 @@ jobs:
       WEB_BUCKET: ${{ vars.WEB_BUCKET }}
       WEB_DISTRIBUTION_ID: ${{ vars.WEB_DISTRIBUTION_ID }}
       STRIPE_APPLE_PAY_DOMAIN_FILE_CONTENT: ${{ vars.STRIPE_APPLE_PAY_DOMAIN_FILE_CONTENT }}
+      # The version of the join page's notice (T-2099); unset is partner-email-v1.
+      JOIN_NOTICE: ${{ vars.JOIN_NOTICE }}
       CI_ROLE: ${{ vars.AWS_CI_ROLE_ARN }}
       DEPLOY_CI_ROLE: ${{ vars.AWS_CI_ROLE_ARN }}
       STAGING_ACCOUNT: ${{ vars.AWS_STAGING_ACCOUNT_ID }}

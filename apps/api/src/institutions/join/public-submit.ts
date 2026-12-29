@@ -12,8 +12,8 @@ import { deadLink, publicJoin } from './public.ts';
 import type { JoinDetails } from './store.ts';
 
 const FIELDS = new Set(['token', 'session', 'firstName', 'lastName', 'email', 'dateOfBirth', 'category', 'noticeVersion']);
-/** The partner email notice the page shows before the submit button: the only version there is. */
-const NOTICE_VERSION = 'partner-email-v1';
+/** The versions of the notice the page shows before the submit button. All are taken at any time, as a page may be older than the last site deploy. */
+const NOTICE_VERSIONS = ['partner-email-v1', 'account-funding-v1'];
 const invalid = (field: string, detail: string): DomainError => new DomainError('VALIDATION_FAILED', detail, { field });
 const noSession = (): DomainError => new DomainError('UNAUTHENTICATED', 'Confirm the phone again');
 
@@ -23,7 +23,7 @@ function parseDetails(body: Record<string, unknown>, now: Date): JoinDetails {
   if (p.inviteEmail !== undefined || p.dateOfBirth === undefined) throw invalid('dateOfBirth', 'dateOfBirth is required');
   const { category, noticeVersion } = body;
   if (typeof category !== 'string' || !(RECIPIENT_CATEGORIES as readonly string[]).includes(category)) throw invalid('category', `category must be one of ${RECIPIENT_CATEGORIES.join(', ')}`);
-  if (noticeVersion !== NOTICE_VERSION) throw invalid('noticeVersion', `noticeVersion must be ${NOTICE_VERSION}`);
+  if (typeof noticeVersion !== 'string' || !NOTICE_VERSIONS.includes(noticeVersion)) throw invalid('noticeVersion', `noticeVersion must be one of ${NOTICE_VERSIONS.join(', ')}`);
   return { firstName: p.firstName, lastName: p.lastName, email: p.email, dateOfBirth: p.dateOfBirth, category, noticeVersion };
 }
 

@@ -3,8 +3,14 @@
 // The banking partner is never named (REQ-CRD-011). The category words are the app's (`profile.category.*`); a test holds them equal.
 import type { Lang } from './legal.ts';
 
-/** The version of the notice in the partner step, which the API records with a submission. New wording needs a new version. */
-export const JOIN_NOTICE_VERSION = 'partner-email-v1';
+/**
+ * The versions of the notice in the partner step; the API records the one a submission carries, and takes them all at any time. New wording
+ * needs a new version. `partner-email-v1` has both lines of the notice; `account-funding-v1` has the one about funds (T-2099).
+ */
+export const JOIN_NOTICE_VERSIONS = ['partner-email-v1', 'account-funding-v1'] as const;
+export type JoinNoticeVersion = (typeof JOIN_NOTICE_VERSIONS)[number];
+/** The version of a build that names none. */
+export const JOIN_NOTICE_VERSION: JoinNoticeVersion = 'partner-email-v1';
 
 const en = {
   title: 'Join Zuz',
