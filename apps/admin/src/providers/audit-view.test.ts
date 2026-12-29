@@ -15,6 +15,7 @@ import { FLAG_AUDIT_LIMIT, flagAuditRows, loadFlagAudit } from './audit-view.ts'
 
 const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
+vi.mock('../config.ts', () => ({ getConfig: () => ({ ADMIN_ENVIRONMENT: 'production' }) }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['admin'] }) }));
 
 const here = path.dirname(fileURLToPath(import.meta.url));
