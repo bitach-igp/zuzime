@@ -7930,7 +7930,7 @@ export interface components {
              * @description The notice the page showed before the submission
              * @enum {string}
              */
-            readonly noticeVersion: "partner-email-v1";
+            readonly noticeVersion: "partner-email-v1" | "account-funding-v1";
             /** @description From verifyJoinCode */
             readonly session: string;
             readonly token: components["schemas"]["JoinToken"];

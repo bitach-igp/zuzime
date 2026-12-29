@@ -9,8 +9,11 @@
 //                                 no flags to condition on, so it cannot require a file Stripe never issued. Unset, nothing is published;
 //                                 when set it must be a readable, non-empty file, which is published at
 //                                 /.well-known/apple-developer-merchantid-domain-association.
+//   JOIN_NOTICE                   The version of the notice on the join page (T-2099): partner-email-v1 or account-funding-v1. Unset or
+//                                 empty is partner-email-v1.
 import { readFileSync } from 'node:fs';
 import { APP_IDS, appIdProblems, type AppIds } from './app-ids.ts';
+import { JOIN_NOTICE_VERSION, JOIN_NOTICE_VERSIONS, type JoinNoticeVersion } from './join-copy.ts';
 
 /**
  * The address members write to. A PLACEHOLDER on purpose: no address has been chosen, and an invented one could reach a stranger. The
@@ -33,6 +36,8 @@ export interface BuildConfig {
   legalApiUrl: string;
   /** Contents of Stripe's verification file, when configured. */
   stripeApplePayFile: string | undefined;
+  /** The notice the join page shows and its submissions record. */
+  joinNotice: JoinNoticeVersion;
 }
 
 export class SiteConfigError extends Error {
@@ -88,12 +93,16 @@ export function loadBuildConfig(env: Record<string, string | undefined>, sources
     }
   }
 
+  const rawNotice = env.JOIN_NOTICE || JOIN_NOTICE_VERSION;
+  const joinNotice = JOIN_NOTICE_VERSIONS.find((v) => v === rawNotice);
+  if (joinNotice === undefined) problems.push(`JOIN_NOTICE must be ${JOIN_NOTICE_VERSIONS.join(' or ')}`);
+
   if (webEnv !== 'local') {
     for (const field of appIdProblems(sources.appIds)) problems.push(`app id ${field} in src/app-ids.ts is still a placeholder or malformed (T-0058 sets it)`);
     if (sources.supportEmail.includes('PLACEHOLDER') || !EMAIL.test(sources.supportEmail)) problems.push('SUPPORT_EMAIL in src/site-config.ts is still a placeholder or malformed');
     if (sources.joinUrl !== undefined && (sources.joinUrl.includes('PLACEHOLDER') || !/^https:\/\/[^\s/]+\.[^\s/]+(?:\/\S*)?$/.test(sources.joinUrl))) problems.push('JOIN_APP_URL in src/site-config.ts is still a placeholder or not an https address');
   }
 
-  if (problems.length > 0) throw new SiteConfigError(problems);
-  return { webEnv, legalApiUrl, stripeApplePayFile };
+  if (problems.length > 0 || joinNotice === undefined) throw new SiteConfigError(problems);
+  return { webEnv, legalApiUrl, stripeApplePayFile, joinNotice };
 }

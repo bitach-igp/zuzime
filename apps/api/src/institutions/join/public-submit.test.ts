@@ -76,6 +76,12 @@ describe('submitJoin (TST-INS-031)', () => {
     expect((await post({ token: l.token, session: l.session, ...DETAILS, category })).status).toBe(200);
   });
 
+  it.each(['partner-email-v1', 'account-funding-v1'])('stores the notice version %s as it was sent', async (noticeVersion) => {
+    const l = await confirmed();
+    expect((await post({ token: l.token, session: l.session, ...DETAILS, noticeVersion })).status).toBe(200);
+    expect(await row(l.id)).toMatchObject({ status: 'submitted', notice_version: noticeVersion });
+  });
+
   it('a number with an account gets the same answer, and no account, funding details or profile is written', async () => {
     const known = phone();
     await app.services.identity.createUser({ partyId: uuidv7(NOW), phone: known, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
@@ -222,6 +228,7 @@ describe('the fields (TST-INS-031)', () => {
     ['not a listed one', 'category', 'prince'],
     ['a property of every object', 'category', 'constructor'],
     ['another version', 'noticeVersion', 'partner-email-v2'],
+    ['another version', 'noticeVersion', 'account-funding-v2'],
     ...['address', 'document', 'photo', 'idNumber', 'note', 'amount', 'phone', 'inviteEmail', 'locale'].map((f): [string, string, unknown] => ['extra', f, 'zz-extra']),
   ];
 

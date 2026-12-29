@@ -8,7 +8,7 @@
 import type { InputHTMLAttributes } from 'react';
 import { Bilingual } from '../bilingual.tsx';
 import type { Lang } from '../../src/copy.ts';
-import { JOIN_COPY, JOIN_NOTICE_VERSION, type JoinCopy } from '../../src/join-copy.ts';
+import { JOIN_COPY, type JoinCopy, type JoinNoticeVersion } from '../../src/join-copy.ts';
 import { loadBuildConfig } from '../../src/site-config.ts';
 
 export const metadata = { title: 'Join · Zuz', robots: { index: false, follow: false }, referrer: 'no-referrer' as const };
@@ -61,7 +61,7 @@ function Categories({ lang, copy }: { lang: Lang; copy: JoinCopy }) {
   );
 }
 
-function Steps({ lang }: { lang: Lang }) {
+function Steps({ lang, notice }: { lang: Lang; notice: JoinNoticeVersion }) {
   const c = JOIN_COPY[lang];
   return (
     <>
@@ -123,8 +123,8 @@ function Steps({ lang }: { lang: Lang }) {
         <h2>{c.partnerTitle}</h2>
         {/* The place for the banking partner's own terms and disclosures: no text of ours stands in for them. */}
         <p className="muted">{c.partnerTerms}</p>
-        <div className="notice" data-notice={JOIN_NOTICE_VERSION}>
-          <p>{c.noticeEmail}</p>
+        <div className="notice" data-notice={notice}>
+          {notice === 'partner-email-v1' ? <p>{c.noticeEmail}</p> : null}
           <p>{c.noticeFunds}</p>
         </div>
         <form method="dialog">
@@ -173,11 +173,11 @@ function Steps({ lang }: { lang: Lang }) {
 }
 
 export default function JoinPage() {
-  const api = loadBuildConfig(process.env).legalApiUrl;
+  const { legalApiUrl: api, joinNotice } = loadBuildConfig(process.env);
   return (
     <div id="join" className="join" data-api={api}>
       <img className="join-logo" src="/welcome-logo.png" alt="Zuz" width={480} height={288} />
-      <Bilingual as="section" render={(lang) => <Steps lang={lang} />} />
+      <Bilingual as="section" render={(lang) => <Steps lang={lang} notice={joinNotice} />} />
       <script src="/welcome.js" defer />
     </div>
   );

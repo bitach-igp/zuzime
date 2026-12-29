@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import JoinPage, { metadata } from '../app/welcome/page.tsx';
-import { JOIN_COPY, JOIN_NOTICE_VERSION } from './join-copy.ts';
+import { JOIN_COPY, JOIN_NOTICE_VERSION, JOIN_NOTICE_VERSIONS } from './join-copy.ts';
 import { auditHtml } from './static-audit.ts';
 
 const LANGS = ['en', 'he'] as const;
@@ -26,6 +26,7 @@ let html = '';
 beforeAll(() => {
   vi.stubEnv('WEB_ENV', 'local');
   vi.stubEnv('LEGAL_API_URL', API);
+  vi.stubEnv('JOIN_NOTICE', undefined);
   html = renderToStaticMarkup(<JoinPage />);
 });
 afterAll(() => vi.unstubAllEnvs());
@@ -141,7 +142,6 @@ describe('the join page (TST-INS-031)', () => {
 
   it.each(LANGS)('%s: the partner step says what comes next before the submit button, in the notice version the API records', (lang) => {
     const partner = block(lang, 'partner');
-    expect(source('contracts/openapi.yaml')).toContain(`noticeVersion: { type: string, enum: [${JOIN_NOTICE_VERSION}]`);
     expect(attrsOf(partner, 'data-notice')).toEqual([JOIN_NOTICE_VERSION]);
     const notice = partner.slice(partner.indexOf('data-notice='), partner.indexOf('</div>', partner.indexOf('data-notice=')));
     expect(notice).toContain(JOIN_COPY[lang].noticeEmail);
@@ -149,6 +149,31 @@ describe('the join page (TST-INS-031)', () => {
     expect(partner.indexOf('data-notice=')).toBeLessThan(partner.indexOf('<button'));
     expect(text(partner)).toContain(JOIN_COPY[lang].partnerTerms);
     expect(attrsOf(html, 'data-notice')).toHaveLength(2);
+  });
+
+  it('the API takes exactly the versions a page can be built with', () => {
+    expect(JOIN_NOTICE_VERSIONS).toEqual(['partner-email-v1', 'account-funding-v1']);
+    expect(source('contracts/openapi.yaml')).toContain(`noticeVersion: { type: string, enum: [${JOIN_NOTICE_VERSIONS.join(', ')}]`);
+  });
+
+  it('partner-email-v1 is the page of an unset or empty JOIN_NOTICE; account-funding-v1 differs from it in the version and the email line alone', () => {
+    const built = (notice: string) => {
+      vi.stubEnv('JOIN_NOTICE', notice);
+      try {
+        return renderToStaticMarkup(<JoinPage />);
+      } finally {
+        vi.stubEnv('JOIN_NOTICE', undefined);
+      }
+    };
+    const notices = (page: string) => [...page.matchAll(/<div class="notice"[\s\S]*?<\/div>/g)].map((m) => m[0]);
+    const lines = (version: string, keys: readonly ('noticeEmail' | 'noticeFunds')[]) =>
+      LANGS.map((lang) => `<div class="notice" data-notice="${version}">${keys.map((k) => `<p>${JOIN_COPY[lang][k]}</p>`).join('')}</div>`);
+    for (const same of ['', 'partner-email-v1']) expect(built(same)).toBe(html);
+    expect(notices(html)).toEqual(lines('partner-email-v1', ['noticeEmail', 'noticeFunds']));
+    const funding = built('account-funding-v1');
+    expect(notices(funding)).toEqual(lines('account-funding-v1', ['noticeFunds']));
+    const rest = (page: string) => notices(page).reduce((p, n) => p.replace(n, ''), page);
+    expect(rest(funding)).toBe(rest(html));
   });
 
   it('the notice says that an email from the banking partner follows an approval, and that the person adds no money', () => {

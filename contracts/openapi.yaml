@@ -9557,7 +9557,7 @@ components:
         email: { type: string, maxLength: 254 }
         dateOfBirth: { type: string, format: date }
         category: { $ref: "#/components/schemas/RecipientCategory" }
-        noticeVersion: { type: string, enum: [partner-email-v1], description: The notice the page showed before the submission }
+        noticeVersion: { type: string, enum: [partner-email-v1, account-funding-v1], description: The notice the page showed before the submission }
     JoinReceived:
       type: object
       required: [status]

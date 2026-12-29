@@ -17,6 +17,9 @@ const PRODUCT_ORIGIN = new URL(String(LISTING.marketingUrl)).origin;
 /** The pages of a build: the html files, as the paths a browser asks for. */
 const pagesOf = (site: FixtureBuild) => site.files.filter((f) => f.endsWith('.html') && !f.startsWith('server/') && !f.startsWith('cache/'));
 
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+delete process.env.JOIN_NOTICE; // the fixture build inherits the environment, and these tests set their own
+
 const HOSTILE = 'Intro\n<script>alert(1)</script> <img src=x onerror=alert(2)> **bold** [link](https://evil.test) &amp; "quoted"';
 const builds: FixtureBuild[] = [];
 const track = (b: FixtureBuild) => (builds.push(b), b);
@@ -224,6 +227,39 @@ describe('the phase 1 site: only terms and privacy are published (T-1697)', () =
       for (const k of OPTIONAL_DOC_KEYS) expect(html, `${f} links /legal/${k}`).not.toContain(`/legal/${k}`);
     }
     expect(unresolvedPaths(webOriginPaths(LISTING, PRODUCT_ORIGIN), site.files)).toEqual([]);
+  });
+});
+
+describe('the join page notice, JOIN_NOTICE (T-2099, TST-INS-031)', () => {
+  const EMAIL_LINE = /email from our banking partner|מייל מהשותף הבנקאי/;
+
+  it('account-funding-v1 builds a page with that version and no line about an email; unset builds the page with it', async () => {
+    const [funding, unset] = [track(await buildFixture({ env: { JOIN_NOTICE: 'account-funding-v1' } })), track(await buildFixture())];
+    expect(funding.code, funding.output).toBe(0);
+    expect(unset.code, unset.output).toBe(0);
+    const page = funding.read('welcome.html');
+    expect([...page.matchAll(/<div class="notice" data-notice="([^"]*)"/g)].map((m) => m[1])).toEqual(['account-funding-v1', 'account-funding-v1']);
+    expect(page).toContain('An organization funds the account');
+    expect(page).toContain('ארגון מממן את החשבון');
+    expect(page).not.toMatch(EMAIL_LINE);
+    expect(page).not.toContain('partner-email-v1');
+    expect(auditHtml(page, 'welcome.html')).toEqual([]);
+    expect(unset.read('welcome.html')).toMatch(EMAIL_LINE);
+    expect(unset.read('welcome.html')).not.toContain('account-funding-v1');
+  }, 240_000);
+
+  it('any other value stops the build, naming the key and not the value, and writes no page', async () => {
+    const b = track(await buildFixture({ env: { JOIN_NOTICE: 'account-funding-v9' } }));
+    expect(b.code).not.toBe(0);
+    expect(b.output).toContain('JOIN_NOTICE must be partner-email-v1 or account-funding-v1');
+    expect(b.output).not.toContain('account-funding-v9');
+    expect(b.files.filter((f) => f.endsWith('.html'))).toEqual([]);
+  }, 240_000);
+
+  it('is part of the cache key of the build, and the deploy passes the variable of that name', () => {
+    const turbo = JSON.parse(readFileSync(path.join(REPO, 'turbo.json'), 'utf8')) as { tasks: Record<string, { env?: string[] }> };
+    expect(turbo.tasks['@zuz/web#build']?.env).toContain('JOIN_NOTICE');
+    expect(readFileSync(path.join(REPO, '.github/workflows/deploy-web.yml'), 'utf8')).toMatch(/^ {6}JOIN_NOTICE: \$\{\{ vars\.JOIN_NOTICE \}\}$/m);
   });
 });
 
