@@ -1307,6 +1307,7 @@ describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-0
     expect(await used(who)).toEqual({ [NOVEMBER]: 1_800n });
   });
 
+  // The release at a later date takes every hold the tests above left open, so this test's time grows with them (T-2272).
   it('a release and a claim in later months move the month the hold was counted in', async () => {
     const who = await spender();
     const authId = await spend(who, 600n, day('2026-11-28'));
@@ -1315,7 +1316,7 @@ describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-0
     expect(await used(who)).toEqual({ [NOVEMBER]: 0n, '2026-12-01': 50n });
     await clear(authId, 650n, day('2027-01-03'));
     expect(await used(who)).toEqual({ [NOVEMBER]: 650n, '2026-12-01': 50n });
-  });
+  }, 30_000);
 
   it('a hold that was never counted changes nothing when released, corrected or claimed late', async () => {
     const who = await spender('uncapped');
@@ -1411,5 +1412,216 @@ describe('the plan\'s monthly card allowance follows the hold (T-2261, TST-CRD-0
     await expect(settlement.applyClearing(event, after(NOW))).rejects.toThrow('counter unavailable');
     expect(await journalId(lateKey(released))).toBeUndefined();
     expect(await used(who)).toEqual({ [NOVEMBER]: 200n });
+  });
+
+  describe('a declined card authorisation leaves no hold (T-2264)', () => {
+    /** A member under the capped plan whose assistant has an approved purchase of `amount` waiting. */
+    async function approvedAssistant(amount: bigint) {
+      const who = await spender();
+      await db.query(`update cards.card set controls = $2 where processor_card_id = $1`, [who.card, JSON.stringify(controlsToWire({ ...DEFAULT_VIRTUAL_CONTROLS, agentPurchases: 'with_approval' }))]);
+      const tokenId = `tok:${who.party}`;
+      expect((await authorize({ amount, card: who.card, agentic: true, tokenId })).body).toEqual({ result: 'DECLINED', reason: 'AGENT_NOT_ALLOWED' });
+      const intent = (await app.services.intents.listPending(who.party, NOW))[0]!.id;
+      await db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3 where id = $1`, [intent, NOW, who.party]);
+      const request: JitAuthorizationRequest = { authId: uuidv7(NOW), cardId: who.card, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', tokenId, agentic: true, receivedAt: NOW.toISOString() };
+      const heldBy = async () => (await app.services.intents.get(intent))?.payload['consumedAuthId'];
+      const purses = async () => {
+        const of = async (type: 'wallet' | 'pending') => app.services.ledger.balance(await app.services.accounts.memberAccount(who.party, type, 'ILS'), 'ILS');
+        return { wallet: await of('wallet'), pending: await of('pending') };
+      };
+      return { who, request, heldBy, purses };
+    }
+    const jitWith = (over: { db?: Database; ledger?: PostgresLedger; budgetMs?: number } = {}) =>
+      new JitService({ db, port: sim, ledger: app.services.ledger, accounts: app.services.accounts, memberships: app.services.memberships, entitlements: app.services.entitlements, plans: app.services.plans, flags: app.services.flags, intents: app.services.intents, budgetMs: 20_000, ...over });
+    const holds = async (authId: string) => (await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [holdKey(authId)])).rows.length;
+    const counted = async (authId: string) => (await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [holdKey(authId)])).rows.length;
+    /** A ledger whose posting transaction is watched: `query` sees each statement, `beforeCommit` runs after the whole body. */
+    const watched = (seen: { query?: (text: string) => void; beforeCommit?: () => Promise<void> }) =>
+      new PostgresLedger({
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) =>
+          db.transaction(async (tx) => {
+            const out = await fn({ query: <R,>(t: string, p?: readonly unknown[]) => (seen.query?.(t), tx.query<R>(t, p)) });
+            await seen.beforeCommit?.();
+            return out;
+          }),
+      });
+
+    it('an allowance used up between the early check and the posting is LIMIT_EXCEEDED: nothing is held or counted, and the approval is usable', async () => {
+      const a = await approvedAssistant(400n);
+      const membership = (await app.services.memberships.forMember(a.who.party))!;
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce(async (...args) => {
+        await app.services.entitlements.consume(membership, CARD_SPEND_ENTITLEMENT, CAP, `other:${a.who.party}`, NOW);
+        return real(...args);
+      });
+      const out = await jitWith().decide(a.request, NOW);
+      spy.mockRestore();
+      expect(out.decision).toEqual({ approve: false, reason: 'LIMIT_EXCEEDED' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: CAP });
+      expect(await a.heldBy()).toBeUndefined();
+      await app.services.entitlements.giveBack(`other:${a.who.party}`, `back:${a.who.party}`);
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+    });
+
+    it('a decision answered TIMEOUT posts and counts nothing, gives the approval back, and the same authorisation is then decided afresh', async () => {
+      const a = await approvedAssistant(400n);
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      let resume!: () => void;
+      const answered = new Promise<void>((resolve) => (resume = resolve));
+      let posting: Promise<unknown> | undefined;
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce((...args) => {
+        const slow = answered.then(() => real(...args));
+        posting = slow.catch(() => undefined);
+        return slow;
+      });
+      const out = await jitWith({ budgetMs: 40 }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      resume();
+      await vi.waitFor(() => expect(posting).toBeDefined());
+      await posting;
+      spy.mockRestore();
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await used(a.who)).toEqual({});
+      await vi.waitFor(async () => expect(await a.heldBy()).toBeUndefined());
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+    });
+
+    it('a budget that runs out while a finished posting commits does not answer TIMEOUT: the answer is the hold that was posted', async () => {
+      const a = await approvedAssistant(400n);
+      const ledger = watched({ beforeCommit: () => new Promise((resolve) => setTimeout(resolve, 1_500)) });
+      const out = await jitWith({ ledger, budgetMs: 1_000 }).decide(a.request, NOW);
+      expect(out.decision).toMatchObject({ approve: true });
+      expect(out.journalId).toBeDefined();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('a repeat sent while a TIMEOUT attempt still runs is approved with the approval spent, when that attempt then gives up', async () => {
+      const a = await approvedAssistant(400n);
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const release = app.services.intents.releaseAgentPurchase.bind(app.services.intents);
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => (resume = resolve));
+      let gaveUp!: () => void;
+      const given = new Promise<void>((resolve) => (gaveUp = resolve));
+      const releasing = vi.spyOn(app.services.intents, 'releaseAgentPurchase').mockImplementationOnce((...args) => release(...args).finally(gaveUp));
+      const posting = vi
+        .spyOn(app.services.ledger, 'postNoOverdraft')
+        .mockImplementationOnce((...args) => resumed.then(() => real(...args)))
+        // The repeat has taken the approval; the first attempt ends and gives it back before the repeat posts.
+        .mockImplementationOnce(async (...args) => {
+          resume();
+          await given;
+          return real(...args);
+        });
+      expect((await jitWith({ budgetMs: 40 }).decide(a.request, NOW)).decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      posting.mockRestore();
+      releasing.mockRestore();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await a.heldBy()).toBe(a.request.authId);
+      expect((await jitWith().decide({ ...a.request, authId: uuidv7(NOW) }, NOW)).decision).toEqual({ approve: false, reason: 'AGENT_NOT_ALLOWED' });
+    });
+
+    it('an approval another authorisation took before the posting is AGENT_NOT_ALLOWED: nothing is held or counted', async () => {
+      const a = await approvedAssistant(400n);
+      const intent = (await app.services.intents.approvedAgentPurchase(a.who.party, { tokenId: a.request.tokenId!, cardId: (await db.query<{ id: string }>(`select id from cards.card where processor_card_id = $1`, [a.who.card])).rows[0]!.id, authId: a.request.authId, mcc: MERCHANT.mcc, merchantName: MERCHANT.name, country: MERCHANT.country, amount: a.request.amount }, NOW))!.id;
+      const before = await a.purses();
+      const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
+      const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce(async (...args) => {
+        await app.services.intents.releaseAgentPurchase(intent, a.request.authId);
+        expect(await app.services.intents.consumeAgentPurchase(intent, 'another')).toBe(true);
+        return real(...args);
+      });
+      const out = await jitWith().decide(a.request, NOW);
+      spy.mockRestore();
+      expect(out.decision).toEqual({ approve: false, reason: 'AGENT_NOT_ALLOWED' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await a.purses()).toEqual(before);
+      expect(await used(a.who)).toEqual({});
+      expect(await a.heldBy()).toBe('another');
+    });
+
+    it('a release keeps the approval of an authorisation whose hold is posted', async () => {
+      const a = await approvedAssistant(400n);
+      expect((await jitWith().decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      const [row] = (await db.query<{ id: string }>(`select id from agent.pending_intent where payload->>'consumedAuthId' = $1`, [a.request.authId])).rows;
+      await app.services.intents.releaseAgentPurchase(row!.id, a.request.authId);
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    /** A ledger whose posting fails once its last step has run: the commit itself, the commit's answer, or every read after it. */
+    function failing(how: 'commit' | 'answer' | 'read') {
+      const state = { failed: false };
+      const lost = () => new Error('connection lost');
+      const ledger = new PostgresLedger({
+        query: (t, p) => (state.failed && how === 'read' ? Promise.reject(lost()) : db.query(t, p)),
+        transaction: async (fn) => {
+          const out = await db.transaction(async (tx) => {
+            const done = await fn(tx);
+            state.failed = true;
+            if (how === 'commit') throw lost();
+            return done;
+          });
+          if (how === 'answer') throw lost();
+          return out;
+        },
+      });
+      return { ledger, state };
+    }
+
+    it.each([['the answer of its commit is lost', 'answer'], ['the journal cannot be read back', 'read']] as const)('a hold that committed is answered approved when %s', async (_name, how) => {
+      const a = await approvedAssistant(400n);
+      const out = await jitWith({ ledger: failing(how).ledger }).decide(a.request, NOW);
+      expect(out.decision).toMatchObject({ approve: true });
+      expect(out.journalId).toBeDefined();
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('a commit that did not take is TIMEOUT: nothing is held or counted and the approval is given back', async () => {
+      const a = await approvedAssistant(400n);
+      const out = await jitWith({ ledger: failing('commit').ledger }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect(await holds(a.request.authId)).toBe(0);
+      expect(await counted(a.request.authId)).toBe(0);
+      expect(await a.heldBy()).toBeUndefined();
+    });
+
+    it.each(['commit', 'answer'] as const)('an outcome that cannot be read is TIMEOUT and the approval stays claimed (failure at the %s)', async (how) => {
+      const a = await approvedAssistant(400n);
+      const { ledger, state } = failing(how);
+      const unreadable: Database = { query: (t, p) => (state.failed ? Promise.reject(new Error('connection lost')) : db.query(t, p)), transaction: db.transaction.bind(db) };
+      const out = await jitWith({ db: unreadable, ledger }).decide(a.request, NOW);
+      expect(out.decision).toEqual({ approve: false, reason: 'TIMEOUT' });
+      expect(await a.heldBy()).toBe(a.request.authId);
+    });
+
+    it('an approved hold counts once, after the balances are written, and a replay counts nothing more', async () => {
+      const a = await approvedAssistant(400n);
+      const log: string[] = [];
+      const jit = jitWith({ ledger: watched({ query: (t) => log.push(t) }) });
+      expect((await jit.decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      const balances = log.findLastIndex((t) => t.includes('insert into ops.account_balance'));
+      const counter = log.findIndex((t) => t.includes('insert into billing.entitlement_usage'));
+      expect(balances).toBeGreaterThan(-1);
+      expect(counter).toBeGreaterThan(balances);
+      expect((await jit.decide(a.request, NOW)).decision).toMatchObject({ approve: true });
+      expect(await holds(a.request.authId)).toBe(1);
+      expect(await counted(a.request.authId)).toBe(1);
+      expect(await used(a.who)).toEqual({ [NOVEMBER]: 400n });
+    });
   });
 });
