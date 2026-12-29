@@ -130,6 +130,31 @@ describe('the static site, built from a fixture legal API', () => {
     for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
   });
 
+  it.each([
+    ['done', 'It shows your payment once it is confirmed.', 'התשלום יופיע בה אחרי שיאושר.'],
+    ['not-completed', 'check the payment there before you try again.', 'ובדקו שם את התשלום לפני ניסיון נוסף.'],
+  ])('the page for the end of a hosted payment, /payment/%s (T-2095, TST-WAL-002), is static and bilingual, runs no script of its own, passes the audit, and nothing links to it or opens it in the app', (name, en, he) => {
+    const file = `payment/${name}.html`;
+    expect(site.files).toContain(file);
+    const html = site.read(file);
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain(en);
+    expect(html).toContain(he);
+    expect([...html.matchAll(/<meta name="referrer" content="([^"]*)"/g)].map((m) => m[1])).toEqual(['no-referrer']);
+    expect(html).toContain('name="robots" content="noindex');
+    expect(html).not.toMatch(/http-equiv="refresh"|<form\b/i);
+    expect(auditHtml(html, file)).toEqual([]);
+    // As for /auth/social: the shared language script, and the same framework files as a page with no client code.
+    const sources = (page: string) => [...page.matchAll(/<script\b[^>]*\ssrc="([^"]*)"/g)].map((m) => m[1]!);
+    expect(sources(html).filter((s) => !s.startsWith('/_next/static/'))).toEqual(['/lang.js']);
+    expect(sources(html).sort()).toEqual(sources(site.read('delete-account.html')).sort());
+    const inline = [...html.matchAll(/<script\b(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+    for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
+    for (const f of pagesOf(site)) expect(internalPaths(site.read(f)), f).not.toContain(`/payment/${name}`);
+    for (const f of ['apple-app-site-association', 'assetlinks.json']) expect(site.read(`.well-known/${f}`), f).not.toContain('/payment');
+  });
+
   it('the join page (T-2079, TST-INS-031) is static and bilingual, not indexed, sends no referrer, passes the audit, and nothing links to it or opens it in the app', () => {
     expect(site.files).toContain('welcome.html');
     expect(site.files).toContain('welcome-logo.png');
