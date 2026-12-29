@@ -730,17 +730,139 @@ describe('one order at a time (T-1927)', () => {
     expect((await m.rows()).map((r) => r.id)).toEqual([first.id]);
   });
 
-  describe('an order after a close keeps the card it replaces (TST-CRD-005, TST-CRD-009, REQ-CRD-005, REQ-CRD-009)', () => {
-    const ils = (minor: string) => ({ minor, currency: 'ILS' });
-    /** No setting here is the one a first card has. */
-    const SET: WireControls = { dailyLimit: ils('20000'), monthlyLimit: ils('90000'), blockedMccs: ['7995'], allowedCountries: ['IL'], atm: true, online: false, agentPurchases: { mode: 'under_amount', underAmount: { minor: '500', currency: 'USD' } } };
-    const LOCKS = ['dailyLimit', 'monthlyLimit', 'blockedMccs', 'allowedCountries', 'atm', 'online', 'agentPurchases'];
-    const NARROW: WireControls = { dailyLimit: ils('100'), blockedMccs: ['5813'], atm: false, online: false, agentPurchases: { mode: 'with_approval' } };
-    const FIRST = controlsToWire(DEFAULT_VIRTUAL_CONTROLS);
-    const later = (hours: number) => new Date(NOW.getTime() + hours * 3_600_000);
-    const set = (id: string, controls: WireControls, locks: string[]) => db4.query(`update cards.card set controls = $2, locked_by_funder = $3 where id = $1`, [id, JSON.stringify(controls), locks]);
-    const held = async (id: string) => (await db4.query<{ controls: WireControls; locked_by_funder: string[] }>(`select controls, locked_by_funder from cards.card where id = $1`, [id])).rows[0]!;
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  /** No setting here is the one a first card has. */
+  const SET: WireControls = { dailyLimit: ils('20000'), monthlyLimit: ils('90000'), blockedMccs: ['7995'], allowedCountries: ['IL'], atm: true, online: false, agentPurchases: { mode: 'under_amount', underAmount: { minor: '500', currency: 'USD' } } };
+  const LOCKS = ['dailyLimit', 'monthlyLimit', 'blockedMccs', 'allowedCountries', 'atm', 'online', 'agentPurchases'];
+  const NARROW: WireControls = { dailyLimit: ils('100'), blockedMccs: ['5813'], atm: false, online: false, agentPurchases: { mode: 'with_approval' } };
+  const FIRST = controlsToWire(DEFAULT_VIRTUAL_CONTROLS);
+  const later = (hours: number) => new Date(NOW.getTime() + hours * 3_600_000);
+  const set = (id: string, controls: WireControls, locks: string[]) => db4.query(`update cards.card set controls = $2, locked_by_funder = $3 where id = $1`, [id, JSON.stringify(controls), locks]);
+  const held = async (id: string) => (await db4.query<{ controls: WireControls; locked_by_funder: string[] }>(`select controls, locked_by_funder from cards.card where id = $1`, [id])).rows[0]!;
 
+  /** What the issuer is asked to issue, from here on. */
+  const asked = (issuer: Issuer) => {
+    const spy = vi.spyOn(issuer, 'issueCard');
+    return () => spy.mock.calls.map(([input]) => input.controls);
+  };
+
+  describe('a first order starts with the virtual card\'s controls and locks (TST-CRD-010, TST-CRD-003, REQ-CRD-010, REQ-CRD-003)', () => {
+    const virtualFlag = new StaticFlags(undefined, { 'card.virtual': true });
+    const virtualCards = (issuer: Issuer) => new CardService(db4, issuer, app4.services.kyc, virtualFlag);
+    /** A member whose virtual card has `controls` and `locks`. */
+    const withVirtual = async (controls: WireControls = SET, locks: string[] = LOCKS) => {
+      const m = await setup();
+      const cards = virtualCards(m.issuer);
+      const virtual = await cards.issueVirtual(m.member, NOW);
+      await set(virtual.id, controls, locks);
+      return { ...m, cards, virtual };
+    };
+
+    it('the issuer is sent them and the row keeps them', async () => {
+      const m = await withVirtual();
+      const sent = asked(m.issuer);
+      const first = await m.place('seed-first-key');
+      expect(sent()).toStrictEqual([controlsFromWire(SET)]);
+      expect(first.controls).toEqual(SET);
+      expect(first.lockedByFunder).toEqual(LOCKS);
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a member\'s change of a locked key on the physical card is refused', async () => {
+      const m = await withVirtual(SET, ['dailyLimit', 'online']);
+      const first = await m.place('seed-first-key');
+      const change = (patch: Parameters<CardService['updateControls']>[2], key: string) => m.cards.updateControls(m.member, first.id, patch, key, NOW, {});
+      await expect(change({ dailyLimit: ils('999999') }, 'seed-change-1')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(change({ online: true }, 'seed-change-2')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: ['dailyLimit', 'online'] });
+    });
+
+    it('the row keeps them whatever controls the issuer answers with', async () => {
+      const m = await withVirtual();
+      const real = m.issuer.issueCard.bind(m.issuer);
+      vi.spyOn(m.issuer, 'issueCard').mockImplementationOnce(async (input, key) => ({ ...(await real(input, key)), controls: DEFAULT_VIRTUAL_CONTROLS }));
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a closed virtual card still gives them', async () => {
+      const m = await withVirtual();
+      await db4.query(`update cards.card set status = 'closed' where id = $1`, [m.virtual.id]);
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('of two virtual cards, the one issued last gives them', async () => {
+      const m = await withVirtual();
+      await db4.query(`update cards.card set status = 'closed' where id = $1`, [m.virtual.id]);
+      const replaced = await m.cards.replaceVirtual(m.member, 'seed-replace-key', later(1), {});
+      await set(replaced.id, NARROW, ['dailyLimit']);
+      const first = await m.place('seed-first-key');
+      expect(await held(first.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
+    });
+
+    it('with no virtual card of their own the member gets the default controls and no lock', async () => {
+      await withVirtual();
+      const m = await setup();
+      const sent = asked(m.issuer);
+      const first = await m.place('seed-first-key');
+      expect(sent()).toStrictEqual([DEFAULT_VIRTUAL_CONTROLS]);
+      expect(await held(first.id)).toEqual({ controls: FIRST, locked_by_funder: [] });
+    });
+
+    it('a lost answer, a change to the virtual card and a repeat send the issuer the same and write the same locks', async () => {
+      const m = await withVirtual();
+      m.issuer.strict = true;
+      m.issuer.fault = 'after-card';
+      const sent = asked(m.issuer);
+      await expect(m.place('seed-lost-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await set(m.virtual.id, NARROW, ['dailyLimit']);
+      const first = await m.place('seed-lost-key');
+      expect(sent()).toStrictEqual([controlsFromWire(SET), controlsFromWire(SET)]);
+      expect(m.issued()).toBe(2);
+      expect((await m.rows()).map((r) => r.id)).toEqual([first.id]);
+      expect(await held(first.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('a lost answer, a first virtual card made meanwhile and a repeat send the defaults again', async () => {
+      const m = await setup();
+      m.issuer.strict = true;
+      m.issuer.fault = 'after-card';
+      const sent = asked(m.issuer);
+      await expect(m.place('seed-none-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const virtual = await virtualCards(m.issuer).issueVirtual(m.member, NOW);
+      await set(virtual.id, SET, LOCKS);
+      const first = await m.place('seed-none-key');
+      // The first try, the virtual card's own issue, the repeat.
+      expect(sent()).toStrictEqual([DEFAULT_VIRTUAL_CONTROLS, DEFAULT_VIRTUAL_CONTROLS, DEFAULT_VIRTUAL_CONTROLS]);
+      expect(await held(first.id)).toEqual({ controls: FIRST, locked_by_funder: [] });
+    });
+
+    it('two keys at once make one card, with the same controls', async () => {
+      const m = await withVirtual();
+      m.issuer.strict = true;
+      const sent = asked(m.issuer);
+      const results = await Promise.allSettled([m.place('seed-once-key-a'), m.place('seed-once-key-b')]);
+      const ids = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value.id] : []));
+      expect(ids.length).toBeGreaterThan(0);
+      const rows = await m.rows();
+      expect(rows).toHaveLength(1);
+      expect(new Set(ids)).toEqual(new Set([rows[0]!.id]));
+      for (const c of sent()) expect(c).toStrictEqual(controlsFromWire(SET));
+      expect(await held(rows[0]!.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
+    });
+
+    it('an order after a close takes the closed physical card\'s, not the virtual card\'s', async () => {
+      const m = await withVirtual();
+      const first = await m.place('seed-first-key');
+      await set(first.id, NARROW, ['dailyLimit']);
+      await m.service.close(m.member, first.id, 'lost', 'seed-close-key', NOW);
+      const next = await m.place('seed-next-key');
+      expect(await held(next.id)).toEqual({ controls: NARROW, locked_by_funder: ['dailyLimit'] });
+    });
+  });
+
+  describe('an order after a close keeps the card it replaces (TST-CRD-005, TST-CRD-009, REQ-CRD-005, REQ-CRD-009)', () => {
     /** A member whose first physical card, with `controls` and `locks`, is closed. */
     const afterClose = async (controls: WireControls = SET, locks: string[] = LOCKS) => {
       const m = await setup();
@@ -749,12 +871,6 @@ describe('one order at a time (T-1927)', () => {
       await m.service.close(m.member, first.id, 'lost', 'keep-close-key', NOW);
       return { ...m, first };
     };
-    /** What the issuer is asked to issue, from here on. */
-    const asked = (issuer: Issuer) => {
-      const spy = vi.spyOn(issuer, 'issueCard');
-      return () => spy.mock.calls.map(([input]) => input.controls);
-    };
-
     it('the new card has the limits, blocked categories, countries, cash machine, online and agent settings, and the funder\'s locks', async () => {
       const m = await afterClose();
       const sent = asked(m.issuer);
@@ -819,25 +935,6 @@ describe('one order at a time (T-1927)', () => {
       for (const c of sent()) expect(c).toStrictEqual(controlsFromWire(SET));
       expect(m.issued()).toBe(2);
       expect(await held(open[0]!.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
-    });
-
-    it('a first order has the controls of a new card and no lock, and a virtual card\'s settings, open or closed, take no part', async () => {
-      const m = await setup();
-      const cards = new CardService(db4, m.issuer, app4.services.kyc, new StaticFlags(undefined, { 'card.virtual': true }));
-      const virtual = await cards.issueVirtual(m.member, NOW);
-      await set(virtual.id, NARROW, ['dailyLimit']);
-      const sent = asked(m.issuer);
-      const first = await m.place('keep-first-key');
-      expect(sent()).toStrictEqual([DEFAULT_VIRTUAL_CONTROLS]);
-      expect(await held(first.id)).toEqual({ controls: FIRST, locked_by_funder: [] });
-      await set(first.id, SET, LOCKS);
-      await m.service.close(m.member, first.id, 'lost', 'keep-close-key', NOW);
-      const next = await m.place('keep-next-key');
-      expect(await held(next.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
-      await db4.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [virtual.id, later(5)]);
-      await m.service.close(m.member, next.id, 'lost', 'keep-close-key-2', NOW);
-      const third = await m.service.order(m.member, parseShipTo(HOME), 'keep-third-key', later(1), {});
-      expect(await held(third.id)).toEqual({ controls: SET, locked_by_funder: LOCKS });
     });
   });
 
