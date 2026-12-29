@@ -843,3 +843,138 @@ run "no_webhook_rule_without_an_allow_list" {
     error_message = "T-1934: an empty allow-list creates no rule, no IP set and no listener, as before"
   }
 }
+
+# T-2185: what the firewall's log holds, and how long the load balancers' own logs are kept.
+run "the_firewall_log_redacts_the_query_string_and_the_headers_that_can_carry_one_or_a_credential" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition = toset(flatten([for f in aws_wafv2_web_acl_logging_configuration.this.redacted_fields : [for h in f.single_header : h.name]])) == toset([
+      "authorization", "cookie", "referer", "stripe-signature", "workos-signature", "x-staff-session", "x-step-up", "x-webhook-signature", "x-zuz-console-access",
+    ])
+    error_message = "T-2185: every header that carries a token, a session secret, a signature or a query string is redacted"
+  }
+
+  assert {
+    condition     = length([for f in aws_wafv2_web_acl_logging_configuration.this.redacted_fields : f if length(f.query_string) == 1]) == 1
+    error_message = "T-2185: the query string is redacted"
+  }
+
+  assert {
+    condition     = length(aws_wafv2_web_acl_logging_configuration.this.redacted_fields) == 10
+    error_message = "T-2185: exactly ten fields are redacted; the path and the method stay readable"
+  }
+}
+
+run "the_firewall_log_keeps_blocked_and_counted_requests_only" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition     = [for f in aws_wafv2_web_acl_logging_configuration.this.logging_filter : f.default_behavior] == ["DROP"]
+    error_message = "T-2185: a request no filter keeps is not logged"
+  }
+
+  assert {
+    condition     = [for f in flatten([for l in aws_wafv2_web_acl_logging_configuration.this.logging_filter : [for x in l.filter : x]]) : "${f.behavior} ${f.requirement}"] == ["KEEP MEETS_ANY"]
+    error_message = "T-2185: the one filter keeps a request that meets any of its conditions"
+  }
+
+  assert {
+    condition     = toset(flatten([for l in aws_wafv2_web_acl_logging_configuration.this.logging_filter : [for f in l.filter : [for c in f.condition : [for a in c.action_condition : a.action]]]])) == toset(["BLOCK", "COUNT"])
+    error_message = "T-2185: a blocked request and a counted request are kept, an allowed one is not"
+  }
+
+  assert {
+    condition     = alltrue([for v in concat(aws_wafv2_web_acl.this.visibility_config[*], flatten([for r in aws_wafv2_web_acl.this.rule : r.visibility_config[*]])) : v.cloudwatch_metrics_enabled])
+    error_message = "T-2185: the web ACL and every rule still publish their metrics, whatever the log keeps"
+  }
+}
+
+run "load_balancer_logs_expire_after_30_days_and_other_logs_keep_their_time" {
+  command = plan
+
+  module {
+    source = "./modules/log-bucket"
+  }
+
+  variables {
+    name                = "zuz-test-logs"
+    access_log_prefixes = ["zuz-test", "zuz-test-internal"]
+  }
+
+  assert {
+    condition = { for r in aws_s3_bucket_lifecycle_configuration.this.rule : r.id => [r.status, r.filter[0].prefix, r.expiration[0].days, r.noncurrent_version_expiration[0].noncurrent_days] if r.id != "expire" } == {
+      "expire-access-logs-zuz-test"          = ["Enabled", "zuz-test/AWSLogs/", 30, 1]
+      "expire-access-logs-zuz-test-internal" = ["Enabled", "zuz-test-internal/AWSLogs/", 30, 1]
+    }
+    error_message = "T-2185: each load balancer's prefix, and no other, expires at 30 days, and the versioned copy goes a day later"
+  }
+
+  assert {
+    condition     = [for r in aws_s3_bucket_lifecycle_configuration.this.rule : [r.status, r.expiration[0].days, r.noncurrent_version_expiration[0].noncurrent_days] if r.id == "expire"] == [["Enabled", 400, 30]]
+    error_message = "T-2185: the bucket-wide rule keeps its times for every other log"
+  }
+}
+
+run "a_log_bucket_without_load_balancers_has_the_bucket_wide_rule_only" {
+  command = plan
+
+  module {
+    source = "./modules/log-bucket"
+  }
+
+  variables {
+    name = "zuz-test-logs"
+  }
+
+  assert {
+    condition     = [for r in aws_s3_bucket_lifecycle_configuration.this.rule : r.id] == ["expire"]
+    error_message = "T-2185: no prefix named, no extra rule"
+  }
+}
+
+run "an_empty_access_log_prefix_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/log-bucket"
+  }
+
+  variables {
+    name                = "zuz-test-logs"
+    access_log_prefixes = [""]
+  }
+
+  expect_failures = [var.access_log_prefixes]
+}
+
+# A child module's resources cannot be read from a root's assert, so the wiring is read from the files: the names of the load balancers a root
+# builds are the prefixes its log bucket expires.
+run "each_environment_names_all_its_load_balancers_to_its_log_bucket" {
+  command = plan
+
+  module {
+    source = "./modules/log-bucket"
+  }
+
+  variables {
+    name = "zuz-test-logs"
+  }
+
+  assert {
+    condition = var.name != "" && alltrue([for e in ["staging", "prod"] :
+      length(regexall("modules/alb\"", file("envs/${e}/main.tf"))) == 2 &&
+      join(", ", flatten(regexall("modules/alb\"\\s+name\\s+=\\s+([^\\n]+)", file("envs/${e}/main.tf")))) ==
+      try(regex("modules/log-bucket\"\\s+name[^\\n]+\\s+access_log_prefixes\\s+=\\s+\\[([^\\]]+)\\]", file("envs/${e}/main.tf"))[0], "")
+    ])
+    error_message = "T-2185: envs/staging and envs/prod pass the name of every load balancer they build to the log bucket"
+  }
+}

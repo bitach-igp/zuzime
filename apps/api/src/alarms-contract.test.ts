@@ -124,6 +124,7 @@ describe('runbook alert table and alarms (T-0054)', () => {
       staff_deprovision_lag: ['staff.deprovision_lag_s', []],
       auth_alert_undelivered: ['auth.alert_undelivered', []],
       zuz_staff_sign_in_failures: ['zuz_staff.sign_in_failures', []],
+      notice_failed: ['notice.failed', []],
     };
     for (const [resource, [metric, dims]] of Object.entries(expected)) {
       const body = new RegExp(`resource "aws_cloudwatch_metric_alarm" "${resource}" \\{([\\s\\S]*?)\\n\\}`).exec(src)?.[1];
@@ -169,6 +170,41 @@ describe('runbook alert table and alarms (T-0054)', () => {
     const alarmed = new Set([...src.matchAll(/metric_name\s*=\s*"([^"]+)"/g)].map((m) => m[1] ?? ''));
     for (const r of rows) for (const name of [...r.matchAll(/`([a-z_.]+\.[a-z_.]+)`/g)].map((m) => m[1] ?? '')) expect(alarmed.has(name), `${name} has an alarm but is listed as mailed only`).toBe(false);
     expect(METRIC_DEFS['zuz_staff.sign_in_failures'].dimensions).toEqual([]);
+  });
+
+  it('every application metric an alarm or a dashboard widget names is one the apps declare, with its exact dimensions (T-2188, TST-NOT-001, TST-NOT-002)', () => {
+    const dimensionsOf = (name: string): string[] | undefined => {
+      const def = (METRIC_DEFS as Record<string, { dimensions: readonly string[] } | undefined>)[name];
+      return def ? [...def.dimensions].sort() : undefined;
+    };
+    const src = moduleSource();
+    const alarms = [...src.matchAll(/^resource "aws_cloudwatch_metric_alarm" "(\w+)" \{([\s\S]*?)\n\}/gm)].filter((m) => /^\s*namespace\s*=\s*local\.namespace$/m.test(m[2] ?? ''));
+    expect(alarms.length).toBeGreaterThanOrEqual(20);
+    for (const [, resource, body = ''] of alarms) {
+      const metric = /metric_name\s*=\s*"([^"]+)"/.exec(body)?.[1] ?? '';
+      const set = /dimensions = \{([\s\S]*?)\}/.exec(body)?.[1] ?? '';
+      expect([...set.matchAll(/^\s*([A-Za-z]+)\s*=/gm)].map((m) => m[1]).sort(), `alarm ${resource}: ${metric}`).toEqual(dimensionsOf(metric));
+    }
+    // A widget's series is [namespace, metric, dimension name, value, ..., { options }]; the names are the quoted strings, the values are expressions.
+    const series = [...src.matchAll(/\[local\.namespace, "([^"]+)"([^{\]]*)\{/g)];
+    expect(series).toHaveLength([...src.matchAll(/\[local\.namespace,/g)].length);
+    for (const [, metric = '', rest = ''] of series) expect([...rest.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort(), `widget: ${metric}`).toEqual(dimensionsOf(metric));
+    const shown = series.map((m) => m[1]);
+    const sent = read('apps/worker/src/jobs.ts') + read('apps/worker/src/notify/webhook-delivery.ts');
+    for (const name of ['notice.failed', 'webhook.delivery_succeeded', 'webhook.delivery_failed', 'webhook.delivery_exhausted', 'webhook.delivery_deferred']) {
+      expect(shown, `widget: ${name}`).toContain(name);
+      expect(sent, `the worker sends ${name}`).toContain(`'${name}':`);
+    }
+  });
+
+  it('five failed notices in 15 minutes open a ticket through RUN-05 and never page (T-2188, TST-NOT-002)', () => {
+    const body = /resource "aws_cloudwatch_metric_alarm" "notice_failed" \{([\s\S]*?)\n\}/.exec(moduleSource())?.[1] ?? '';
+    expect(body).toContain('alarm_actions       = [local.tickets_arn]');
+    expect(body).not.toContain('pages_arn');
+    expect(body).toMatch(/alarm_description\s*=\s*"Notices failed \(ticket\).*RUN-05/);
+    const runbook = read('docs/runbooks/RUN-05-webhook-backlog.md');
+    expect(runbook).toMatch(/^## Notices that failed/m);
+    for (const name of ['notice.failed', 'webhook.delivery_succeeded', 'webhook.delivery_failed', 'webhook.delivery_exhausted', 'webhook.delivery_deferred']) expect(runbook).toContain(`\`${name}\``);
   });
 
   it('provider.error splits by provider only as a second dimension set, and webhook.rejected has no alarm (T-0689)', () => {
