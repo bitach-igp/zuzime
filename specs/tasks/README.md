@@ -1563,4 +1563,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2140](T-2140.md) | INS | The funder and recipient invite flags name the approval their messages need (reviewer-money) | REQ-INS-002, REQ-NOT-001 | BUILT 2026-12-29 (#1699). |
 | [T-2263](T-2263.md) | TEST | The add-on order test looks for a cost that a random id does not contain (reviewer) | REQ-MKT-001 | BUILT 2026-12-29 (#1707). |
 | [T-2270](T-2270.md) | WAL | Once a rail load's payment is known to have come back, no bank call for its top-up starts (after T-2087; reviewer-money) | REQ-WAL-016 | later · CODED 2026-12-29 (PR #1711); the review is owed. Was: SLICED 2026-12-29. |
-| [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR pending); the review is owed. |
+| [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR #1714); the review is owed. |
