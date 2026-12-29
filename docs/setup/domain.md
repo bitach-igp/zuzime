@@ -70,9 +70,9 @@ Verify, then switch:
 ## Interim Coming Soon page (T-1383)
 
 Until the real site is live (`envs/prod`'s `module.web`, see below), `https://zuzime.com` and `https://www.zuzime.com` can show a static
-"ZuZ, coming soon" page from AWS. It lives in `envs/shared` (`interim-site.tf`, the page in `interim-site/index.html`) and is **off by default**:
+company page from AWS (it began as a "ZuZ, coming soon" page). It lives in `envs/shared` (`interim-site.tf`, the page in `interim-site/index.html`) and is **off by default**:
 with `interim_site_enabled` false the plan is unchanged. It is one self-contained HTML page (no external assets, no scripts, light and dark,
-English with a Hebrew line).
+English with a Hebrew section).
 
 What turning it on creates, all in `club-shared`: a private S3 bucket `zuz-interim-site-<shared_account_id>` (every public access block on,
 SSE-S3, versioning, access logs to the shared log bucket); a CloudFront distribution (Origin Access Control, `http` redirects to `https`,
