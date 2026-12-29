@@ -18,7 +18,7 @@ export function signStandardWebhook(secret: string, id: string, timestampSec: nu
 }
 
 export class EventsSimulator implements EventsPort {
-  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string; rotatedAt?: string }>();
+  private readonly endpoints = new Map<string, Endpoint & { previousSecret?: string }>();
   private readonly messages = new Map<string, { event: OutboundEvent; body: string }>();
   private readonly attempts = new Map<string, DeliveryAttempt[]>();
   private readonly idem = new IdempotencyStore<unknown>();
@@ -35,11 +35,14 @@ export class EventsSimulator implements EventsPort {
 
   async createEndpoint(input: { institutionId: string; url: string; eventTypes: readonly OutboundEventType[] }, key: string): Promise<Endpoint> {
     if (!/^https:\/\//.test(input.url)) throw new EventsError('VALIDATION_FAILED', 'Endpoints must be https');
-    return (await this.idem.run(key, async () => {
+    const endpointId = (await this.idem.run(key, async () => {
       const ep: Endpoint = { endpointId: this.ids.next(), institutionId: input.institutionId, url: input.url, secret: newSecret(), eventTypes: input.eventTypes, active: true };
       this.endpoints.set(ep.endpointId, ep);
-      return { ...ep };
-    })) as Endpoint;
+      return ep.endpointId;
+    })) as string;
+    // A repeated key answers the endpoint as it is now.
+    const { previousSecret: _p, previousSecretValidUntil: _u, ...current } = this.mustEndpoint(endpointId);
+    return current;
   }
 
   async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {

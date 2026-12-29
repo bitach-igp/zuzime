@@ -109,7 +109,9 @@ export class StripeBillingAdapter implements BillingPort {
       // `status: all`: without it Stripe leaves the cancelled ones out.
       const page = await this.call(
         () => this.client.get('/v1/subscriptions', { customer: customerId, status: 'all', limit: 100n, ...(after ? { starting_after: after } : {}) }),
-        { missing: () => new BillingError('UNKNOWN_CUSTOMER', customerId) },
+        // T-2259: UNKNOWN_CUSTOMER says the customer holds nothing, so only Stripe naming the customer as missing on the first page is
+        // one. A bare 404, or something missing on a later page (the cursor), is a list that was not read.
+        { missing: (e) => (!after && e.code === 'resource_missing' && (e.param ?? 'customer') === 'customer' ? new BillingError('UNKNOWN_CUSTOMER', customerId) : undefined) },
       );
       if (!Array.isArray(page['data']) || typeof page['has_more'] !== 'boolean') throw unexpected('subscription list shape');
       let last: string | undefined;
@@ -228,7 +230,7 @@ export class StripeBillingAdapter implements BillingPort {
   }
 
   /** Runs one vendor call and maps vendor failures to BillingError. Never retries. `refused` names a request the vendor would not run (400, 402). */
-  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => BillingError; refused?: (why: string) => BillingError } = {}): Promise<Record<string, unknown>> {
+  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: (e: StripeApiError) => BillingError | undefined; refused?: (why: string) => BillingError } = {}): Promise<Record<string, unknown>> {
     try {
       return await fn();
     } catch (e) {
@@ -236,7 +238,8 @@ export class StripeBillingAdapter implements BillingPort {
       if (e instanceof StripeTransportError) throw new BillingError('PROVIDER_UNAVAILABLE', e.message);
       if (e instanceof StripeApiError) {
         if (e.isOutage || NO_ANSWER.has(e.status)) throw new BillingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
-        if (e.isMissing && map.missing) throw map.missing();
+        const missing = e.isMissing ? map.missing?.(e) : undefined;
+        if (missing) throw missing;
         if (e.type === 'card_error') throw new BillingError('CARD_DECLINED', e.declineCode ?? e.code ?? 'card_declined');
         if (e.type === 'idempotency_error') throw new BillingError('INVALID_STATE', 'Idempotency key reused with different parameters');
         const why = `Stripe refused the request (${e.code ?? e.type})`;
