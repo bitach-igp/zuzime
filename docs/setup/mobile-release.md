@@ -230,6 +230,24 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
    rollout plan 3.6), privacy policy URL (T-0048 page on `zuzime.com`), ads (none), app access (section 8).
 6. Internal testing track first; then closed testing with the cohort.
 
+### Store records (2026-12-29)
+
+The Play app exists: name **ZuZ**, package `com.zuzime.app`, **Free**, app id 4974148571697859463.
+
+Content rating answers given on 2026-12-29:
+
+| Question | Answer |
+|---|---|
+| User content sharing | Yes (the member-written note on payment requests) |
+| Interactions limited to invited people | Yes |
+| Block, report or moderation | No |
+| Online content | Yes (eSIM and insurance offers) |
+| Digital goods | No |
+| Cash rewards | No (referrals are counted only; submit the questionnaire again if T-1111 adds ambassador pay) |
+| Advertising ID | Not used |
+
+A change in the app that changes an answer means a new questionnaire before that build is released.
+
 ## 6. Expo and GitHub: H items, and how to produce signed artifacts
 
 1. Create the Expo organization account and a project for `apps/mobile`. From `apps/mobile` run `eas init` once (a person, logged in),
