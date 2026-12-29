@@ -29,9 +29,9 @@ shows them as skipped.
 `pnpm.auditConfig.ignoreGhsas` in `package.json` lists each advisory the audit job accepts. Each one sits
 in developer tooling that never reaches an app bundle or a server, and has no patched release on the line
 that tooling uses. An entry comes out once its tool ships a fix. Where a patched release exists but the tool's own
-range has not reached it, `pnpm.overrides` pins the patched line instead (2026-10-31: `node-forge`, now ^1.4.4, through
+range has not reached it, `pnpm.overrides` pins the patched line instead (2026-10-31: `node-forge`, now ^1.5.0, through
 `@expo/cli`, for GHSA-7wch-p9px-956x, -jc66-7q78-782g, -8hrf-8g6f-7xwp, -hqq3-7jhf-c5jx, -5x38-2vff-x55p and the
-earlier -86w9-cpqp-85rv).
+earlier -86w9-cpqp-85rv; 2026-12-29 adds -9qhm-wq3j-j774 and -q5xr-2c22-5qfr).
 
 | Advisory | Package, and who brings it | Why it is accepted | Added |
 |---|---|---|---|
