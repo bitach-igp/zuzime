@@ -66,7 +66,7 @@ export class InHouseEvents implements EventsPort {
       await this.d.secrets.remove(endpointId);
       throw unknownEndpoint();
     }
-    return { ...stored, secret: secret.current };
+    return { ...stored, secret: secret.current, ...(secret.rotatedAt ? { rotatedAt: secret.rotatedAt } : {}) };
   }
 
   async rotateSecret(endpointId: string, key: string): Promise<RotatedEndpoint> {

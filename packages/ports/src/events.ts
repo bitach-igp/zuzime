@@ -18,6 +18,8 @@ export interface Endpoint {
   secret: string;
   /** Previous secret, valid until this time (24 h overlap). */
   previousSecretValidUntil?: string;
+  /** When the rotation that made `secret` happened; absent before the first. */
+  rotatedAt?: string;
   eventTypes: readonly OutboundEventType[];
   active: boolean;
 }
@@ -54,6 +56,10 @@ export interface RotatedEndpoint extends Endpoint {
 }
 
 export interface EventsPort {
+  /**
+   * A repeat of the key creates nothing: it answers the endpoint with its current secret, and `rotatedAt` when a rotation made
+   * that secret. The key of a deleted endpoint is UNKNOWN_ENDPOINT.
+   */
   createEndpoint(input: { institutionId: string; url: string; eventTypes: readonly OutboundEventType[] }, idempotencyKey: string): Promise<Endpoint>;
   /**
    * The replaced secret stays valid for 24 h. A rotation with another key inside that time keeps only the secret it replaces:
