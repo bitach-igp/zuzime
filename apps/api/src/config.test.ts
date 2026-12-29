@@ -1727,7 +1727,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
         expect(() => load(bound(vendor, key, names, channel))).not.toThrow();
         expect(() => load(bound(vendor, key, [...names, 'a.extra'], channel))).not.toThrow();
       }
-      for (const gone of names.filter((n) => n !== 'auth.otp')) {
+      for (const gone of names.filter((n) => n !== 'auth.otp' && !Object.hasOwn(TEMPLATES_LEFT_OUT, n))) {
         const rest = names.filter((n) => n !== gone);
         for (const load of [loadApiConfig, loadWorkerConfig]) {
           const e = thrown(() => load(bound(vendor, key, rest, channel)));
@@ -1774,7 +1774,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
     const real = thrown(() => loadApiConfig({ ...bound('eum-sms', 'EUM_SMS_TEMPLATES', rest.slice(1), 'sms'), PROVIDER_AUTH_OTP: 'eum-sms' }));
     expect([times(said(real), 'auth.otp'), times(said(real), rest[0]!)]).toEqual([1, 1]);
 
-    const emails = templatesFor(copy, 'email');
+    const emails = templatesFor(copy, 'email').filter((n) => !Object.hasOwn(TEMPLATES_LEFT_OUT, n));
     const staffless = thrown(() => loadApiConfig({ ...bound('ses', 'SES_TEMPLATES', emails.slice(1), 'email'), STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' }));
     for (const name of [emails[0]!, 'zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued']) expect(times(said(staffless), name), name).toBe(1);
   });

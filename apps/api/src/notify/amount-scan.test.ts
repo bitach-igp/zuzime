@@ -12,6 +12,7 @@ const refused = (source: string): string[] => notices('x.ts', source).flatMap((n
 
 /** Each file with an amount in a notice, and the templates it sends one in. */
 const SENDERS: Record<string, readonly string[]> = {
+  'apps/api/src/notify/member-mails.ts': ['wallet.load.receipt'],
   'apps/api/src/p2p/request-notices.ts': ['p2p.request_received', 'p2p.request_declined'],
   'apps/api/src/p2p/send.ts': ['money.p2p_received'],
   'apps/api/src/payouts/service.ts': ['money.payout_checking', 'money.payout_failed'],
