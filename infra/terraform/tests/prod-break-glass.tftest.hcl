@@ -65,6 +65,7 @@ run "trust_names_the_shared_root_and_the_permission_set_patterns" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -173,6 +174,7 @@ run "principal_in_var_account_id_is_refused_when_the_caller_identity_differs" {
     region                     = "us-east-1"
     shared_account_id          = "111111111111"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -208,6 +210,7 @@ run "principal_in_the_caller_identity_account_is_refused_when_account_id_differs
     region                     = "us-east-1"
     shared_account_id          = "444444444444"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -238,6 +241,7 @@ run "principal_that_is_another_account_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -268,6 +272,7 @@ run "principal_that_is_a_role_outside_the_sso_path_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -298,6 +303,7 @@ run "principal_that_is_a_user_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -328,6 +334,7 @@ run "principal_that_is_a_bare_wildcard_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -358,6 +365,7 @@ run "principal_that_is_an_sso_path_without_the_permission_set_name_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -389,6 +397,7 @@ run "pattern_ending_in_a_star_id_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -419,6 +428,7 @@ run "pattern_naming_every_permission_set_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -449,6 +459,7 @@ run "pattern_with_a_star_inside_the_set_name_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -479,6 +490,7 @@ run "pattern_with_no_set_name_before_the_id_is_refused" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -509,6 +521,7 @@ run "named_sets_with_and_without_a_region_segment_are_accepted" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -542,6 +555,7 @@ run "empty_list_creates_no_role" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }

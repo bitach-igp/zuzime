@@ -961,6 +961,50 @@ describe('TST-INS-031: staging can pass the member app origin (T-2093)', () => {
   });
 });
 
+// T-2187: the links in a message open on the member app or the console, so the services that send them are given both origins.
+describe('TST-INS-002, TST-AGT-001: the api and worker get the origins their links open on (T-2187)', () => {
+  const root = (env: string) => read(`infra/terraform/envs/${env}/main.tf`);
+  const environment = (hcl: string, name: string): string => {
+    const start = hcl.indexOf(`\nmodule "${name}" {`);
+    expect(start, name).toBeGreaterThan(-1);
+    return /^ {2}environment\s*=\s*merge\([^\n]*/m.exec(hcl.slice(start, hcl.indexOf('\n}', start)))?.[0] ?? '';
+  };
+
+  it.each(['staging', 'prod'])('%s passes both keys to the api and worker, and neither to the card decision service', (env) => {
+    const hcl = root(env);
+    for (const map of ['member_app_env', 'console_origin_env']) {
+      for (const name of ['api', 'worker']) expect(environment(hcl, name), `${name} ${map}`).toContain(`local.${map}`);
+      expect(environment(hcl, 'jit')).toMatch(/SERVICE_ROLE = "jit"/);
+      // The definition and the two merges are the only uses, so no other service or shared map carries it.
+      expect(hcl.match(new RegExp(`\\b${map}\\b`, 'g')), map).toHaveLength(3);
+    }
+    for (const key of ['MEMBER_APP_URL', 'CONSOLE_WEB_ORIGIN']) expect(hcl.match(new RegExp(key, 'g')), key).toHaveLength(1);
+  });
+
+  it.each(['staging', 'prod'])('%s takes the console origin from the host its console service answers on', (env) => {
+    const hcl = root(env);
+    expect(hcl).toMatch(/^ {2}console_origin_env\s*=\s*tomap\(\{ CONSOLE_WEB_ORIGIN = "https:\/\/\$\{local\.hosts\.console\}" \}\)$/m);
+    expect(hcl).toMatch(/host_headers\s*=\s*\[local\.hosts\.console\]/);
+  });
+
+  it('prod asks for the member app origin and holds it to the rule staging has', () => {
+    const variable = (env: string) => /variable "member_app_url" \{[\s\S]*?\n\}/.exec(read(`infra/terraform/envs/${env}/variables.tf`))?.[0] ?? '';
+    const pattern = (env: string) => /can\(regex\("([^"\\]+)", var\.member_app_url\)\)/.exec(variable(env))?.[1];
+    expect(root('prod')).toMatch(/^ {2}member_app_env\s*=\s*tomap\(\{ MEMBER_APP_URL = var\.member_app_url \}\)$/m);
+    expect(variable('prod')).toMatch(/type\s*=\s*string/);
+    expect(variable('prod')).not.toMatch(/^\s*default\s*=/m);
+    // The whole condition is the pattern: an empty value is refused as well.
+    expect(variable('prod')).toMatch(/condition\s*=\s*can\(regex\("[^"\\]+", var\.member_app_url\)\)$/m);
+    expect(pattern('prod')).toBeDefined();
+    expect(pattern('prod')).toBe(pattern('staging'));
+    const rule = new RegExp(pattern('prod')!);
+    expect(rule.test('https://app.example.com')).toBe(true);
+    for (const v of ['', 'http://app.example.com', 'https://app.example.com/', 'https://app.example.com/welcome', 'https://app.example.com:443', 'https://*.example.com', 'https://APP.example.com']) {
+      expect(rule.test(v), v).toBe(false);
+    }
+  });
+});
+
 // T-1825: the keys the config asks for with PROVIDER_EVENTS=in-house.
 describe('an environment that can run the in-house events adapter passes its keys (T-1825)', () => {
   /** The keys missing from a Terraform text that gives PROVIDER_EVENTS any value but the literal "sim". */
