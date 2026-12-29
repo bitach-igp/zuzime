@@ -34,7 +34,7 @@ export interface PerDiemRow {
   /** The bank's text, untrusted: shown as written, never read as an instruction. */
   memo?: string | undefined;
   /** T-1686: what our own booking says a row is, for a row that is one of our legs (the member only): the app shows its own copy for it, never a memo. */
-  leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal' | undefined;
+  leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'topup' | 'reversal' | undefined;
   /** T-1739: on a row of a send between members, the other person's name and the sender's note: member text, the member only. */
   counterparty?: string | undefined;
   note?: string | undefined;

@@ -7,6 +7,7 @@
 // rows left unmarked (deferred or thrown) do not hide the rows behind them. `released` is a settled load that was held, told to the purse owner;
 // `returned` is a failed load that was held and `failed` a failed load that was not, both told to the payer alone. A load that settled with no hold, an expired
 // page (PAGE_EXPIRED), a refusal for a closed account (MEMBER_CLOSED, or a `:closed` booking, whatever later failed the load), a card load and an institution's own funding (kind `deposit`) are never told.
+// A settled load on the per-diem rail (T-2091) gets no `released`: every one was held, a card one too, and the per-diem notices (T-1224) tell its credit. Its `returned` and `failed` are told as any other's.
 // The notice holds an amount (as text, T-1848) and the transfer id (`released`: what reached the purse, so the received side of a converted load; else what was paid): no name, failure code, provider or balance.
 //
 // The channel is the per-diem notices' (T-1613, T-1646): push to the most recently seen device with a token seen within PUSH_DEVICE_MAX_AGE_DAYS, else SMS; a
@@ -35,6 +36,7 @@ import { PAGE_EXPIRED } from './load-cases.ts';
 import { WALLET_FLAG } from './flag.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 import { PUSH_DEVICE_MAX_AGE_DAYS } from './per-diem-notices.ts';
+import { perDiemRailSql } from './per-diem-topup.ts';
 
 export const LOAD_NOTICE_MARKER_KIND = 'load_notice';
 export const LOAD_NOTICE_TRY_KIND = 'load_notice_try';
@@ -97,7 +99,7 @@ const OWED = `from ops.transfer t
            join ops.workflow_marker f on f.kind = 'load_method_family' and f.subject_id = t.id and f.seq = 0 and f.value in ('bank', 'hosted')
            cross join lateral (select exists (select 1 from ops.transfer_event e where e.transfer_id = t.id and e.to_state = 'pending_hold') as held) h
           where t.kind = 'load' and t.market = $1 and (t.updated_at, t.id) > ($2, $3)
-            and ((t.state = 'settled' and h.held) or (t.state = 'failed' and coalesce(t.failure_code, '') not in ($4, $5)))
+            and ((t.state = 'settled' and h.held and not ${perDiemRailSql('t.id')}) or (t.state = 'failed' and coalesce(t.failure_code, '') not in ($4, $5)))
             and not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
             and not exists (select 1 from ops.workflow_marker m where m.kind = $6 and m.subject_id = t.id and m.seq = 0)`;
 /** A load of `OWED` whose notice still waits: $7 the try-marker kind, $8 the run's time. */
