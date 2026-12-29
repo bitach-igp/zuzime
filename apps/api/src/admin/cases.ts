@@ -8,6 +8,7 @@
 // A job may add facts to an open case, so a case carries a version of its facts, and a decision that names one is taken
 // only while the case still has it (T-2001).
 // Resolving the case of a membership request that got no answer settles the request in the same transaction, and is finance's or an admin's (T-2162).
+// Such a case is not dismissed, whoever asks (T-2259).
 import { DomainError, ERROR_CODES, isUuidShape } from '@zuz/domain';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -437,8 +438,10 @@ export class OpsCases {
     if (refundId !== undefined) {
       throw new DomainError('VALIDATION_FAILED', `Refund ${refundId} is still open, so its case is neither resolved nor dismissed`, { reason: 'refund_open', refundId });
     }
-    // T-2162: the provider is read before the transaction; what it said is applied inside it. A dismissal reads and changes nothing.
-    const unanswered = decision === 'resolved' && current.kind === ORPHAN_SUBSCRIPTION_CASE && current.payload['reason'] === UNCONFIRMED_REASON;
+    // T-2162: the provider is read before the transaction; what it said is applied inside it.
+    const unanswered = current.kind === ORPHAN_SUBSCRIPTION_CASE && current.payload['reason'] === UNCONFIRMED_REASON;
+    // T-2259: only a resolution ends or links the request, so its case stays until it is resolved.
+    if (unanswered && decision === 'dismissed') throw new DomainError('IDEMPOTENCY_CONFLICT', 'The case of an unanswered membership request is resolved, not dismissed', { reason: 'request_resolve_only' });
     const ender = unanswered ? REQUEST_ENDERS.find((r) => (by.roles ?? [by.role]).includes(r)) : undefined;
     if (unanswered && !ender) throw new DomainError('FORBIDDEN', 'Only finance or an admin resolves the case of an unanswered membership request');
     const membershipId = unanswered ? uuidText(current.payload['membershipId']) : '';

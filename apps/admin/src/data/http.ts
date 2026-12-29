@@ -327,8 +327,11 @@ const fieldOf = (problem: object): string | undefined => {
   return typeof f === 'string' && f.length <= 64 && FIELD_SHAPE.test(f) ? f : undefined;
 };
 
-/** The conflicts on a case decision that the page words on their own: the case changed (T-2001), or why an unanswered membership request was not resolved (T-2221). */
-export const DECISION_REASONS: readonly string[] = ['case_changed', 'request_settling', 'unaccounted_subscription', 'more_than_one_subscription'];
+/**
+ * The conflicts on a case decision that the page words on their own: the case changed (T-2001), why an unanswered membership request was
+ * not resolved (T-2221), or that its case is not dismissed (T-2259).
+ */
+export const DECISION_REASONS: readonly string[] = ['case_changed', 'request_settling', 'unaccounted_subscription', 'more_than_one_subscription', 'request_resolve_only'];
 const decisionRefused = (e: unknown): never => {
   if (e instanceof ApiError && e.problem.code === 'IDEMPOTENCY_CONFLICT') {
     const { reason } = e.problem as { reason?: unknown };
