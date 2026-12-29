@@ -197,31 +197,31 @@ names in `POSTMARK_TEMPLATES`, mapped to your own template aliases).
   "zuz_staff.sign_in_failures": {
     "en": {
       "subject": "Zuz staff: five failed sign-ins",
-      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+      "html": "<p>Five failed passkey sign-ins in a row on {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
     },
     "he": {
       "subject": "Zuz staff: five failed sign-ins",
-      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+      "html": "<p>Five failed passkey sign-ins in a row on {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
     }
   },
   "zuz_staff.suspended": {
     "en": {
       "subject": "Zuz staff: account suspended",
-      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+      "html": "<p>{{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
     },
     "he": {
       "subject": "Zuz staff: account suspended",
-      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+      "html": "<p>{{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
     }
   },
   "zuz_staff.founding_issued": {
     "en": {
       "subject": "Zuz staff: founding code issued",
-      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+      "html": "<p>Issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
     },
     "he": {
       "subject": "Zuz staff: founding code issued",
-      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+      "html": "<p>Issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
     }
   }
 }
