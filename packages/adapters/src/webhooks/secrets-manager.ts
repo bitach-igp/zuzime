@@ -54,16 +54,24 @@ export class SecretsManagerWebhookSecrets implements WebhookSecretStore {
   // Private fields, so that inspecting or serialising the store shows none of them.
   readonly #client: SecretsClientLike;
   readonly #prefix: string;
+  readonly #kmsKeyId: string;
   readonly #clock: Clock;
   readonly #cache = new Map<string, { at: number; secret: WebhookSecret }>();
   /** Counts changes made here: a read that a change overtook is not cached. */
   #changes = 0;
 
-  constructor(deps: { client: SecretsClientLike; prefix: string; clock?: Clock }) {
+  constructor(deps: { client: SecretsClientLike; prefix: string; kmsKeyId: string; clock?: Clock }) {
     if (deps.prefix.length > MAX_PREFIX || !PREFIX.test(deps.prefix)) throw new Error('Invalid webhook secret prefix');
+    if (!deps.kmsKeyId) throw new Error('Webhook secrets need a KMS key');
     this.#client = deps.client;
     this.#prefix = deps.prefix;
+    this.#kmsKeyId = deps.kmsKeyId;
     this.#clock = deps.clock ?? { now: () => new Date() };
+  }
+
+  /** The KMS key every secret is created under. */
+  get kmsKeyId(): string {
+    return this.#kmsKeyId;
   }
 
   async get(endpointId: string): Promise<WebhookSecret | undefined> {
@@ -84,7 +92,7 @@ export class SecretsManagerWebhookSecrets implements WebhookSecretStore {
   async create(endpointId: string, secret: string): Promise<WebhookSecret> {
     const name = this.#name(endpointId);
     try {
-      await this.#client.createSecret({ Name: name, SecretString: JSON.stringify({ current: secret, keys: [] } satisfies Stored) });
+      await this.#client.createSecret({ Name: name, SecretString: JSON.stringify({ current: secret, keys: [] } satisfies Stored), KmsKeyId: this.#kmsKeyId });
       return { current: secret };
     } catch (e) {
       // A secret scheduled for deletion belongs to a deleted endpoint and is not brought back.

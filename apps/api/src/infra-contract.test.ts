@@ -963,24 +963,59 @@ describe('TST-INS-031: staging can pass the member app origin (T-2093)', () => {
 
 // T-1825: the keys the config asks for with PROVIDER_EVENTS=in-house.
 describe('an environment that can run the in-house events adapter passes its keys (T-1825)', () => {
+  /** An HCL text without its comments; a `#` or `//` inside a string stays. */
+  const uncommented = (hcl: string): string => hcl.replace(/"(?:\\.|[^"\\\n])*"|#.*|\/\/.*|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? m : ''));
+  /** `key =` or `key :`, the key bare or quoted. */
+  const assigned = (key: string): string => `(?<![\\w.-])(?:"${key}"|${key})\\s*(?:=(?![=>])|:)`;
   /** The keys missing from a Terraform text that gives PROVIDER_EVENTS any value but the literal "sim". */
   const missing = (hcl: string): string[] => {
-    const code = hcl.replace(/^\s*#.*$/gm, '');
-    const chosen = [...code.matchAll(/\bPROVIDER_EVENTS\s*=\s*([^,}\n]+)/g)].some((m) => m[1]!.trim() !== '"sim"');
-    return chosen ? ['EVENTS_SECRET_PREFIX', 'AWS_REGION'].filter((k) => !new RegExp(`\\b${k}\\s*=`).test(code)) : [];
+    const code = uncommented(hcl);
+    const chosen = [...code.matchAll(new RegExp(`${assigned('PROVIDER_EVENTS')}\\s*([^,}\\n]+)`, 'g'))].some((m) => m[1]!.trim() !== '"sim"');
+    return chosen ? ['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID', 'AWS_REGION'].filter((k) => !new RegExp(assigned(k)).test(code)) : [];
   };
 
   it.each(['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf', 'infra/preview/main.tf'])('%s', (file) => {
     expect(missing(read(file))).toEqual([]);
   });
 
-  it('the rule names what is missing, for a literal or a variable', () => {
+  it('the rule names what is missing, for a literal or a variable, with the key bare or quoted', () => {
     for (const value of ['"in-house"', 'var.provider_events']) {
-      expect(missing(`  PROVIDER_EVENTS = ${value}\n`)).toEqual(['EVENTS_SECRET_PREFIX', 'AWS_REGION']);
-      expect(missing(`env = { PROVIDER_EVENTS = ${value}, AWS_REGION = var.region }`)).toEqual(['EVENTS_SECRET_PREFIX']);
-      expect(missing(`  PROVIDER_EVENTS = ${value}\n  EVENTS_SECRET_PREFIX = var.prefix\n  AWS_REGION = var.region\n`)).toEqual([]);
+      for (const q of ['', '"']) {
+        const key = (k: string): string => `${q}${k}${q}`;
+        expect(missing(`  ${key('PROVIDER_EVENTS')} = ${value}\n`)).toEqual(['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID', 'AWS_REGION']);
+        expect(missing(`env = { ${key('PROVIDER_EVENTS')} : ${value} }`)).toEqual(['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID', 'AWS_REGION']);
+        expect(missing(`env = { ${key('PROVIDER_EVENTS')} = ${value}, ${key('AWS_REGION')} = var.region }`)).toEqual(['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID']);
+        expect(missing(`  ${key('PROVIDER_EVENTS')} = ${value}\n  ${key('EVENTS_SECRET_PREFIX')} = var.prefix\n  ${key('EVENTS_SECRET_KMS_KEY_ID')} = var.key\n  ${key('AWS_REGION')} = var.region\n`)).toEqual([]);
+        expect(missing(`  ${key('PROVIDER_EVENTS')} = "sim"\n`)).toEqual([]);
+      }
     }
-    expect(missing('  PROVIDER_EVENTS = "sim"\n')).toEqual([]);
-    expect(missing('  # PROVIDER_EVENTS = "in-house"\n')).toEqual([]);
+  });
+
+  it('a comment sets no key', () => {
+    for (const comment of ['# "PROVIDER_EVENTS" = "in-house"', '// PROVIDER_EVENTS = "in-house"', '/* PROVIDER_EVENTS = "in-house" */', 'PORT = "3000" # PROVIDER_EVENTS = "in-house"']) {
+      expect(missing(`  ${comment}\n`), comment).toEqual([]);
+    }
+    expect(missing('  PROVIDER_EVENTS = "in-house" # EVENTS_SECRET_PREFIX = "x"\n  URL = "https://x.example/#a"\n  AWS_REGION = var.region\n')).toEqual(['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID']);
+  });
+
+  it.each(['staging', 'prod'])('%s: sim by default, and the keys go to the api and the worker only (T-2186)', (env) => {
+    const hcl = read(`infra/terraform/envs/${env}/main.tf`);
+    const body = (name: string): string => hcl.slice(hcl.indexOf(`module "${name}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${name}" {`) + 10));
+    expect(read(`infra/terraform/envs/${env}/variables.tf`)).toMatch(/variable "provider_events" \{[^}]*?default\s*=\s*"sim"/);
+    expect(uncommented(hcl)).toMatch(new RegExp(assigned('PROVIDER_EVENTS')));
+    for (const name of ['api', 'worker']) {
+      expect(body(name), name).toMatch(/environment\s*=\s*merge\([^\n]*local\.events_env/);
+      expect(body(name), name).toMatch(/task_policy_json\s*=\s*local\.task_policy_json/);
+    }
+    // The key the secrets are created under is the one the grant names.
+    expect(hcl).toMatch(/events_env\s*=[^\n]*EVENTS_SECRET_KMS_KEY_ID = module\.kms_secrets\.key_arn/);
+    expect(body('secrets')).toMatch(/kms_key_arn\s*=\s*module\.kms_secrets\.key_arn/);
+    expect(body('jit')).not.toMatch(/events_env|task_policy_json|PROVIDER_EVENTS/);
+  });
+
+  it.each(['staging', 'prod'])('%s: the API and the worker boot with the prefix (T-2186)', (env) => {
+    const prefix = /events_secret_prefix\s*=\s*"([^"]+)"/.exec(read(`infra/terraform/envs/${env}/main.tf`))?.[1]?.replace('${local.env}', env);
+    expect(prefix).toBe(`zuz/${env}/webhooks`);
+    expect((apiConfigSchema as unknown as { shape: Shape }).shape['EVENTS_SECRET_PREFIX']!.safeParse(prefix).success).toBe(true);
   });
 });

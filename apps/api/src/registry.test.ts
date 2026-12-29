@@ -1919,7 +1919,7 @@ describe('assertMemberCardBindings (T-1475, TST-CRD-005)', () => {
 describe('the events port (T-1825, REQ-NOT-002)', () => {
   const none = { query: async () => ({ rows: [], rowCount: 0 }) };
   const database = { ...none, transaction: async <T>(fn: (tx: SqlClient) => Promise<T>) => fn(none) };
-  const inHouse = { PROVIDER_INSTITUTION_BANKING: 'sim', PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks', AWS_REGION: 'il-central-1' } as const;
+  const inHouse = { PROVIDER_INSTITUTION_BANKING: 'sim', PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks', EVENTS_SECRET_KMS_KEY_ID: '00000000-0000-0000-0000-000000000000', AWS_REGION: 'il-central-1' } as const;
 
   it('by default, and on sim, it is the simulator', () => {
     for (const config of [{ PROVIDER_INSTITUTION_BANKING: 'sim' }, { ...inHouse, PROVIDER_EVENTS: 'sim' }] as const) {
@@ -1947,7 +1947,9 @@ describe('the events port (T-1825, REQ-NOT-002)', () => {
   it('its records are in Postgres, its secrets in Secrets Manager, and its requests go to public addresses only', async () => {
     const events = overridesFromConfig(inHouse, database).events!;
     expect(events.store(() => undefined)).toBeInstanceOf(PostgresWebhookStore);
-    expect(events.secrets(systemClock())).toBeInstanceOf(SecretsManagerWebhookSecrets);
+    const secrets = events.secrets(systemClock());
+    expect(secrets).toBeInstanceOf(SecretsManagerWebhookSecrets);
+    expect((secrets as SecretsManagerWebhookSecrets).kmsKeyId).toBe(inHouse.EVENTS_SECRET_KMS_KEY_ID);
     const refused = await events.transport('https://localhost/hook', { method: 'POST', deadlineMs: 2_000, maxBytes: 1 }).then(() => undefined, (e: unknown) => e);
     expect(refused).toBeInstanceOf(PinnedHttpsError);
     expect(refused).toMatchObject({ reason: 'address' });
@@ -1976,6 +1978,7 @@ describe('the events port (T-1825, REQ-NOT-002)', () => {
 
   it('fails closed on a missing key or a client that is not a Database, naming them and never a value', () => {
     expect(() => overridesFromConfig({ ...inHouse, EVENTS_SECRET_PREFIX: undefined }, database)).toThrow('PROVIDER_EVENTS=in-house needs EVENTS_SECRET_PREFIX');
+    expect(() => overridesFromConfig({ ...inHouse, EVENTS_SECRET_KMS_KEY_ID: undefined }, database)).toThrow('PROVIDER_EVENTS=in-house needs EVENTS_SECRET_KMS_KEY_ID');
     expect(() => overridesFromConfig({ ...inHouse, AWS_REGION: undefined }, database)).toThrow('PROVIDER_EVENTS=in-house needs AWS_REGION');
     expect(() => overridesFromConfig(inHouse, none)).toThrow(/Database/);
   });

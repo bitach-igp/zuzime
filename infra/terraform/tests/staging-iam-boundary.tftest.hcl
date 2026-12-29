@@ -169,8 +169,8 @@ run "the_boundary_is_a_ceiling_with_denies" {
   assert {
     condition = alltrue([
       for s in data.aws_iam_policy_document.deploy_boundary.statement : contains(["Allow", "Deny"], s.effect) && length(s.condition) == 0
-    ]) && toset([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.sid]) == toset(["Ceiling", "DenyRecordWrites", "DenyIamWrites", "DenyDeployRoles"])
-    error_message = "the boundary holds Ceiling, DenyRecordWrites, DenyIamWrites and DenyDeployRoles, all unconditional"
+    ]) && toset([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.sid]) == toset(["Ceiling", "DenyRecordWrites", "DenyIamWrites", "DenyDeployRoles", "SecretWrites"])
+    error_message = "the boundary holds Ceiling, DenyRecordWrites, DenyIamWrites, DenyDeployRoles and SecretWrites, all unconditional"
   }
 
   assert {
@@ -236,6 +236,19 @@ run "the_boundary_is_a_ceiling_with_denies" {
         for s in data.aws_iam_policy_document.deploy_boundary.statement : s.resources if s.sid == "DenyDeployRoles"
     ])) == toset(["arn:aws:iam::444444444444:role/zuz-deploy", "arn:aws:iam::444444444444:role/zuz-deploy-record"])
     error_message = "a bounded role may neither pass nor assume zuz-deploy or zuz-deploy-record"
+  }
+
+  # T-2186: a secret is written under the events prefix only.
+  assert {
+    condition = one([
+      for s in data.aws_iam_policy_document.deploy_boundary.statement : s if s.sid == "SecretWrites"
+      ]).effect == "Deny" && toset(one([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.actions if s.sid == "SecretWrites"])) == toset([
+      "secretsmanager:Create*", "secretsmanager:Delete*", "secretsmanager:Put*", "secretsmanager:Update*", "secretsmanager:Restore*", "secretsmanager:Rotate*",
+      "secretsmanager:Cancel*", "secretsmanager:Replicate*", "secretsmanager:Remove*", "secretsmanager:Stop*", "secretsmanager:Tag*", "secretsmanager:Untag*",
+      ]) && toset(one([
+        for s in data.aws_iam_policy_document.deploy_boundary.statement : s.not_resources if s.sid == "SecretWrites"
+    ])) == toset(["arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/webhooks/*"])
+    error_message = "SecretWrites denies every write of a secret outside zuz/staging/webhooks/"
   }
 }
 
@@ -488,4 +501,136 @@ run "nothing_new_refuses_deploy_yml_before_the_cutover" {
     condition     = one([for s in data.aws_iam_policy_document.deploy_iam.statement : s.effect if s.sid == "ReadBoundary"]) == "Allow"
     error_message = "the refresh of the boundary policy works as zuz-deploy before the cut-over"
   }
+}
+
+# ---- the in-house events adapter (T-2186) ------------------------------------------------------------------------------------------
+
+run "events_are_simulated_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  assert {
+    condition = var.provider_events == "sim" && alltrue([
+      for m in concat(values(module.api), values(module.worker), values(module.jit)) :
+      length(setintersection(keys(m.environment), ["PROVIDER_EVENTS", "EVENTS_SECRET_PREFIX", "EVENTS_SECRET_KMS_KEY_ID"])) == 0
+    ])
+    error_message = "sim is the default and gives no task a key"
+  }
+
+  assert {
+    condition     = local.task_policy_json == one(module.ses[*].task_policy_json) && length(module.secrets.events_statements) == 0
+    error_message = "with sim the task roles' policy is the send policy, or none"
+  }
+}
+
+run "in_house_events_reach_the_api_and_the_worker" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_events = "in-house"
+  }
+
+  override_module {
+    target  = module.kms_secrets
+    outputs = { key_arn = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002", key_id = "00000000-0000-0000-0000-000000000002" }
+  }
+
+  assert {
+    condition = alltrue([
+      for m in concat(values(module.api), values(module.worker)) :
+      m.environment["PROVIDER_EVENTS"] == "in-house" && m.environment["EVENTS_SECRET_PREFIX"] == "zuz/staging/webhooks" && m.environment["EVENTS_SECRET_KMS_KEY_ID"] == "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002" && m.environment["AWS_REGION"] == "il-central-1"
+    ])
+    error_message = "every api and worker gets the adapter, its prefix, the key the grant names and the region"
+  }
+
+  # The policy both roles are given (infra-contract.test.ts holds each module to it, and jit to none).
+  assert {
+    condition = jsonencode(jsondecode(local.task_policy_json).Statement) == jsonencode([
+      {
+        Sid    = "EventsSecrets"
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:CreateSecret", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
+          "secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage", "secretsmanager:DeleteSecret",
+        ]
+        Resource = ["arn:aws:secretsmanager:il-central-1:444444444444:secret:zuz/staging/webhooks/*"]
+      },
+      {
+        Sid       = "EventsSecretsKey"
+        Effect    = "Allow"
+        Action    = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource  = ["arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002"]
+        Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.il-central-1.amazonaws.com" } }
+      },
+    ])
+    error_message = "the task policy is the six calls under the prefix and the use of the key through Secrets Manager, and nothing else"
+  }
+
+  assert {
+    condition = alltrue([
+      for m in values(module.jit) :
+      length(setintersection(keys(m.environment), ["PROVIDER_EVENTS", "EVENTS_SECRET_PREFIX", "EVENTS_SECRET_KMS_KEY_ID"])) == 0
+    ])
+    error_message = "the card decision service gets no events key"
+  }
+}
+
+run "in_house_events_keep_the_send_policy" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_events = "in-house"
+    ses_enabled     = true
+    ses_region      = "il-central-1"
+  }
+
+  override_module {
+    target  = module.kms_secrets
+    outputs = { key_arn = "arn:aws:kms:il-central-1:444444444444:key/00000000-0000-0000-0000-000000000002", key_id = "00000000-0000-0000-0000-000000000002" }
+  }
+
+  assert {
+    condition = jsonencode(jsondecode(local.task_policy_json).Statement) == jsonencode(concat(
+      jsondecode(one(module.ses[*].task_policy_json)).Statement, module.secrets.events_statements
+    ))
+    error_message = "the send statements stay beside the events statements"
+  }
+}
+
+# Every id a first apply does not know stays unknown here (T-1543): the policy's existence is known all the same.
+run "in_house_events_plan_with_the_key_unknown" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_events = "in-house"
+  }
+}
+
+run "another_events_provider_is_refused" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_events = "svix"
+  }
+
+  expect_failures = [var.provider_events]
 }

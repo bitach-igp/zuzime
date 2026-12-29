@@ -165,3 +165,14 @@ variable "manage_account_public_access_block" {
   type        = bool
   default     = false
 }
+
+variable "provider_events" {
+  description = "Which adapter sends outbound webhooks: sim, or in-house (this repository's own, which keeps its signing secrets in Secrets Manager) (T-2186)."
+  type        = string
+  default     = "sim"
+
+  validation {
+    condition     = contains(["sim", "in-house"], var.provider_events)
+    error_message = "provider_events must be sim or in-house."
+  }
+}

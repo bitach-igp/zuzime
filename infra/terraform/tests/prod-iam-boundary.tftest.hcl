@@ -161,6 +161,25 @@ variables {
     runtime_logs_stay_open         = { action = "logs:PutLogEvents", resource = "arn:aws:logs:eu-west-1:333333333333:log-group:/zuz/prod/api:log-stream:x", denied = false }
     runtime_secret_read_stays_open = { action = "secretsmanager:GetSecretValue", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = false }
     rds_master_secret_stays_open   = { action = "secretsmanager:GetSecretValue", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:rds!db-00000000-0000-0000-0000-000000000000-AbCdEf", denied = false }
+    # T-2186: a secret is written under the events prefix only; every ZuZ secret stays readable.
+    events_secret_create            = { action = "secretsmanager:CreateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    events_secret_get               = { action = "secretsmanager:GetSecretValue", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    events_secret_describe          = { action = "secretsmanager:DescribeSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    events_secret_put               = { action = "secretsmanager:PutSecretValue", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    events_secret_stage             = { action = "secretsmanager:UpdateSecretVersionStage", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    events_secret_delete            = { action = "secretsmanager:DeleteSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/whe_0123456789abcdef0123456789abcdef-AbCdEf", denied = false }
+    runtime_secret_create           = { action = "secretsmanager:CreateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_put              = { action = "secretsmanager:PutSecretValue", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_stage            = { action = "secretsmanager:UpdateSecretVersionStage", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_delete           = { action = "secretsmanager:DeleteSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_policy           = { action = "secretsmanager:PutResourcePolicy", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_restore          = { action = "secretsmanager:RestoreSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_rotate           = { action = "secretsmanager:RotateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_replicate        = { action = "secretsmanager:ReplicateSecretToRegions", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    runtime_secret_tag              = { action = "secretsmanager:TagResource", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/db-app-password-AbCdEf", denied = true }
+    events_other_prefix_create      = { action = "secretsmanager:CreateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks-other/whe_0-AbCdEf", denied = true }
+    events_other_environment_create = { action = "secretsmanager:CreateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/staging/webhooks/whe_0-AbCdEf", denied = true }
+    events_bare_prefix_create       = { action = "secretsmanager:CreateSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks-AbCdEf", denied = true }
     # The carve-out is a read-only one: the other actions on an RDS-managed secret stay refused (review of T-1401).
     rds_master_secret_describe_stays_open = { action = "secretsmanager:DescribeSecret", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:rds!db-00000000-0000-0000-0000-000000000000-AbCdEf", denied = false }
     rds_master_secret_put_policy          = { action = "secretsmanager:PutResourcePolicy", resource = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:rds!db-00000000-0000-0000-0000-000000000000-AbCdEf", denied = true }
@@ -392,9 +411,9 @@ run "the_boundary_is_an_allow_list_with_denies_and_fences" {
   assert {
     condition = toset([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.sid]) == toset([
       "Ceiling", "DenyIamWrites", "DenyDeployRoles", "DenyBreakGlassAlarm", "DenyPipelineData", "ArtifactKey",
-      "LegacySecrets", "RdsSecretsReadOnly", "LegacyLogs", "SendFenceAll", "SendFenceManage", "TagKms",
-    ]) && length(data.aws_iam_policy_document.deploy_boundary.statement) == 12
-    error_message = "the boundary holds the Ceiling, T-1314's three IAM and alarm denies, the pipeline's data, the artifact key, one name fence each for secrets and logs, the send fences and the KMS tag fence; nothing else (the pipeline's service-level statements are outside the allow-list, so the ceiling refuses them)"
+      "LegacySecrets", "RdsSecretsReadOnly", "SecretWrites", "LegacyLogs", "SendFenceAll", "SendFenceManage", "TagKms",
+    ]) && length(data.aws_iam_policy_document.deploy_boundary.statement) == 13
+    error_message = "the boundary holds the Ceiling, T-1314's three IAM and alarm denies, the pipeline's data, the artifact key, one name fence each for secrets and logs, the secret writes, the send fences and the KMS tag fence; nothing else (the pipeline's service-level statements are outside the allow-list, so the ceiling refuses them)"
   }
 
   assert {
@@ -487,6 +506,19 @@ run "the_boundary_is_an_allow_list_with_denies_and_fences" {
     error_message = "RdsSecretsReadOnly denies every action but GetSecretValue and DescribeSecret on RDS-managed secrets (the carve-out of LegacySecrets is read-only)"
   }
 
+  # T-2186: a secret is written under the events prefix only.
+  assert {
+    condition = one([
+      for s in data.aws_iam_policy_document.deploy_boundary.statement : s if s.sid == "SecretWrites"
+      ]).effect == "Deny" && toset(one([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.actions if s.sid == "SecretWrites"])) == toset([
+      "secretsmanager:Create*", "secretsmanager:Delete*", "secretsmanager:Put*", "secretsmanager:Update*", "secretsmanager:Restore*", "secretsmanager:Rotate*",
+      "secretsmanager:Cancel*", "secretsmanager:Replicate*", "secretsmanager:Remove*", "secretsmanager:Stop*", "secretsmanager:Tag*", "secretsmanager:Untag*",
+      ]) && toset(one([
+        for s in data.aws_iam_policy_document.deploy_boundary.statement : s.not_resources if s.sid == "SecretWrites"
+    ])) == toset(["arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/*"])
+    error_message = "SecretWrites denies every write of a secret outside zuz/prod/webhooks/"
+  }
+
   # The send fence: every ses and sms-voice action outside local.send_fence_allowed, and SendFenceManage and TagKms as T-1318 and T-1313 render them.
   assert {
     condition = toset(one([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.not_resources if s.sid == "SendFenceAll"])) == toset(local.send_fence_allowed) && toset(one([for s in data.aws_iam_policy_document.deploy_boundary.statement : s.actions if s.sid == "SendFenceAll"])) == toset(["ses:*", "sms-voice:*"]) && (
@@ -508,15 +540,15 @@ run "the_boundary_is_an_allow_list_with_denies_and_fences" {
 
   # IAM counts a managed policy's characters without white space. This is the rendered document (output deploy_boundary_document, minified; the
   # provider sends single-element lists as strings, so its own is a little shorter), measured with this file's realistic inputs: the shared
-  # identity, the SMS ARNs and the extra configuration set all widen the send allow-list. Owner bound (T-1401): about 4,600 or tighter; measured 3,895, so 4,000.
+  # identity, the SMS ARNs and the extra configuration set all widen the send allow-list. Owner bound (T-1401): about 4,600 or tighter; with T-2186's SecretWrites, 4,400.
   assert {
-    condition     = length(replace(output.deploy_boundary_document, "/\\s/", "")) <= 4000
-    error_message = "zuz-prod-boundary stays at 4,000 characters or fewer (IAM's limit is 6,144), measured ${length(replace(output.deploy_boundary_document, "/\\s/", ""))}"
+    condition     = length(replace(output.deploy_boundary_document, "/\\s/", "")) <= 4400
+    error_message = "zuz-prod-boundary stays at 4,400 characters or fewer (IAM's limit is 6,144), measured ${length(replace(output.deploy_boundary_document, "/\\s/", ""))}"
   }
 
   assert {
-    condition     = length(output.deploy_boundary_statements) == 12
-    error_message = "the boundary exposes its 12 statements for the probes"
+    condition     = length(output.deploy_boundary_statements) == 13
+    error_message = "the boundary exposes its 13 statements for the probes"
   }
 }
 
@@ -1429,7 +1461,7 @@ run "boundary_refuses_every_probe_the_pipeline_guard_refuses" {
 }
 
 # Broken: a boundary without DenyPipelineData lets a bounded role overwrite the GitHub token secret and delete or repoint the artifact key's alias (the
-# parameters and the bucket are outside the allow-list, so the ceiling still refuses those).
+# parameters and the bucket are outside the allow-list, so the ceiling still refuses those). SecretWrites (T-2186) is a second line for the secret, so it is dropped too.
 run "boundary_model_broken_without_deny_pipeline_data" {
   command = plan
 
@@ -1439,7 +1471,7 @@ run "boundary_model_broken_without_deny_pipeline_data" {
 
   variables {
     ceiling     = true
-    policy_json = jsonencode({ Version = "2012-10-17", Statement = [for s in jsondecode(run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document).Statement : s if s.Sid != "DenyPipelineData"] })
+    policy_json = jsonencode({ Version = "2012-10-17", Statement = [for s in jsondecode(run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document).Statement : s if !contains(["DenyPipelineData", "SecretWrites"], s.Sid)] })
     probes = { for p in flatten([
       for g in run.the_boundary_is_an_allow_list_with_denies_and_fences.pipeline_guard_statements : [
         for a in flatten([g.Action]) : [
@@ -1754,6 +1786,7 @@ run "boundary_allows_every_runtime_role_grant" {
 }
 
 # Broken: the boundary without RdsSecretsReadOnly lets a bounded role change the policy of, rotate, overwrite or delete an RDS-managed secret.
+# SecretWrites (T-2186) is a second line for those writes, so it is dropped too.
 run "boundary_model_broken_without_the_rds_secret_read_only_deny" {
   command = plan
 
@@ -1763,8 +1796,8 @@ run "boundary_model_broken_without_the_rds_secret_read_only_deny" {
 
   variables {
     ceiling     = true
-    policy_json = jsonencode({ Version = "2012-10-17", Statement = [for s in jsondecode(run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document).Statement : s if s.Sid != "RdsSecretsReadOnly"] })
-    probes      = var.boundary_probes
+    policy_json = jsonencode({ Version = "2012-10-17", Statement = [for s in jsondecode(run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document).Statement : s if !contains(["RdsSecretsReadOnly", "SecretWrites"], s.Sid)] })
+    probes      = { for k, p in var.boundary_probes : k => p if startswith(k, "rds_master_secret_") }
   }
 
   assert {
@@ -1924,5 +1957,195 @@ run "service_role_boundary_broken_without_the_artifact_key_statement" {
   assert {
     condition     = length(output.mismatches) == 3 && alltrue([for m in output.mismatches : startswith(m, "ArtifactKey/")])
     error_message = "exactly the three key actions are let through (got: ${join(", ", output.mismatches)})"
+  }
+}
+
+# ---- the in-house events adapter (T-2186) ------------------------------------------------------------------------------------------
+
+run "events_are_simulated_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  assert {
+    condition = var.provider_events == "sim" && alltrue([
+      for m in concat(values(module.api), values(module.worker), values(module.jit)) :
+      length(setintersection(keys(m.environment), ["PROVIDER_EVENTS", "EVENTS_SECRET_PREFIX", "EVENTS_SECRET_KMS_KEY_ID"])) == 0
+    ])
+    error_message = "sim is the default and gives no task a key"
+  }
+
+  assert {
+    condition     = local.task_policy_json == one(module.ses[*].task_policy_json) && length(module.secrets.events_statements) == 0
+    error_message = "with sim the task roles' policy is the send policy, or none"
+  }
+}
+
+run "in_house_events_reach_the_api_and_the_worker" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_events = "in-house"
+  }
+
+  override_module {
+    target  = module.kms_secrets
+    outputs = { key_arn = "arn:aws:kms:eu-west-1:333333333333:key/00000000-0000-0000-0000-000000000002", key_id = "00000000-0000-0000-0000-000000000002" }
+  }
+
+  assert {
+    condition = alltrue([
+      for m in concat(values(module.api), values(module.worker)) :
+      m.environment["PROVIDER_EVENTS"] == "in-house" && m.environment["EVENTS_SECRET_PREFIX"] == "zuz/prod/webhooks" && m.environment["EVENTS_SECRET_KMS_KEY_ID"] == "arn:aws:kms:eu-west-1:333333333333:key/00000000-0000-0000-0000-000000000002" && m.environment["AWS_REGION"] == "eu-west-1"
+    ])
+    error_message = "every api and worker gets the adapter, its prefix, the key the grant names and the region"
+  }
+
+  # The policy both roles are given (infra-contract.test.ts holds each module to it, and jit to none).
+  assert {
+    condition = jsonencode(jsondecode(local.task_policy_json).Statement) == jsonencode([
+      {
+        Sid    = "EventsSecrets"
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:CreateSecret", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
+          "secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage", "secretsmanager:DeleteSecret",
+        ]
+        Resource = ["arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/*"]
+      },
+      {
+        Sid       = "EventsSecretsKey"
+        Effect    = "Allow"
+        Action    = ["kms:Decrypt", "kms:GenerateDataKey"]
+        Resource  = ["arn:aws:kms:eu-west-1:333333333333:key/00000000-0000-0000-0000-000000000002"]
+        Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.eu-west-1.amazonaws.com" } }
+      },
+    ])
+    error_message = "the task policy is the six calls under the prefix and the use of the key through Secrets Manager, and nothing else"
+  }
+
+  assert {
+    condition = alltrue([
+      for m in values(module.jit) :
+      length(setintersection(keys(m.environment), ["PROVIDER_EVENTS", "EVENTS_SECRET_PREFIX", "EVENTS_SECRET_KMS_KEY_ID"])) == 0
+    ])
+    error_message = "the card decision service gets no events key"
+  }
+}
+
+run "in_house_events_keep_the_send_policy" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_events = "in-house"
+    ses_enabled     = true
+    ses_region      = "eu-west-1"
+  }
+
+  override_module {
+    target  = module.kms_secrets
+    outputs = { key_arn = "arn:aws:kms:eu-west-1:333333333333:key/00000000-0000-0000-0000-000000000002", key_id = "00000000-0000-0000-0000-000000000002" }
+  }
+
+  assert {
+    condition = jsonencode(jsondecode(local.task_policy_json).Statement) == jsonencode(concat(
+      jsondecode(one(module.ses[*].task_policy_json)).Statement, module.secrets.events_statements
+    ))
+    error_message = "the send statements stay beside the events statements"
+  }
+}
+
+# Every id a first apply does not know stays unknown here (T-1543): the policy's existence is known all the same.
+run "in_house_events_plan_with_the_key_unknown" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_events = "in-house"
+  }
+}
+
+run "another_events_provider_is_refused" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_events = "svix"
+  }
+
+  expect_failures = [var.provider_events]
+}
+
+run "grants_of_module_secrets_events" {
+  command = plan
+
+  module {
+    source = "./modules/secrets"
+  }
+
+  variables {
+    prefix            = "zuz/prod"
+    names             = []
+    kms_key_arn       = "arn:aws:kms:eu-west-1:333333333333:key/00000000-0000-0000-0000-000000000002"
+    events_secret_arn = "arn:aws:secretsmanager:eu-west-1:333333333333:secret:zuz/prod/webhooks/*"
+  }
+}
+
+run "boundary_allows_every_events_grant" {
+  command = plan
+
+  module {
+    source = "./tests/fence-evaluator"
+  }
+
+  variables {
+    ceiling     = true
+    policy_json = run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document
+    probes = { for p in flatten([
+      for s in run.grants_of_module_secrets_events.events_statements : [
+        for a in s.Action : [for r in s.Resource : { key = "${s.Sid}/${a}", action = a, resource = r, denied = false, context = { "aws:ResourceTag/Project" = ["zuz"] } }]
+      ]
+    ]) : p.key => p }
+  }
+
+  assert {
+    condition     = length(output.mismatches) == 0 && output.probe_count == 8
+    error_message = "zuz-prod-boundary allows the eight events grants (wrong: ${join(", ", output.mismatches)})"
+  }
+}
+
+# Broken: the boundary without SecretWrites lets a bounded role write any ZuZ secret.
+run "boundary_model_broken_without_the_secret_writes_deny" {
+  command = plan
+
+  module {
+    source = "./tests/fence-evaluator"
+  }
+
+  variables {
+    ceiling     = true
+    policy_json = jsonencode({ Version = "2012-10-17", Statement = [for s in jsondecode(run.the_boundary_is_an_allow_list_with_denies_and_fences.deploy_boundary_document).Statement : s if s.Sid != "SecretWrites"] })
+    probes      = var.boundary_probes
+  }
+
+  assert {
+    condition     = toset(output.mismatches) == toset([for k, p in var.boundary_probes : k if p.denied && (startswith(k, "runtime_secret_") || startswith(k, "events_"))]) && length(output.mismatches) == 12
+    error_message = "exactly the twelve writes outside the events prefix are let through (got: ${join(", ", output.mismatches)})"
   }
 }
