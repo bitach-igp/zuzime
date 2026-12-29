@@ -91,7 +91,7 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
 export const STATUS_WORDS: Record<OpsCaseStatus, string> = { open: 'Open', investigating: 'Being worked', resolved: 'Resolved', dismissed: 'Dismissed' };
 
 /** The hint of the case of a membership request that got no answer (T-2162). The same kind's other cases keep the kind's own hint. */
-const UNCONFIRMED_HINT = 'The billing provider never confirmed the subscription of a membership request, and the time to send it again has passed, so the request still holds the member. The payload names the membership (membershipId), the member (memberPartyId) and the customer to look up at the billing provider, that of the payer (funderPartyId). Resolving, by finance or an admin, reads that customer\'s subscriptions there: with none for this request, the request ends, so the member can be given a membership and the invite cancelled or accepted again; with one, it is linked and the membership is active. With more than one, or no answer, the case stays open, and so it does while the customer has a live one that no membership accounts for: end the ones that should not be there at the provider, then resolve again. In the first half hour after the case opens, resolving is refused: a call to the provider may still be on its way. Nothing is refunded. Dismissing changes nothing at the membership, and the case is not opened again, so the request goes on holding the member.';
+const UNCONFIRMED_HINT = 'The billing provider never confirmed the subscription of a membership request, and the time to send it again has passed, so the request still holds the member. The payload names the membership (membershipId), the member (memberPartyId) and the customer to look up at the billing provider, that of the payer (funderPartyId). Resolving, by finance or an admin, reads that customer\'s subscriptions there: with none for this request, the request ends, so the member can be given a membership and the invite cancelled or accepted again; with one, it is linked and the membership is active. With more than one, or no answer, the case stays open, and so it does while the customer has a live one that no membership accounts for: end the ones that should not be there at the provider, then resolve again. In the first half hour after the case opens, resolving is refused: a call to the provider may still be on its way. Nothing is refunded. This case is only resolved: it cannot be dismissed.';
 const isUnconfirmed = (c: OpsCase): boolean => c.kind === 'membership_orphan_subscription' && c.payload['reason'] === 'REQUEST_UNCONFIRMED';
 /** What to do with this case, in words. */
 export const hintOf = (c: OpsCase): string => (isUnconfirmed(c) ? UNCONFIRMED_HINT : KIND_WORDS[c.kind].hint);
@@ -145,8 +145,12 @@ export function actionsFor(c: OpsCase, actor: AdminActor): CaseActions {
   if (!isOpen(c) || !isWorker(actor)) return { assign: false, resolve: false, dismiss: false, record: false };
   // T-2162: resolving an unanswered membership request is finance's or an admin's.
   const resolve = c.kind !== 'suspense' && (!isUnconfirmed(c) || actor.roles.includes('finance') || actor.roles.includes('admin'));
-  return { assign: c.assignedTo !== actor.subject, resolve, dismiss: true, record: c.kind === 'suspense' && actor.roles.includes('finance') && depositPrefill(c) !== undefined };
+  // T-2259: and its case is only resolved.
+  return { assign: c.assignedTo !== actor.subject, resolve, dismiss: !isUnconfirmed(c), record: c.kind === 'suspense' && actor.roles.includes('finance') && depositPrefill(c) !== undefined };
 }
+
+/** What the page says of an open case that offers this person no decision. */
+export const noDecisionWords = (c: OpsCase, actor: AdminActor): string => (isUnconfirmed(c) && isWorker(actor) ? 'Finance or an admin resolves this case.' : 'Only Zuz ops or finance work cases.');
 
 export const NOTE_MAX = 500;
 /** The decision's note: required, up to 500 characters once trimmed. */
@@ -222,11 +226,11 @@ export function doneWords(done: string | undefined): string | undefined {
 }
 
 /** What every refused resolution of an unanswered membership request ends with (T-2221). */
-const STILL_OPEN = 'The case is still open and nothing changed. Leave it open and do not dismiss it: a dismissal is final, and the request goes on holding the member.';
+const STILL_OPEN = 'The case is still open and nothing changed. It can only be resolved, not dismissed.';
 
 /** A refusal, carried back on the redirect, in words. `c` is the case on the page. */
 export function errorWords(code: string | undefined, c?: OpsCase): string | undefined {
-  // T-2221: the words of a refused resolution are true of an unanswered membership request whose case is still open, and of nothing else.
+  // T-2221: the words of a refused decision are true of an unanswered membership request whose case is still open, and of nothing else.
   const stillHeld = c !== undefined && isUnconfirmed(c) && isOpen(c);
   switch (code) {
     case undefined:
@@ -241,6 +245,8 @@ export function errorWords(code: string | undefined, c?: OpsCase): string | unde
       return stillHeld
         ? `The billing provider holds more than one live subscription for this request: they carry the same requestKey in their metadata. Look up the customer of the payer (funderPartyId) there, end only the ones of these that should not be there, then resolve again. A subscription with another requestKey may belong to another open request: do not end it for lacking a membership. ${STILL_OPEN}`
         : errorWords('CONFLICT');
+    case 'request_resolve_only':
+      return stillHeld ? STILL_OPEN : errorWords('CONFLICT');
     case 'resolve_UNAVAILABLE':
       return stillHeld ? `The billing provider could not be read. Try again. ${STILL_OPEN}` : errorWords('UNAVAILABLE');
     case 'resolve_FORBIDDEN':

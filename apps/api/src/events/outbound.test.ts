@@ -131,6 +131,24 @@ describe('outbound webhooks (REQ-NOT-002)', () => {
     expect((await both.endpoints(institutionId)).find((e) => e.endpointId === ep.endpointId)!.rotatedAt).toBe('2026-11-07T11:00:00.000Z');
   });
 
+  it('TST-NOT-002: a repeated creation is refused once the secret has been rotated, and writes nothing', async () => {
+    const input = { institutionId, url: 'https://console.yeshiva.example/hooks/v7', eventTypes: ['collection.paid' as const], createdBy: staff, idempotencyKey: 'key-create-v7' };
+    const ep = await svc.createEndpoint(input, clock.now());
+    expect(await svc.createEndpoint(input, clock.now())).toEqual(ep);
+    await svc.rotateSecret(ep.endpointId, clock.now(), 'key-rotate-v7');
+    const refusal = { code: 'IDEMPOTENCY_CONFLICT', message: 'This Idempotency-Key created an endpoint whose secret has since been rotated', extra: {} };
+    const written = vi.spyOn(db, 'query');
+    try {
+      await expect(svc.createEndpoint(input, clock.now())).rejects.toMatchObject(refusal);
+      // Still refused after the replaced secret's 24 h have ended.
+      clock.advance(25 * 3_600_000);
+      await expect(svc.createEndpoint(input, clock.now())).rejects.toMatchObject(refusal);
+      expect(written).not.toHaveBeenCalled();
+    } finally {
+      written.mockRestore();
+    }
+  });
+
   it('publish hands the drain transaction to the port', async () => {
     const seen: unknown[] = [];
     const port = { send: async (_e: unknown, _k: string, tx?: unknown) => (seen.push(tx), { messageId: `msg_tx_${seen.length}`, attempts: [] }) } as unknown as EventsPort;
@@ -346,6 +364,21 @@ describe('webhook endpoint routes (T-0688, REQ-NOT-002)', () => {
     expect((await hdb.query<{ url: string }>('select url from notify.outbound_endpoint where endpoint_id = $1', [(one.body as Created).endpointId])).rows[0]!.url).toBe('https://hooks.ohr.example/Norm');
     const other = await call(on, 'POST', e, tok['rivka']!, { url: 'https://other.ohr.example/x', eventTypes: ['collection.paid'] }, 'create-reuse-001');
     expect(other).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+  });
+
+  it('TST-NOT-002: a repeated creation after a rotation is 409 with no secret and no audit row', async () => {
+    const e = `/institutions/${ohr}/webhook-endpoints`;
+    const create = () => call(on, 'POST', e, tok['rivka']!, { url: 'https://hooks.ohr.example/again', eventTypes: ['collection.paid'] }, 'create-again-001');
+    const first = await create();
+    expect(first.status).toBe(201);
+    expect(await create()).toMatchObject({ status: 201, body: first.body as Created });
+    expect((await call(on, 'PATCH', `${e}/${(first.body as Created).endpointId}`, tok['rivka']!, { rotateSecret: true }, 'rotate-again-001')).status).toBe(200);
+    const stored = async () => [(await hdb.query('select * from audit.entry order by id')).rows, (await hdb.query('select * from notify.outbound_endpoint order by endpoint_id')).rows];
+    const before = await stored();
+    const refused = await create();
+    expect(refused).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect(JSON.stringify(refused.body)).not.toContain('whsec_');
+    expect(await stored()).toEqual(before);
   });
 });
 

@@ -2542,7 +2542,7 @@ describe('the answers to a case decision (T-2221, TST-BIL-002, TST-ADM-005)', ()
   const conflict = (extra: Record<string, unknown> = {}) => decided(409, 'IDEMPOTENCY_CONFLICT', extra);
 
   it('each reason of a refused resolution, and case_changed, comes through as itself', async () => {
-    for (const reason of [...RESOLUTION, 'case_changed']) expect(await conflict({ reason }), reason).toMatchObject({ code: 'CONFLICT', field: reason });
+    for (const reason of [...RESOLUTION, 'request_resolve_only', 'case_changed']) expect(await conflict({ reason }), reason).toMatchObject({ code: 'CONFLICT', field: reason });
   });
 
   it('an unknown reason, a conflict with none and a reason on another answer do not', async () => {
@@ -2559,5 +2559,10 @@ describe('the answers to a case decision (T-2221, TST-BIL-002, TST-ADM-005)', ()
     const api = fs.readFileSync(new URL('../../../api/src/billing/memberships.ts', import.meta.url), 'utf8');
     const settler = api.slice(api.indexOf('async settlerFor('), api.indexOf('async finishUnfinished('));
     expect([...settler.matchAll(/reason: '([a-z_]+)'/g)].map((m) => m[1])).toEqual(RESOLUTION);
+  });
+
+  it('the reason of a refused dismissal is one the API writes on a decision (T-2259)', () => {
+    const api = fs.readFileSync(new URL('../../../api/src/admin/cases.ts', import.meta.url), 'utf8');
+    expect(api).toContain("reason: 'request_resolve_only'");
   });
 });

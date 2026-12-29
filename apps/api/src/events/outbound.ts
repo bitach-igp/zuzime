@@ -195,6 +195,8 @@ export class OutboundEventsService implements OutboxSink {
     const ep = await this.port.createEndpoint({ institutionId: input.institutionId, url, eventTypes: input.eventTypes }, `ep:${input.institutionId}:${input.idempotencyKey ?? url}`).catch((e: unknown) => {
       throw toDomain(e, () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint that was deleted'));
     });
+    // A repeated creation hands out the secret only until the first rotation; after it nothing is written or answered.
+    if (ep.rotatedAt) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created an endpoint whose secret has since been rotated');
     // A reused key answers its first endpoint only for the same request.
     if (ep.url !== url || [...ep.eventTypes].sort().join() !== [...input.eventTypes].sort().join()) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key created a different endpoint');
     await this.db.query('insert into notify.outbound_endpoint (endpoint_id, institution_id, url, event_types, created_by, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (endpoint_id) do nothing', [ep.endpointId, input.institutionId, url, [...input.eventTypes], input.createdBy, now]);
