@@ -127,6 +127,7 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 | `money.per_diem_send_returned` | SMS | `amount` |
 | `money.per_diem_send_failed` | SMS | `amount` |
 | `money.per_diem_send_cancelled` | SMS | `amount` |
+| `wallet.load.receipt` | email | `amount`, `transferId` |
 | `wallet.load.released` | push, SMS | `amount`, `transferId` |
 | `wallet.load.returned` | push, SMS | `amount`, `transferId` |
 | `wallet.load.failed` | push, SMS | `amount`, `transferId` |
@@ -146,6 +147,9 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
   start without them. A text the adapter still refuses is dropped and the send is still marked, so it is not asked for again. The drop is otherwise silent (the job's counts are not logged): its one
   signal is the warn line `per_diem_send.notice_dropped`, with the send id. A text that waited for the end of quiet hours is refused by the `notice-release` job
   instead, whose line `notice_released` has the outcome `dropped`.
+- `account.per_diem_opened` (no data) and `wallet.load.receipt` are the two emails of `notify.memberMail` (T-2098). A process starts without them while the flag is off
+  (`TEMPLATES_LEFT_OUT` in `apps/api/src/config.ts`). The order is the email map first (`ses_templates`, or the Postmark map), with both names in `en` and `he`, then
+  the flag. With the flag on and a name absent from the map, the adapter refuses the mail, the row is marked and the mail is not sent later.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
   English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
 
@@ -193,31 +197,31 @@ names in `POSTMARK_TEMPLATES`, mapped to your own template aliases).
   "zuz_staff.sign_in_failures": {
     "en": {
       "subject": "Zuz staff: five failed sign-ins",
-      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+      "html": "<p>Five failed passkey sign-ins in a row on {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
     },
     "he": {
       "subject": "Zuz staff: five failed sign-ins",
-      "html": "<p>Five failed passkey sign-ins in a row on the staff account {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
+      "html": "<p>Five failed passkey sign-ins in a row on {{displayName}} ({{staffId}}). Open the team page, then follow RUN-14 case D.</p>"
     }
   },
   "zuz_staff.suspended": {
     "en": {
       "subject": "Zuz staff: account suspended",
-      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+      "html": "<p>{{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
     },
     "he": {
       "subject": "Zuz staff: account suspended",
-      "html": "<p>The staff account {{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
+      "html": "<p>{{staffId}} was suspended by {{actorId}}. Follow RUN-14 if this was not expected.</p>"
     }
   },
   "zuz_staff.founding_issued": {
     "en": {
       "subject": "Zuz staff: founding code issued",
-      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+      "html": "<p>Issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
     },
     "he": {
       "subject": "Zuz staff: founding code issued",
-      "html": "<p>A founding code was issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
+      "html": "<p>Issued for {{displayName}} (invite {{inviteId}}), valid until {{expiresAt}}. Tell the other admins in person. Follow RUN-14 case E.</p>"
     }
   }
 }
