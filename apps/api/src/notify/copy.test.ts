@@ -220,7 +220,7 @@ describe('TST-NOT-001 the emails', () => {
   /** What people write: names, and the text of a case. Each sits alone in an element that keeps its direction to itself. */
   const NAMES = ['memberName', 'institutionName'];
   const NOTES = ['summary', 'text'];
-  const MADE = ['caseId', 'kind', 'memberRef', 'phone', 'institutionId'];
+  const MADE = ['caseId', 'kind', 'memberRef', 'phone', 'institutionId', 'amount', 'transferId'];
 
   it('the staff mails are named in the file and have no copy in it', () => {
     expect(copy.staffMails).toEqual([...STAFF_MAIL_TEMPLATES].sort());

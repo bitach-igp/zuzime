@@ -6,6 +6,18 @@
     "zuz_staff.suspended"
   ],
   "templates": {
+    "account.per_diem_opened": {
+      "email": {
+        "en": {
+          "subject": "Your per-diem account is open",
+          "html": "<p>Your organization opened a per-diem account for you. To see it, sign in to the Zuz app with your phone number.</p>"
+        },
+        "he": {
+          "subject": "חשבון דמי הכלכלה שלכם נפתח",
+          "html": "<div dir=\"rtl\"><p>הארגון שלכם פתח עבורכם חשבון דמי כלכלה. כדי לראות אותו, היכנסו לאפליקציית זוז עם מספר הטלפון שלכם.</p></div>"
+        }
+      }
+    },
     "agent.intent": {
       "push": {
         "title": {
@@ -410,6 +422,18 @@
       "sms": {
         "en": "Zuz: your payment of {{amount}} to the wallet did not go through. If money left your bank, contact support in the app.",
         "he": "זוז: התשלום שלכם לארנק על סך {{amount}} לא עבר. אם ירד כסף מחשבון הבנק שלכם, פנו לתמיכה באפליקציה."
+      }
+    },
+    "wallet.load.receipt": {
+      "email": {
+        "en": {
+          "subject": "We received your payment",
+          "html": "<p>We received your payment of <span dir=\"ltr\">{{amount}}</span>. The Zuz app shows when the money is ready to use.</p><p>Reference: <span dir=\"ltr\">{{transferId}}</span></p>"
+        },
+        "he": {
+          "subject": "קיבלנו את התשלום שלכם",
+          "html": "<div dir=\"rtl\"><p>קיבלנו תשלום שלכם על סך <span dir=\"ltr\">{{amount}}</span>. באפליקציית זוז אפשר לראות מתי הכסף זמין לשימוש.</p><p>מספר אסמכתה: <span dir=\"ltr\">{{transferId}}</span></p></div>"
+        }
       }
     },
     "wallet.load.released": {

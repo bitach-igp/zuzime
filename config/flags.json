@@ -266,6 +266,13 @@
     "turnOnTrigger": "Meta verification + templates approved"
   },
   {
+    "key": "notify.memberMail",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "The two emails a member gets from Zuz: their per-diem account is open, and a payment on a hosted page was collected (T-2098)",
+    "turnOnTrigger": "T-2097 and T-2098 are deployed to the API and the worker, the email map of the environment has account.per_diem_opened and wallet.load.receipt, and the words are approved"
+  },
+  {
     "key": "notify.projectionNotices",
     "defaultProd": false,
     "owner": "Zvi",
