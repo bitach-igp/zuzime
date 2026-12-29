@@ -30,7 +30,7 @@
   "pnpm": {
     "overrides": {
       "cross-spawn": "^7.1.0",
-      "node-forge": "^1.4.4",
+      "node-forge": "^1.5.0",
       "ws@^7": "^7.5.14",
       "ws@^8": "^8.23.0",
       "parse5@^8": "^8.1.1",
