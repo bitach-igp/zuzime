@@ -1550,3 +1550,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2095](T-2095.md) | WAL | Two pages on our own site for the end of a hosted payment, in English and Hebrew (reviewer) | REQ-WAL-002 | phase 1 · CODED 2026-12-28 (PR #1695); the review is owed. Was: SLICED 2026-12-28. |
 | [T-2097](T-2097.md) | NOT | The notice gate can reach a member by email, and asks the provider for one email at most once (after T-1851, T-2175; reviewer-money) | REQ-NOT-001 | phase 1 · CODED 2026-12-28 (PR #1697); the review is owed. Was: SLICED 2026-12-28. |
 | [T-2261](T-2261.md) | CRD | A released or corrected card hold gives back the plan's monthly card allowance (after T-2170; reviewer-money) | REQ-CRD-003, REQ-BIL-003 | READY 2026-12-29 (build-ready). |
+| [T-2140](T-2140.md) | INS | The funder and recipient invite flags name the approval their messages need (reviewer-money) | REQ-INS-002, REQ-NOT-001 | BUILT 2026-12-29 (#1699). |
