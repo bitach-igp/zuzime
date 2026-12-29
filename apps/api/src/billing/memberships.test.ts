@@ -4,7 +4,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FakeStripe, StripeBillingAdapter } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
-import { BillingError, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
+import { BillingError, BillingSimulator, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -667,6 +667,23 @@ describe('one subscription per request, also after an answer that never came (T-
       expect(await refs(u.member)).toEqual(u.subscriptions);
     });
 
+    it('a provider that does not know the payer\'s customer has no subscription of it: the request ends and the member can be given a membership (T-2259)', async () => {
+      const u = await stale('t2259-unknown-01', false);
+      const elsewhere = new MembershipService(db, app.services.plans, new BillingSimulator());
+      expect((await resolve(u.id, cases(app.services.audit, elsewhere))).status).toBe('resolved');
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+      expect(await refs(u.member)).toEqual([]);
+      expect(await audited(u.id)).toEqual([{ action: 'case.resolved', actor_role: 'finance', payload: { kind: 'membership_orphan_subscription', membershipId: u.id, outcome: 'ended' } }]);
+      expect((await make('t2259-unknown-02', u.member, party(), at(LATER))).status).toBe('active');
+    });
+
+    it.each(['UNKNOWN_SUBSCRIPTION', 'UNKNOWN_PLAN', 'CARD_DECLINED', 'INVALID_REQUEST', 'BAD_SIGNATURE', 'INVALID_STATE', 'PROVIDER_UNAVAILABLE'] as const)('%s on the read says nothing about what the provider holds: the case stays open (T-2259)', async (code) => {
+      const u = await stale(`t2259-read-${code}`, false);
+      vi.spyOn(billing, 'subscriptionsByKey').mockRejectedValueOnce(new BillingError(code, 'no'));
+      await expect(resolve(u.id)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: expect.stringContaining('the case stays open') });
+      await untouched(u.id, u.member);
+    });
+
     it('a request finished before the resolution: the case is resolved and the provider is not read', async () => {
       const u = await stale('t2162-done-0001', false);
       await app.services.memberships.setStatus(u.id, 'active', NOW);
@@ -718,13 +735,12 @@ describe('one subscription per request, also after an answer that never came (T-
       await untouched(u.id, u.member);
     });
 
-    it('a dismissal reads nothing and changes nothing at the membership', async () => {
+    it('the case is not dismissed: the refusal reads nothing and writes nothing (T-2259)', async () => {
       const u = await stale('t2162-dismiss-01', true);
       const read = vi.spyOn(billing, 'subscriptionsByKey');
-      await cases().decide((await caseOf(u.id)).id, 'dismissed', 'Not now', FINANCE, at(LATER));
+      await expect(cases().decide((await caseOf(u.id)).id, 'dismissed', 'Not now', FINANCE, at(LATER))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'request_resolve_only' } });
       expect(read).not.toHaveBeenCalled();
-      expect(await rows(u.member)).toMatchObject([{ status: 'incomplete' }]);
-      expect(await refs(u.member)).toEqual([]);
+      await untouched(u.id, u.member);
     });
 
     it('a funder\'s invite: after the request ended it can be cancelled, or accepted again as a new request', async () => {
@@ -826,6 +842,22 @@ describe('one subscription per request, also after an answer that never came (T-
         const res = await fake.fetch('https://api.stripe.com/v1/subscriptions', { method: 'POST', headers: { authorization: `Bearer ${keys.secretKey}` }, body });
         return ((await res.json()) as { id: string }).id;
       };
+
+      it('a customer the provider does not know: the request ends (T-2259)', async () => {
+        const t = await stripeStale('t2259-stripe-0001');
+        const elsewhere = new StripeBillingAdapter({ ...keys, planProducts: { 'demo-club-us': 'prod_club' }, fetch: new FakeStripe(keys).fetch });
+        await resolve(t.id, cases(app.services.audit, new MembershipService(db, app.services.plans, elsewhere)));
+        expect(await rows(t.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+        expect(await refs(t.member)).toEqual([]);
+        expect(await audited(t.id)).toMatchObject([{ payload: { outcome: 'ended' } }]);
+      });
+
+      it('an outage keeps the case open (T-2259)', async () => {
+        const t = await stripeStale('t2259-stripe-0002');
+        t.fake.outageRequests = 1;
+        await expect(t.settle()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+        await untouched(t.id, t.member);
+      });
 
       it('the key is written on the subscription and found again behind a full page of the customer\'s others', async () => {
         const t = await stripeStale('t2162-stripe-0001');
