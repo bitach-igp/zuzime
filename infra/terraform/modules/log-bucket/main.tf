@@ -95,6 +95,25 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
       days_after_initiation = 7
     }
   }
+
+  # T-2185: load balancer access logs hold the request line, so they are kept for a shorter time. Where this rule and the bucket-wide one both
+  # match an object, S3 applies the earlier expiry. The bucket is versioned: the expired copy is deleted a day later.
+  dynamic "rule" {
+    for_each = toset(var.access_log_prefixes)
+    content {
+      id     = "expire-access-logs-${rule.value}"
+      status = "Enabled"
+      filter {
+        prefix = "${rule.value}/AWSLogs/"
+      }
+      expiration {
+        days = var.access_log_retention_days
+      }
+      noncurrent_version_expiration {
+        noncurrent_days = 1
+      }
+    }
+  }
 }
 
 data "aws_iam_policy_document" "this" {

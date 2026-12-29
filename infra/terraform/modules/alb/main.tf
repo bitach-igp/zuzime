@@ -681,9 +681,45 @@ resource "aws_wafv2_web_acl_logging_configuration" "this" {
   resource_arn            = aws_wafv2_web_acl.this.arn
   log_destination_configs = [aws_cloudwatch_log_group.waf.arn]
 
+  # T-2185: the log never holds the query string or these headers. A header that carries a token, a secret or a signature joins this list.
+  dynamic "redacted_fields" {
+    for_each = toset([
+      "authorization",        # access, refresh, staff and assistant tokens, the console assertion
+      "cookie",               # the consoles' sessions
+      "referer",              # can carry a query string
+      "stripe-signature",     # provider webhooks
+      "workos-signature",     # provider webhooks
+      "x-staff-session",      # the staff session secret
+      "x-step-up",            # the step-up token
+      "x-webhook-signature",  # provider webhooks
+      "x-zuz-console-access", # the console's access token
+    ])
+    content {
+      single_header {
+        name = redacted_fields.value
+      }
+    }
+  }
   redacted_fields {
-    single_header {
-      name = "authorization"
+    query_string {}
+  }
+
+  # T-2185: only a request a rule blocked or counted is logged. The metrics (visibility_config) count every request, whatever the log keeps.
+  logging_filter {
+    default_behavior = "DROP"
+    filter {
+      behavior    = "KEEP"
+      requirement = "MEETS_ANY"
+      condition {
+        action_condition {
+          action = "BLOCK"
+        }
+      }
+      condition {
+        action_condition {
+          action = "COUNT"
+        }
+      }
     }
   }
 }
