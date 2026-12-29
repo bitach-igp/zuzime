@@ -490,7 +490,9 @@ function buildServices(o: AppOptions) {
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const fundingProvider = o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator';
   const payPageLinks = new PayPageLinks({ issuer: o.issuer, index: (v, c) => pii.index(v, c) });
-  const loads = new LoadService({ payPage: payPageLinks, db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) }) } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
+  // The institution's home account of the per-diem binding: the payer source reads it, and a load on the per-diem rail is topped up from it (T-2087).
+  const loadHome = accountBinding ? perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) : undefined;
+  const loads = new LoadService({ payPage: payPageLinks, db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding && loadHome ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: loadHome }), perDiemRail: { port: o.registry.resolve<MemberAccountPort>('member-account', o.market), provider: accountBinding.provider, homeOf: loadHome } } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
   webhooks.bind(FUNDING_PROVIDER, { verifier: loads.webhookVerifier(), process: (e) => loads.applyWebhook(e, clock.now()).then(() => undefined) });
   const autoReload = new AutoReloadService(o.db, accounts, loads, flags, o.market);
   const p2pLimits = new P2pLimitService(o.db, memberships, entitlements, plans);

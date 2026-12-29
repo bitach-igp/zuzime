@@ -12,7 +12,7 @@ import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, SEND_MARKER, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
+import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, SEND_MARKER, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-28T09:00:00Z');
 const HOUR = 3_600_000;
@@ -254,6 +254,39 @@ describe('topUpPerDiem (T-2086, TST-WAL-016)', () => {
     }
     expect([...ends].sort()).toEqual(['settled, asked', 'stuck, asked', 'stuck, not asked']);
   }, 60_000);
+
+  it('U10: a case that others open and decide while the top-up looks for it keeps their decision (T-2087)', async () => {
+    for (const status of ['dismissed', 'resolved']) {
+      const w = await world({ linked: false });
+      // The look finds no case; one is there, decided, before the insert.
+      const between: Database = {
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) => db.transaction((tx) => fn({
+          query: async <R,>(t: string, p?: readonly unknown[]) => {
+            const r = await tx.query<R>(t, p);
+            if (t.includes('from ops.case') && t.endsWith('for update')) await tx.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at, resolution) values ($1, 'per_diem_topup_stuck', $2, 'high', $3, '{"why":"theirs"}', $4, 'Read at the bank')`, [uuidv7(), topUpCaseKey(w.load.id), status, NOW]);
+            return r;
+          },
+        })),
+      };
+      expect(await run(w, { db: between })).toEqual({ status: 'stuck' });
+      expect(await caseOf(w)).toMatchObject({ status, payload: { why: 'theirs' } });
+    }
+  });
+
+  it('U11: `finishTopUp` drives the attempt that is there for its own amount, and never starts one (T-2087)', async () => {
+    const finish = (w: World) => finishTopUp({ db, flags: new StaticFlags(), transfers: new TransferService(db), port: bank, provider: PROVIDER, homeOf: async (id) => homes.get(id) }, w.load, later(48 * HOUR));
+    const w = await world();
+    expect([await finish(w), calls(w)]).toEqual([undefined, []]);
+    bank.outage = 'before';
+    await run(w);
+    expect([(await finish(w))!.status, calls(w), await credited(w)]).toEqual(['settled', [1, 1], 2_400n]);
+    // Refused: no next attempt, however long ago, and no case.
+    const poor = await world({ funds: 0n });
+    bank.outage = 'before';
+    await run(poor);
+    expect([await finish(poor), await finish(poor), calls(poor), await mayHaveToppedUp(db, poor.load.id), await caseOf(poor)]).toEqual([undefined, undefined, [1, 1], false, undefined]);
+  });
 
   it('U7: a home or a binding that is not the one of the send turn pays nothing and opens the case', async () => {
     for (const [reason, change] of [['home_changed', (w: World) => homes.set(w.institution, 'h:another')], ['missing_ref', (w: World) => homes.delete(w.institution)], ['missing_binding', () => undefined]] as const) {
