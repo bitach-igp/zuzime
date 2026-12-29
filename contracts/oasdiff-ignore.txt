@@ -257,3 +257,6 @@ GET /admin/cases added the new `per_diem_topup_stuck` enum value to the `items/i
 GET /admin/cases/{id} added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `per_diem_topup_stuck` enum value to the `kind` response property for the response status `200`
+
+# T-2091 (REQ-WAL-016, REQ-WAL-013): a top-up from the member's own load is a leg of its own in the per-diem report, so the row's `leg` gains `topup`. An app that does not know the value shows the row without words.
+GET /per-diem/{id}/report added the new `topup` enum value to the `rows/items/leg` response property for the response status `200`
