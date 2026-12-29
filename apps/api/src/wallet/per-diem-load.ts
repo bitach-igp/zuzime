@@ -8,8 +8,11 @@
 // changes rail, and one with the marker keeps it whatever the flags say later.
 //
 // A PAYMENT THAT COMES BACK fails the load only under its row lock and only while `mayHaveToppedUp` is false. The send turn takes the same lock and
-// needs the load `pending`, so one of the two comes first: either the load is failed and nothing is sent, or the failure sees the attempt. Then a
-// person gets one case, the attempt is driven to its end and none follows it: settled at the bank, the load settles; refused there, the load fails.
+// needs the load `pending`, so one of the two comes first: either the load is failed and nothing is sent, or the failure sees the attempt. Then
+// `stopTopUp` stores that the payment came back (T-2270), and from there no bank call for the top-up starts, whatever a later read says:
+//   - no payment was asked for: the attempt is ended and the load fails, with no case;
+//   - the bank has the payment: a person gets one case and it is read to its end. Sent, the load settles; refused, the load fails;
+//   - one was or may have been asked for, with no answer stored: a person gets that one case, and the load stays `pending` with its attempt.
 import { DomainError, money, type Money } from '@zuz/domain';
 import { FundingError, type Load as VendorLoad } from '@zuz/ports';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
@@ -18,7 +21,7 @@ import type { TransferEvent, TransferState } from '../transfers/state-machine.ts
 import { ENDED_UNPAID, livePaymentIds, openLateCase, openReturnedCase } from './load-cases.ts';
 import { WALLET_FLAG, type LoadInput } from './load-workflow.ts';
 import { PER_DIEM_FLAG } from './member-accounts.ts';
-import { attemptsOf, ENROLMENT_MARKER, finishTopUp, isPerDiemRail, mayHaveToppedUp, openTopUpCase, PER_DIEM_LOADS_FLAG, PER_DIEM_RAIL, RAIL_MARKER, topUpPerDiem, type PerDiemTopUpDeps } from './per-diem-topup.ts';
+import { attemptsOf, ENROLMENT_MARKER, finishTopUp, isPerDiemRail, mayHaveToppedUp, openTopUpCase, PER_DIEM_LOADS_FLAG, PER_DIEM_RAIL, RAIL_MARKER, RETURNED_MARKER, stopTopUp, topUpPerDiem, type PerDiemTopUpDeps } from './per-diem-topup.ts';
 
 /** How long a paid load may wait for the provider to report its fee before a person is asked. */
 export const FEE_CASE_AFTER_MS = 24 * 3_600_000;
@@ -155,6 +158,8 @@ export class PerDiemLoads {
         }
         if (!(e instanceof MayBePaid)) throw e;
       }
+      // Nothing was asked of the bank and nothing will be: the load fails above.
+      if (await stopTopUp(this.d, t, code, now)) continue;
       await this.returned(t, code, 'after_topup', now);
       const end = await finishTopUp(this.d, t, now);
       if (end) return end.status === 'settled' ? this.finished(t, now) : this.current(t);
@@ -165,7 +170,9 @@ export class PerDiemLoads {
 
   /** From a fresh read of a load that is held past its date, or `pending`. */
   private async goOn(t: Transfer, vendor: VendorLoad, now: Date): Promise<Transfer> {
-    if (vendor.status === 'failed') return this.fail(t, vendor.failureCode ?? 'VENDOR_FAILED', now);
+    // A payment once known to have come back stays so: a run that stopped after storing it is finished here, whatever this read says.
+    const back = await getMarker(this.d.db, RETURNED_MARKER, t.id);
+    if (back !== undefined || vendor.status === 'failed') return this.fail(t, back ?? vendor.failureCode ?? 'VENDOR_FAILED', now);
     if (vendor.amount.minor !== t.amount.minor || vendor.amount.currency !== t.amount.currency) throw new DomainError('VALIDATION_FAILED', 'The vendor load differs from the transfer');
     const paid = vendor.status === 'succeeded';
     if (t.state === 'pending_hold' && !paid) return t;
