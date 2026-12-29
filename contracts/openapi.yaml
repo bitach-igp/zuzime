@@ -4177,8 +4177,9 @@ paths:
         (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443:
         IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret
         (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same
-        Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice; the same key with a
-        different URL or event types is 409 IDEMPOTENCY_CONFLICT.
+        Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice, until the secret is
+        rotated: after that a repeat is 409 IDEMPOTENCY_CONFLICT and holds no secret. The same key with a different URL or
+        event types is 409 IDEMPOTENCY_CONFLICT.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -9327,7 +9328,11 @@ components:
         endpointId: { type: string }
         url: { type: string }
         eventTypes: { type: array, items: { $ref: "#/components/schemas/WebhookEventType" } }
-        secret: { type: string, description: "Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key, holds it." }
+        secret:
+          type: string
+          description: >-
+            Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat
+            of its Idempotency-Key (of a creation, until the secret is rotated), holds it.
         previousSecretValidUntil: { type: string, format: date-time }
         rotatedAt: { type: string, format: date-time, description: "When the rotation that made this secret happened; in the answer of a rotation only." }
     WebhookAttempt:

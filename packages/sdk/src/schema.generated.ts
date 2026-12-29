@@ -4059,7 +4059,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Register a webhook endpoint; the signing secret is returned once
-         * @description REQ-NOT-002 (T-0688), behind the flag webhooks.outbound (404 FEATURE_OFF when off). Institution admins only (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443: IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice; the same key with a different URL or event types is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-NOT-002 (T-0688), behind the flag webhooks.outbound (404 FEATURE_OFF when off). Institution admins only (403 for other staff; another institution's staff get 404). The URL must be a public https host name on port 443: IP literals, `localhost` and internal names are refused with 422 VALIDATION_FAILED. The Standard Webhooks secret (`whsec_...`) is in this response only: it is not stored on our side, not logged, and not listed later. The same Idempotency-Key and request answer the same endpoint (and secret) and create nothing twice, until the secret is rotated: after that a repeat is 409 IDEMPOTENCY_CONFLICT and holds no secret. The same key with a different URL or event types is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createWebhookEndpoint"];
         readonly delete?: never;
@@ -9560,7 +9560,7 @@ export interface components {
              * @description When the rotation that made this secret happened; in the answer of a rotation only.
              */
             readonly rotatedAt?: string;
-            /** @description Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key, holds it. */
+            /** @description Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key (of a creation, until the secret is rotated), holds it. */
             readonly secret: string;
             readonly url: string;
         };

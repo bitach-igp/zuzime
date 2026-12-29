@@ -455,18 +455,39 @@ describe('T-2162: the case of a membership request that got no answer', () => {
     expect(hint).toContain('With more than one, or no answer, the case stays open');
     expect(hint).toContain('a live one that no membership accounts for');
     expect(hint).toContain('In the first half hour after the case opens');
-    expect(hint).toContain('Dismissing changes nothing at the membership');
+    expect(hint).toContain('This case is only resolved: it cannot be dismissed');
+    expect(hint).not.toContain('Dismissing');
     expect(hint).not.toMatch(/crowded|stripe/i);
     expect(hintOf(ended)).toBe(KIND_WORDS.membership_orphan_subscription.hint);
     expect(hintOf(ended)).toContain('by the subscription id in the payload');
     expect(hintOf(suspense())).toBe(KIND_WORDS.suspense.hint);
   });
 
-  it('only finance or an admin is offered Resolve on it', () => {
-    expect(actionsFor(unconfirmed, OPS_ONLY)).toMatchObject({ resolve: false, dismiss: true });
-    expect(actionsFor(unconfirmed, FIN_ONLY)).toMatchObject({ resolve: true });
-    expect(actionsFor(unconfirmed, OPS)).toMatchObject({ resolve: true });
-    expect(actionsFor(ended, OPS_ONLY)).toMatchObject({ resolve: true });
+  it('only finance or an admin is offered Resolve on it, and no one Dismiss (T-2259)', () => {
+    expect(actionsFor(unconfirmed, OPS_ONLY)).toMatchObject({ resolve: false, dismiss: false });
+    expect(actionsFor(unconfirmed, FIN_ONLY)).toMatchObject({ resolve: true, dismiss: false });
+    expect(actionsFor(unconfirmed, OPS)).toMatchObject({ resolve: true, dismiss: false });
+    expect(actionsFor(ended, OPS_ONLY)).toMatchObject({ resolve: true, dismiss: true });
+  });
+
+  it('the case page has no Dismiss button on it, and says who resolves it to one who cannot (T-2259)', async () => {
+    held.data = memoryAdminData();
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    const render = async (c: OpsCase, actor: typeof FIN) => {
+      held.actor = actor;
+      vi.spyOn(held.data, 'getOpsCase').mockResolvedValueOnce(c);
+      return renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: c.id }), searchParams: Promise.resolve({}) }));
+    };
+    const finance = await render(unconfirmed, FIN_ONLY);
+    expect(finance).toContain('value="resolved"');
+    expect(finance).not.toContain('value="dismissed"');
+    const ops = await render(unconfirmed, OPS_ONLY);
+    expect(ops).not.toContain('value="dismissed"');
+    expect(ops).not.toContain('value="resolved"');
+    expect(ops).toContain('Finance or an admin resolves this case.');
+    expect(ops).not.toContain('Only Zuz ops or finance work cases.');
+    expect(await render(ended, OPS_ONLY)).toContain('value="dismissed"');
+    expect(await render(unconfirmed, { subject: 'support-1', roles: ['support'] })).toContain('Only Zuz ops or finance work cases.');
   });
 
   it('the case page shows the hint of its case', async () => {
@@ -542,7 +563,7 @@ describe('T-2213: the hints and the payloads their writers send', () => {
 describe('T-2221 (TST-BIL-002, TST-ADM-005): the answers to the resolution of an unanswered membership request', () => {
   const orphan = (reason: string) => suspense({ id: 'case-m', kind: 'membership_orphan_subscription', payload: { membershipId: 'm-1', memberPartyId: 'p-1', funderPartyId: 'p-2', reason } });
   const unconfirmed = orphan('REQUEST_UNCONFIRMED');
-  const STILL_OPEN = 'The case is still open and nothing changed. Leave it open and do not dismiss it: a dismissal is final, and the request goes on holding the member.';
+  const STILL_OPEN = 'The case is still open and nothing changed. It can only be resolved, not dismissed.';
   const GENERAL = 'Something went wrong. Nothing changed; try again.';
   beforeEach(() => {
     held.data = memoryAdminData();
@@ -578,6 +599,11 @@ describe('T-2221 (TST-BIL-002, TST-ADM-005): the answers to the resolution of an
     expect(answer).toEqual({ query: { error: reason }, words: `${words} ${STILL_OPEN}` });
   });
 
+  it('a refused dismissal says the case is only resolved (T-2259)', async () => {
+    const answer = await refused(unconfirmed, dismiss, new AdminDataError('CONFLICT', 'x', 'request_resolve_only'));
+    expect(answer).toEqual({ query: { error: 'request_resolve_only' }, words: STILL_OPEN });
+  });
+
   it('a 503 says the billing provider could not be read, and a 403 who resolves the case', async () => {
     expect((await refused(unconfirmed, resolve, unavailable())).words).toBe(`The billing provider could not be read. Try again. ${STILL_OPEN}`);
     expect((await refused(unconfirmed, resolve, forbidden())).words).toBe(`Finance or an admin resolves this case. ${STILL_OPEN}`);
@@ -599,6 +625,7 @@ describe('T-2221 (TST-BIL-002, TST-ADM-005): the answers to the resolution of an
       ['request_settling', 'CONFLICT'],
       ['unaccounted_subscription', 'CONFLICT'],
       ['more_than_one_subscription', 'CONFLICT'],
+      ['request_resolve_only', 'CONFLICT'],
       ['resolve_UNAVAILABLE', 'UNAVAILABLE'],
       ['resolve_FORBIDDEN', 'FORBIDDEN'],
     ] as const;

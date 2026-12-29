@@ -4,7 +4,7 @@ import type { SqlClient } from '../db.ts';
 // A marker is write-once: first writer wins on (kind, subject_id, seq) and on (kind, claim); club_app has no update. The table grants delete
 // and a BEFORE DELETE trigger narrows it: a failed-owner marker (kind `subaccount_owner:{provider}`), which staff clear once the owner is
 // fixed (T-0787, `clearMarker`), the SSO kinds once expired (T-1125) and the help message kinds after 12 months (T-2131).
-// Values are party ids, keys and hashes, never PII.
+// Values are party ids, keys, hashes and card control settings, never PII.
 
 export interface MarkerPut {
   kind: string;

@@ -85,6 +85,37 @@ describe('C2 giveBack', () => {
   });
 });
 
+describe('C6 countAgain (T-2261, TST-BIL-003)', () => {
+  it('counts a handed-back consumption once, in its own period, past the limit and whatever the membership is now', async () => {
+    const m = await member();
+    const k = key();
+    await svc.consume(m, KEY, 60n, k, now);
+    await svc.giveBack(k, `${k}:return`);
+    await svc.consume(m, KEY, 100n, key(), now);
+    await db.query(`update billing.membership set status = 'cancelled' where id = $1`, [m.id]);
+    const again = (): Promise<void> => db.transaction((tx) => svc.countAgain(k, [`${k}:other`, `${k}:return`], `${k}:late`, tx, 70n));
+    await again();
+    await again();
+    expect((await rows(m)).usage).toEqual(['170']);
+    expect((await db.query<{ amount: string; period: string }>('select amount::text as amount, period_start::text as period from billing.entitlement_consumption where idempotency_key = $1', [`${k}:late`])).rows).toEqual([{ amount: '70', period: '2026-11-01' }]);
+  });
+
+  it('without an amount counts what was consumed; a consumption not handed back, or a key never consumed, writes nothing', async () => {
+    const m = await member();
+    const k = key();
+    await svc.consume(m, KEY, 60n, k, now);
+    await db.transaction((tx) => svc.countAgain(k, [`${k}:return`], `${k}:again`, tx));
+    expect(await rows(m)).toEqual({ usage: ['60'], consumption: [{ idempotency_key: k, amount: '60' }] });
+    await svc.giveBack(k, `${k}:return`);
+    await db.transaction((tx) => svc.countAgain(k, [`${k}:return`], `${k}:again`, tx));
+    expect((await rows(m)).usage).toEqual(['60']);
+    const stray = key();
+    await db.transaction((tx) => svc.countAgain(stray, [`${k}:return`], `${stray}:again`, tx));
+    expect((await db.query('select 1 from billing.entitlement_consumption where idempotency_key = $1', [`${stray}:again`])).rowCount).toBe(0);
+    expect((await rows(m)).usage).toEqual(['60']);
+  });
+});
+
 describe('C3 an over-limit first consume', () => {
   it('101 on an empty period is LIMIT_EXCEEDED with remaining 100 and writes nothing', async () => {
     const m = await member();
