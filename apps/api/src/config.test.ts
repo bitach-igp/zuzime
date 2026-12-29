@@ -715,6 +715,23 @@ describe('Stripe and notification provider choices (T-0041)', () => {
       expect(thrown(() => loadApiConfig({ ...env, CROWDED_EMBED_HOSTS: 'collect.vendor.example' })).invalid.join()).toMatch(/CROWDED_EMBED_HOSTS/);
     });
 
+    it('C5: PAYMENT_RETURN_ORIGIN is optional, a bare https origin on one of our redirect hosts, only with Crowded funding (T-2096)', () => {
+      for (const load of [loadApiConfig, loadWorkerConfig]) {
+        for (const off of [{}, { PAYMENT_RETURN_ORIGIN: '' }]) expect(load({ ...env, ...set, ...off }).PAYMENT_RETURN_ORIGIN).toBeUndefined();
+        expect(load({ ...env, ...set, PAYMENT_RETURN_ORIGIN: 'https://pay.example' }).PAYMENT_RETURN_ORIGIN).toBe('https://pay.example');
+      }
+      const refused = (e: Record<string, string>, value: string) => {
+        const err = thrown(() => loadApiConfig({ ...env, ...e, PAYMENT_RETURN_ORIGIN: value }));
+        expect(err.invalid.join(), value).toMatch(/PAYMENT_RETURN_ORIGIN/);
+        expect(err.message + JSON.stringify(err.invalid), value).not.toContain(value);
+      };
+      for (const bad of ['pay.example', 'https://pay.example/', 'https://pay.example/payment', 'https://pay.example?a=1', 'http://pay.example', 'https://*.example', 'https://u:p@pay.example', 'https://elsewhere.test', 'https://sub.pay.example', 'https://pay.example:8443']) refused(set, bad);
+      refused({}, 'https://app.example');
+      refused({ PROVIDER_FUNDING: 'sim' }, 'https://app.example');
+      const noHosts = thrown(() => loadApiConfig({ ...env, ...without('CROWDED_REDIRECT_HOSTS'), PAYMENT_RETURN_ORIGIN: 'https://app.example' }));
+      expect(noHosts.missing).toEqual(['CROWDED_REDIRECT_HOSTS']);
+    });
+
     it('refuses a 31-character funding key, a key shared with the member or PII keys, naming the key only', () => {
       const short = 'f'.repeat(31);
       const e = thrown(() => loadApiConfig({ ...env, ...set, CROWDED_FUNDING_HMAC_KEY: short }));

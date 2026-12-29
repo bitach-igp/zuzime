@@ -55,7 +55,7 @@ import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedCaseKey, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
-import type { Payable, PayPageLinks } from './pay-page.ts';
+import type { Payable, PaymentReturn, PayPageLinks } from './pay-page.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
 import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
@@ -241,6 +241,8 @@ interface Deps {
   hostedOnly?: boolean;
   /** Our own payment page (T-2083). With it, a page that can be framed is answered as an address of ours; without it, or for any other page, the vendor's is. */
   payPage?: Pick<PayPageLinks, 'urlFor'>;
+  /** Our two pages a hosted payment ends on (T-2096), from configuration and never from a request. Without them the vendor is given no return address. */
+  paymentReturn?: PaymentReturn;
 }
 
 export class LoadService implements LoadActivities {
@@ -281,7 +283,8 @@ export class LoadService implements LoadActivities {
     if (input.method === 'hosted') {
       // The payer's address is the connection's, and the one both vendors accept (`isPublicIp`): refused here, before anything is made or asked.
       if (from?.payerIp === undefined || !isPublicIp(from.payerIp)) throw new DomainError('VALIDATION_FAILED', 'Your network address could not be read; try again');
-      input = { ...input, hosted: { payerIp: from.payerIp, userConsented: true } };
+      const back = this.d.paymentReturn;
+      input = { ...input, hosted: { payerIp: from.payerIp, userConsented: true, ...(back ? { successUrl: back.done, failureUrl: back.notCompleted } : {}) } };
     }
     // A closed member or payer (T-1349): the unfunded-member answer, before the account gate so a hosted load makes no vendor call either.
     if (await this.closedParty(input)) throw new DomainError('FORBIDDEN', CANNOT_LOAD);

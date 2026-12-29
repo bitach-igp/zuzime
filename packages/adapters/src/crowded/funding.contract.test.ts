@@ -144,8 +144,11 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
     const h = harness();
     await start(h);
     const before = collectionCalls(h).length;
-    for (const input of [{ ...{ customerId: 'c1', method: 'hosted' as const, amount: money(10_001n, 'USD'), hosted } }, { customerId: 'c2', method: 'hosted' as const, amount, hosted }, { customerId: 'c1', method: 'hosted' as const, amount, hosted: { ...hosted, successUrl: 'https://app.example/other' } }]) {
-      expect(await attempt(h.adapter.createLoad(input, 'load-key-0001'))).toMatchObject({ code: 'VALIDATION_FAILED' });
+    for (const input of [{ ...{ customerId: 'c1', method: 'hosted' as const, amount: money(10_001n, 'USD'), hosted } }, { customerId: 'c2', method: 'hosted' as const, amount, hosted }]) {
+      // With return addresses or without them: they are not part of what a key is bound to (T-2096), the amount and the customer are.
+      for (const over of [{}, { successUrl: 'https://app.example/other', failureUrl: 'https://app.example/no' }]) {
+        expect(await attempt(h.adapter.createLoad({ ...input, hosted: { ...hosted, ...over } }, 'load-key-0001'))).toMatchObject({ code: 'VALIDATION_FAILED' });
+      }
     }
     expect(collectionCalls(h).length).toBe(before);
   });
@@ -555,7 +558,7 @@ describe('CrowdedFunding hosted loads (T-0700, TST-WAL-002, TST-WAL-003)', () =>
         errors.push((await attempt(start(h, 'load-key-e3'))) as Error);
         errors.push((await attempt(h.adapter.getLoad('crowded:x:y'))) as Error);
         await start(h, 'load-key-e4');
-        errors.push((await attempt(start(h, 'load-key-e4', { successUrl: 'https://app.example/198.51.100.99' }))) as Error); // key reused
+        errors.push((await attempt(start(h, 'load-key-e4', { successUrl: 'https://app.example/198.51.100.99' }, 'c2'))) as Error); // key reused for another customer
         for (const e of errors) {
           expect(e).toBeInstanceOf(FundingError);
           const text = `${e.message} ${e.stack ?? ''} ${JSON.stringify(e)} ${String(e)}`;
@@ -879,6 +882,63 @@ describe('the embeddable form of the payment page (T-2083, TST-WAL-002)', () => 
     const contact = (await h.contactOf('c1')).split(':').at(-1)!;
     const viaRouter = await routed.createLoad({ customerId: `o:${h.chapterId}:${contact}`, method: 'hosted', amount, hosted }, 'router-key-0001');
     expect(viaRouter.action?.embedUrl).toContain('/embedded?');
+  });
+});
+
+describe('where a payer is sent back to (T-2096, TST-WAL-002)', () => {
+  const urls = { successUrl: 'https://app.example/payment/done', failureUrl: 'https://app.example/payment/not-completed' };
+  const none = { successUrl: undefined, failureUrl: undefined };
+  const other = { successUrl: 'https://app.example/elsewhere', failureUrl: 'https://app.example/elsewhere-too' };
+
+  it('a page opened in full gets both addresses with its intent; with embedHosts neither is sent', async () => {
+    const full = harness();
+    const l = await start(full, 'return-key-0001', urls);
+    expect(full.fake.intentRequest(intentId(l.loadId))).toMatchObject({ successUrl: `${urls.successUrl}?intentId={intentId}`, failureUrl: `${urls.failureUrl}?intentId={intentId}` });
+    const framed = harness({ opts: { embedHosts: ['pay.fake.invalid'] } });
+    const f = await start(framed, 'return-key-0001', urls);
+    expect(framed.fake.intentRequest(intentId(f.loadId))).toMatchObject(none);
+    expect(JSON.stringify(framed.fake.calls)).not.toContain('app.example');
+  });
+
+  it('a bad address is refused in both cases, with nothing sent', async () => {
+    for (const opts of [{}, { embedHosts: ['pay.fake.invalid'] }]) {
+      const h = harness({ opts });
+      for (const bad of ['https://evil.example/ok', 'http://app.example/ok', 'https://app.example:8443/ok', 'not a url', 7]) {
+        for (const field of ['successUrl', 'failureUrl']) expect(await attempt(start(h, 'return-key-bad1', { ...urls, [field]: bad })), `${field} ${bad}`).toMatchObject({ code: 'VALIDATION_FAILED' });
+      }
+      expect(collectionCalls(h)).toHaveLength(0);
+    }
+  });
+
+  it('one key asked with, without and with other addresses is one collection and one intent, one after the other, at once and in another process', async () => {
+    for (const order of [[urls, {}, other], [{}, urls, other]]) {
+      const h = harness();
+      const first = await start(h, 'return-key-0002', order[0]);
+      const second = harness({ fake: h.fake, chapterId: h.chapterId, ledger: h.ledger, clock: h.clock });
+      for (const over of order.slice(1)) {
+        expect(await start(h, 'return-key-0002', over)).toEqual(first);
+        expect(await start(second, 'return-key-0002', over)).toEqual(first);
+      }
+      const together = await Promise.all(order.map((over) => start(h, 'return-key-0003', over)));
+      expect(new Set(together.map((l) => l.loadId)).size).toBe(1);
+      expect([h.fake.count('collections'), h.fake.count('intents')]).toEqual([2, 2]);
+    }
+  });
+
+  it('a key that stopped before its intent goes on with other addresses, on the collection it made', async () => {
+    const h = harness();
+    h.fake.failIntents = 1;
+    expect(await attempt(start(h, 'return-key-0004'))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const l = await start(h, 'return-key-0004', urls);
+    expect(h.fake.intentRequest(intentId(l.loadId)).successUrl).toBe(`${urls.successUrl}?intentId={intentId}`);
+    expect([h.fake.count('collections'), h.fake.count('intents')]).toEqual([1, 1]);
+  });
+
+  it('the value a key is bound to is the one of a load with no addresses, as before', async () => {
+    const h = harness();
+    await start(h, 'return-key-0005', urls);
+    await start(h, 'return-key-0006');
+    for (const key of ['return-key-0006', 'return-key-0005']) expect((await h.ledger.get(`load:key:${key}`))!.body).toBe('43d57040420c7de8f1c9f249606965c146870b9ece945d49a9385356648f1e8f');
   });
 });
 

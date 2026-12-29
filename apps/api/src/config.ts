@@ -595,6 +595,8 @@ const shared = {
   CROWDED_REDIRECT_HOSTS: hostList().optional(),
   /** T-2083: the vendor hosts whose payment page our own page (`/pay/{token}`) may frame. Optional and not in FUNDING_CROWDED_KEYS: unset, the vendor's page is opened in full. */
   CROWDED_EMBED_HOSTS: hostList().optional(),
+  /** T-2096: our web origin, on a host of CROWDED_REDIRECT_HOSTS, whose /payment/done and /payment/not-completed end a hosted payment. Optional and not in FUNDING_CROWDED_KEYS: unset, nobody is sent there. */
+  PAYMENT_RETURN_ORIGIN: webOrigin().optional(),
   STRIPE_API_KEY: secret().refine((k) => /^(sk|rk)_test_\S+$/.test(k.reveal()), 'must be a Stripe test-mode key (sk_test_ or rk_test_); live keys wait for the production guard (T-0043)').optional(),
   /** The endpoint signing secret and, during a rotation, the previous one, comma-separated. Both Stripe ports verify with it. */
   STRIPE_WEBHOOK_SECRET: secretPair().optional(),
@@ -860,8 +862,10 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
     }
     const own = (c['CROWDED_REDIRECT_HOSTS'] ?? []) as readonly string[];
     if (((c['CROWDED_EMBED_HOSTS'] ?? []) as readonly string[]).some((h) => own.includes(h))) ctx.addIssue({ code: 'custom', path: ['CROWDED_EMBED_HOSTS'], message: 'must name none of CROWDED_REDIRECT_HOSTS (a framed page of ours would not be sandboxed)' });
+    const back = c['PAYMENT_RETURN_ORIGIN'] as string | undefined;
+    if (back !== undefined && c['CROWDED_REDIRECT_HOSTS'] !== undefined && !(URL.canParse(back) && own.includes(new URL(back).host))) ctx.addIssue({ code: 'custom', path: ['PAYMENT_RETURN_ORIGIN'], message: 'must be on a host of CROWDED_REDIRECT_HOSTS' });
   } else {
-    for (const k of [...FUNDING_ONLY_KEYS, 'CROWDED_EMBED_HOSTS']) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
+    for (const k of [...FUNDING_ONLY_KEYS, 'CROWDED_EMBED_HOSTS', 'PAYMENT_RETURN_ORIGIN']) if (c[k] !== undefined) ctx.addIssue({ code: 'custom', path: [k], message: 'must not be set unless PROVIDER_FUNDING=crowded' });
   }
   // auth.social.enabled is both or neither (REQ-AUTH-004). The issue sits on a key that IS present, because loadConfig reports an absent
   // key by name only and drops its message.

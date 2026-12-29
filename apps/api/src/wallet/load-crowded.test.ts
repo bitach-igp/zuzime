@@ -9,7 +9,7 @@ import { Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type InstitutionBankingSimulator, type ProviderRegistry } from '@zuz/ports';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
-import { generateSigningKey } from '../auth/tokens.ts';
+import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher, type PiiCipher } from '../crypto/pii.ts';
 import { createRegistry, overridesFromConfig } from '../registry.ts';
@@ -31,6 +31,9 @@ let fake: FakeCrowded;
 let app: App;
 let hook: App; // T-1457: the same database and registry, wallet and ACH on, US banking OFF, with a webhook secret
 let registry: ProviderRegistry;
+let signingKey: SigningKey;
+/** The app again, on the same database, fake, bank and sign-ins, with the payer's return origin set or not and the vendor's page framed or not (T-2096). */
+let appWith: (o: { framed: boolean; returnOrigin?: string }) => App;
 let pii: PiiCipher;
 // Opens the per-diems. `MemberAccountService.open` calls the vendor inside a transaction, and PGlite has one connection, so an adapter whose key ledger is the same
 // database would wait on its own transaction (a pool does not). The app's binding is the one under test; this opener is a second adapter on the same fake with an in-memory ledger.
@@ -67,6 +70,7 @@ beforeAll(async () => {
     CROWDED_EMBED_HOSTS: ['pay.fake.invalid'],
   };
   const clock = fixedClock(T.toISOString()) as AdvanceableClock;
+  signingKey = await generateSigningKey();
   const built = createRegistry('sim', clock, overridesFromConfig(config, db, undefined, fake.fetch));
   registry = built.registry;
   perDiem = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: config.CROWDED_BASE_URL, token: TOKEN, fetch: fake.fetch }), hmacKey: config.CROWDED_MEMBER_HMAC_KEY.reveal(), ledger: new InMemoryKeyLedger(), now: () => T });
@@ -77,8 +81,15 @@ beforeAll(async () => {
   registry.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
   pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'institutions.usBanking': true, 'institutions.deposits': true });
-  app = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
+  app = createApp({ db, registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
   hook = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), crowdedWebhookSecrets: [HOOK_SECRET], pii, identity: new PostgresIdentityRepository(db, pii) });
+  appWith = ({ framed, returnOrigin }) => {
+    const { CROWDED_EMBED_HOSTS: embed, ...rest } = config;
+    const r = createRegistry('sim', clock, overridesFromConfig({ ...rest, ...(framed ? { CROWDED_EMBED_HOSTS: embed } : {}) }, db, undefined, fake.fetch)).registry;
+    r.register('institution-banking', 'crowded', () => bank);
+    r.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
+    return createApp({ db, registry: r, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii), ...(returnOrigin ? { paymentReturnOrigin: returnOrigin } : {}) });
+  };
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -123,8 +134,8 @@ async function member(home: string): Promise<Member> {
   return { partyId: principal.partyId, access, stepUp, enrolment, inst };
 }
 
-const post = (m: Member, body: Record<string, unknown>, key: string) =>
-  dispatch(app, {
+const post = (m: Member, body: Record<string, unknown>, key: string, a: App = app) =>
+  dispatch(a, {
     method: 'POST',
     url: '/v1/loads',
     headers: { authorization: `Bearer ${m.access}`, 'idempotency-key': key, 'x-step-up': m.stepUp, 'x-forwarded-for': XFF },
@@ -296,6 +307,74 @@ describe('the payment page on our own address (T-2083, TST-WAL-002)', () => {
       fake.collectionPage = page;
     }
   });
+});
+
+// T-2096: where a hosted payment ends. In full, the vendor sends the payer to our two pages; in our frame, our own page moves there.
+describe('a hosted payment ends on our own page (T-2096, TST-WAL-002)', () => {
+  const ORIGIN = 'https://app.example';
+  const BACK = { successUrl: `${ORIGIN}/payment/done?intentId={intentId}`, failureUrl: `${ORIGIN}/payment/not-completed?intentId={intentId}` };
+  const NONE = { successUrl: undefined, failureUrl: undefined };
+  const load = async (a: App, m: Member, key: string, body: Record<string, unknown> = {}) => {
+    const res = await post(m, body, key, a);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const v = res.body as LoadView;
+    return { v, sent: fake.intentRequest((await linkOf(v.id))!.split(':')[2]!) };
+  };
+  const pageOf = async (a: App, v: LoadView) => (await dispatch(a, { method: 'GET', url: new URL(v.action!.url).pathname, headers: {}, rawBody: '', now: T })).body as string;
+  beforeAll(() => {
+    fake.collectionPage = (id) => `collectintentuuid=${id}`;
+  });
+  afterAll(() => {
+    fake.collectionPage = undefined;
+  });
+
+  it('in full: both addresses go with the intent when the setting is given, none when it is not; a body that names one changes neither', async () => {
+    const m = await member(chapters.A);
+    const asked = { successUrl: 'https://app.example/from-the-body', failureUrl: 'https://evil.example/' };
+    const on = appWith({ framed: false, returnOrigin: ORIGIN });
+    const off = appWith({ framed: false });
+    const first = await load(on, m, 't2096-full-0001');
+    expect(first.sent).toMatchObject({ ...BACK, payerIp: '203.0.113.7' });
+    expect(new URL(first.v.action!.url).host).toBe('pay.fake.invalid');
+    expect((await load(on, m, 't2096-full-0002', asked)).sent).toMatchObject(BACK);
+    expect((await load(off, m, 't2096-full-0003')).sent).toMatchObject(NONE);
+    expect((await load(off, m, 't2096-full-0004', asked)).sent).toMatchObject(NONE);
+  }, 60_000);
+
+  it('in our frame: the vendor gets no address, and our page carries the done one only when the setting is given', async () => {
+    const m = await member(chapters.A);
+    const on = appWith({ framed: true, returnOrigin: ORIGIN });
+    const set = await load(on, m, 't2096-frame-0001');
+    expect(set.sent).toMatchObject(NONE);
+    const html = await pageOf(on, set.v);
+    expect(html).toContain(`data-return="${ORIGIN}/payment/done"`);
+    expect(html).toContain('<iframe');
+    const unset = await load(app, m, 't2096-frame-0002');
+    expect(unset.sent).toMatchObject(NONE);
+    expect(await pageOf(app, unset.v)).not.toMatch(/data-return|app\.example/);
+    // Neither the page nor its view moves the load.
+    expect((await app.services.transfers.get(set.v.id))!.state).toBe('submitted');
+    expect(await count(`select count(*) as n from ledger.journal where idempotency_key = $1`, [settleKey('t2096-frame-0001')])).toBe(0);
+  }, 60_000);
+
+  it('a load that stopped before its link goes on after the setting changed, as one collection and one intent', async () => {
+    const m = await member(chapters.A);
+    const on = appWith({ framed: false, returnOrigin: ORIGIN });
+    const off = appWith({ framed: false });
+    for (const [key, before, after, sent] of [['t2096-stop-0001', off, on, BACK], ['t2096-stop-0002', on, off, NONE]] as const) {
+      const made = [collectionCalls(chapters.A).length, intentCalls(chapters.A).length] as const;
+      fake.failIntents = 1;
+      expect((await post(m, {}, key, before)).status).toBe(503);
+      expect(fake.failIntents).toBe(0);
+      const l = await load(after, m, key);
+      expect(l.v.state).toBe('requires_action');
+      expect(l.sent).toMatchObject(sent);
+      expect(collectionCalls(chapters.A)).toHaveLength(made[0] + 1);
+      expect(intentCalls(chapters.A)).toHaveLength(made[1] + 2); // the one that failed, and the one that was made
+      expect((await load(before, m, key)).v.id).toBe(l.v.id);
+      expect(intentCalls(chapters.A)).toHaveLength(made[1] + 2);
+    }
+  }, 60_000);
 });
 
 // T-1457 (W3): an institution chapter's payment event moves the hosted load it is linked to. Set-up on the B5 app (US banking on, the payer's home goes through it);

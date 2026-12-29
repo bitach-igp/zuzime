@@ -59,7 +59,8 @@ export interface CrowdedFundingOptions {
   redirectHosts: readonly string[];
   /**
    * The vendor hosts whose payment page a page of ours may frame (T-2083): bare lower-case host names, exact match, none of them in `redirectHosts`.
-   * Given, a page on one of them also carries `action.embedUrl`. Left out, none does.
+   * Given, a page on one of them also carries `action.embedUrl`, and no return address is sent with an intent (T-2096): our own site refuses to be
+   * framed, so our payment page makes that move. Left out, neither holds.
    */
   embedHosts?: readonly string[];
   /** Remembers keys, claims and loads. In memory by default; production wires one that persists (as for the other Crowded adapters). */
@@ -265,7 +266,9 @@ export class CrowdedFunding implements FundingPort {
     if (input.method !== 'hosted') return fail('UNSUPPORTED_METHOD', 'Crowded loads are hosted only');
     const v = this.validate(input, idempotencyKey);
     // The payer's address is validated but not bound: it is the connection's, so a retry of one key from another network is the same load.
-    const mac = this.mac('load', v.customerId, v.amount.toString(), v.successUrl ?? '', v.failureUrl ?? '');
+    // The return addresses are not bound either (T-2096): they are our configuration's, so a key outlives a change of it. The two empty parts
+    // stand where they were, so a key made before, which had none, keeps its MAC. The customer and the amount stay bound.
+    const mac = this.mac('load', v.customerId, v.amount.toString(), '', '');
     const running = this.inFlight.get(idempotencyKey);
     if (running) {
       if (running.mac !== mac) return fail('VALIDATION_FAILED', 'The idempotency key was used with different input');
@@ -294,6 +297,8 @@ export class CrowdedFunding implements FundingPort {
     if (h['userConsented'] !== true) return fail('VALIDATION_FAILED', 'The payer must have consented');
     const successUrl = this.redirect(h['successUrl'], 'successUrl');
     const failureUrl = this.redirect(h['failureUrl'], 'failureUrl');
+    // Checked in both cases, sent only for a page that is opened in full (T-2096).
+    if (this.embedHosts.size > 0) return { customerId: i.customerId, amount: a.minor, payerIp: h['payerIp'] };
     return { customerId: i.customerId, amount: a.minor, payerIp: h['payerIp'], ...(successUrl ? { successUrl } : {}), ...(failureUrl ? { failureUrl } : {}) };
   }
 
