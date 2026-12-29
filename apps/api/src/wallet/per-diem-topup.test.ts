@@ -12,7 +12,7 @@ import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, SEND_MARKER, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
+import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, RETURNED_MARKER, SEND_MARKER, stopTopUp, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-28T09:00:00Z');
 const HOUR = 3_600_000;
@@ -286,6 +286,34 @@ describe('topUpPerDiem (T-2086, TST-WAL-016)', () => {
     bank.outage = 'before';
     await run(poor);
     expect([await finish(poor), await finish(poor), calls(poor), await mayHaveToppedUp(db, poor.load.id), await caseOf(poor)]).toEqual([undefined, undefined, [1, 1], false, undefined]);
+  });
+
+  it('U12: `stopTopUp` ends an attempt no payment was asked for, leaves every other one, and no attempt or call follows it (T-2270)', async () => {
+    const stop = (w: World) => stopTopUp({ db, flags: new StaticFlags(), transfers: new TransferService(db), port: bank, provider: PROVIDER, homeOf: async (id) => homes.get(id) }, w.load, 'RETURNED', NOW);
+    const attempt = async (w: World) => { const t = await new TransferService(db).byKey(topUpKey(w.load.id, 1)); return [t?.kind, t?.state, t?.failureCode]; };
+    const mark = (w: World) => putMarker(db, { kind: SEND_MARKER, subjectId: w.load.id, seq: 1, value: '2400:0123456789abcdef' });
+    // Marked only: ended, also when asked twice at once.
+    const marked = await world();
+    await mark(marked);
+    expect([await Promise.all([stop(marked), stop(marked)]), await attempt(marked), await mayHaveToppedUp(db, marked.load.id)]).toEqual([[true, true], ['topup', 'failed', 'PAYMENT_RETURNED'], false]);
+    // The next send turn starts nothing and opens no case.
+    expect([await run(marked, { at: later(48 * HOUR) }), calls(marked), await caseOf(marked)]).toEqual([{ status: 'stuck' }, [], undefined]);
+    // Asked and unanswered: it stays, and nobody is asked again.
+    const asked = await world();
+    bank.outage = 'before';
+    await run(asked);
+    expect([await stop(asked), await attempt(asked), (await run(asked)).status, calls(asked), await mayHaveToppedUp(db, asked.load.id)]).toEqual([false, ['topup', 'submitted', undefined], 'stuck', [1], true]);
+    // A transfer under the attempt's key that is not its own is not ended.
+    const other = await world();
+    await new TransferService(db).create({ idempotencyKey: topUpKey(other.load.id, 1), kind: 'fee', amount: NET }, NOW);
+    await mark(other);
+    expect([await stop(other), await attempt(other)]).toEqual([false, ['fee', 'created', undefined]]);
+    // No attempt, and a load that is not `pending`: nothing is stored for the second.
+    const none = await world();
+    const ended = await world({ events: ['submit', 'fail'] });
+    expect([await stop(none), await stop(ended)]).toEqual([true, true]);
+    const stored = async (w: World) => (await db.query<{ value: string }>('select value from ops.workflow_marker where kind = $1 and subject_id = $2', [RETURNED_MARKER, w.load.id])).rows.map((r) => r.value);
+    expect([await stored(none), await stored(ended)]).toEqual([['RETURNED'], []]);
   });
 
   it('U7: a home or a binding that is not the one of the send turn pays nothing and opens the case', async () => {

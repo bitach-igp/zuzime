@@ -264,6 +264,8 @@ describe('T-0931 ops queue model', () => {
     expect(filterFrom({ kind: k })).toEqual({ kind: k });
     expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS)).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/after_topup, .*per-diem.*no Zuz wallet was credited/);
+    // T-2270: nothing more is asked of the bank, and where a person reads whether the payment was made.
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/no further payment for that load.*stays pending.*memo that starts with topup:/);
   });
 
   it('T-2232: the words of a payment on a failed load cover a load that ended and a load still open with a reversed journal', () => {
