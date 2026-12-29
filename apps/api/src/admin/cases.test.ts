@@ -374,12 +374,27 @@ describe('T-2162: the case of a membership request that got no answer (TST-ADM-0
     expect(await statusOf(t.caseId)).toBe('open');
   });
 
-  it('ops dismiss it as any case, and nothing changes at the membership', async () => {
+  it('no role that decides cases dismisses it: 409 with the reason, the case stays open and nothing is written (T-2259)', async () => {
     const t = await stale();
     const read = vi.spyOn(billing(), 'subscriptionsByKey');
-    expect((await decide(ADMIN, t.caseId, 'dismissed')).status).toBe(200);
+    const stored = async () => (await db.query('select * from ops.case where id = $1', [t.caseId])).rows;
+    const before = await stored();
+    for (const who of [ADMIN, FINANCE, { sub: 'ops-admin-both', roles: ['ops', 'admin'] }]) {
+      const r = await decide(who, t.caseId, 'dismissed');
+      expect([r.status, r.body], who.sub).toMatchObject([409, { code: 'IDEMPOTENCY_CONFLICT', reason: 'request_resolve_only' }]);
+    }
     expect(read).not.toHaveBeenCalled();
+    expect(await stored()).toEqual(before);
+    expect(await statusOf(t.caseId)).toBe('open');
     expect(await t.row()).toMatchObject({ status: 'incomplete' });
+    expect((await db.query('select 1 from audit.entry where subject = $1', [t.caseId])).rows).toHaveLength(0);
+  });
+
+  it('the case of a subscription that was not ended is dismissed as before (T-2259)', async () => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'membership_orphan_subscription', $2, 'high', 'open', $3, $4)`, [id, `membership-orphan:${id}`, { memberPartyId: uuidv7(NOW), subscriptionId: 'sub_2', reason: 'PROVIDER_UNAVAILABLE' }, NOW]);
+    expect((await decide(ADMIN, id, 'dismissed')).status).toBe(200);
+    expect(await statusOf(id)).toBe('dismissed');
   });
 
   it('the case of a subscription that was not ended is resolved by ops as before, and the provider is not read', async () => {

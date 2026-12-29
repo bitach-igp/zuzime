@@ -9,7 +9,7 @@ import { notFound } from 'next/navigation';
 import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
-import { actionsFor, caseLink, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
+import { actionsFor, caseLink, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, noDecisionWords, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
 import { ConversionEnd } from './ConversionEnd.tsx';
@@ -186,12 +186,14 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
               Resolve
             </button>
           ) : null}{' '}
-          <button type="submit" name="decision" value="dismissed">
-            Dismiss
-          </button>
+          {can.dismiss ? (
+            <button type="submit" name="decision" value="dismissed">
+              Dismiss
+            </button>
+          ) : null}
         </form>
       ) : !onOrder && (c.status === 'open' || c.status === 'investigating') ? (
-        <p className="muted">Only Zuz ops or finance work cases.</p>
+        <p className="muted">{noDecisionWords(c, actor)}</p>
       ) : null}
     </>
   );

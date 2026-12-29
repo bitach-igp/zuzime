@@ -86,7 +86,7 @@ export function billingContract(name: string, make: () => BillingPort, opts: Bil
       expect(await port.subscriptionsByKey(other.customerId, 's-7')).toEqual({ keyed: [], unkeyed: [] });
       await port.cancel(s.subscriptionId, 'now', 'x-7');
       expect((await port.subscriptionsByKey(c.customerId, 's-7')).keyed).toMatchObject([{ subscriptionId: s.subscriptionId, status: 'cancelled' }]);
-      await expect(port.subscriptionsByKey('nope', 's-7')).rejects.toBeInstanceOf(BillingError);
+      await expect(port.subscriptionsByKey('nope', 's-7')).rejects.toMatchObject({ name: 'BillingError', code: 'UNKNOWN_CUSTOMER' });
     });
 
     it('unknown ids are typed errors', async () => {
