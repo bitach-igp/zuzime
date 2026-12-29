@@ -12,7 +12,7 @@ import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, SEND_MARKER, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
+import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, RETURNED_MARKER, SEND_MARKER, stopTopUp, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-28T09:00:00Z');
 const HOUR = 3_600_000;
@@ -220,6 +220,101 @@ describe('topUpPerDiem (T-2086, TST-WAL-016)', () => {
     expect(seen.unsent).toBeGreaterThan(5);
     expect(seen.sent).toBeGreaterThan(15);
   }, 60_000);
+
+  it('U9: once the case is `dismissed` no payment is asked for, by a new attempt or by a resume; one the bank already has is read to its end (T-2088)', async () => {
+    const dismiss = (w: World) => db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'per_diem_topup_stuck', $2, 'high', 'dismissed', '{}', $3) on conflict (dedupe_key) do update set status = 'dismissed'`, [uuidv7(), topUpCaseKey(w.load.id), NOW]);
+    // No answer, paid at the bank or not: before the decision the same key is asked again, after it nobody is.
+    for (const [outage, got] of [['before', 0n], ['after', 2_400n]] as const) {
+      const w = await world();
+      bank.outage = outage;
+      await run(w);
+      bank.outage = 'before';
+      await run(w, { at: later(24 * HOUR) });
+      expect([calls(w), (await caseOf(w))!.status]).toEqual([[1, 1], 'open']);
+      await decide(w, 'dismissed');
+      for (const at of [NOW, later(48 * HOUR)]) expect([(await run(w, { at })).status, calls(w), await credited(w)], outage).toEqual(['stuck', [1, 1], got]);
+      expect([await caseOf(w), await mayHaveToppedUp(db, w.load.id)]).toMatchObject([{ status: 'dismissed', payload: { why: 'provider_unavailable' } }, true]);
+    }
+    const slow = await world();
+    bank.pendingPayment(topUpKey(slow.load.id, 1));
+    await run(slow);
+    await dismiss(slow);
+    expect([(await run(slow)).status, calls(slow), await credited(slow)]).toEqual(['settled', [1], 2_400n]);
+
+    // Stopped at any step and then dismissed: the rerun asks for no payment.
+    const ends = new Set<string>();
+    for (let k = 1, stopped = true; stopped; k++) {
+      const w = await world();
+      stopped = await run(w, { db: crashing(k) }).then(() => false, (e: unknown) => { if (!(e instanceof Crash)) throw e; return true; });
+      await dismiss(w);
+      const before = [calls(w), await credited(w)];
+      const { status } = await run(w);
+      expect([calls(w), await credited(w)], `step ${k}`).toEqual(before);
+      ends.add(`${status}, ${before[0]!.toString() ? 'asked' : 'not asked'}`);
+    }
+    expect([...ends].sort()).toEqual(['settled, asked', 'stuck, asked', 'stuck, not asked']);
+  }, 60_000);
+
+  it('U10: a case that others open and decide while the top-up looks for it keeps their decision (T-2087)', async () => {
+    for (const status of ['dismissed', 'resolved']) {
+      const w = await world({ linked: false });
+      // The look finds no case; one is there, decided, before the insert.
+      const between: Database = {
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) => db.transaction((tx) => fn({
+          query: async <R,>(t: string, p?: readonly unknown[]) => {
+            const r = await tx.query<R>(t, p);
+            if (t.includes('from ops.case') && t.endsWith('for update')) await tx.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at, resolution) values ($1, 'per_diem_topup_stuck', $2, 'high', $3, '{"why":"theirs"}', $4, 'Read at the bank')`, [uuidv7(), topUpCaseKey(w.load.id), status, NOW]);
+            return r;
+          },
+        })),
+      };
+      expect(await run(w, { db: between })).toEqual({ status: 'stuck' });
+      expect(await caseOf(w)).toMatchObject({ status, payload: { why: 'theirs' } });
+    }
+  });
+
+  it('U11: `finishTopUp` drives the attempt that is there for its own amount, and never starts one (T-2087)', async () => {
+    const finish = (w: World) => finishTopUp({ db, flags: new StaticFlags(), transfers: new TransferService(db), port: bank, provider: PROVIDER, homeOf: async (id) => homes.get(id) }, w.load, later(48 * HOUR));
+    const w = await world();
+    expect([await finish(w), calls(w)]).toEqual([undefined, []]);
+    bank.outage = 'before';
+    await run(w);
+    expect([(await finish(w))!.status, calls(w), await credited(w)]).toEqual(['settled', [1, 1], 2_400n]);
+    // Refused: no next attempt, however long ago, and no case.
+    const poor = await world({ funds: 0n });
+    bank.outage = 'before';
+    await run(poor);
+    expect([await finish(poor), await finish(poor), calls(poor), await mayHaveToppedUp(db, poor.load.id), await caseOf(poor)]).toEqual([undefined, undefined, [1, 1], false, undefined]);
+  });
+
+  it('U12: `stopTopUp` ends an attempt no payment was asked for, leaves every other one, and no attempt or call follows it (T-2270)', async () => {
+    const stop = (w: World) => stopTopUp({ db, flags: new StaticFlags(), transfers: new TransferService(db), port: bank, provider: PROVIDER, homeOf: async (id) => homes.get(id) }, w.load, 'RETURNED', NOW);
+    const attempt = async (w: World) => { const t = await new TransferService(db).byKey(topUpKey(w.load.id, 1)); return [t?.kind, t?.state, t?.failureCode]; };
+    const mark = (w: World) => putMarker(db, { kind: SEND_MARKER, subjectId: w.load.id, seq: 1, value: '2400:0123456789abcdef' });
+    // Marked only: ended, also when asked twice at once.
+    const marked = await world();
+    await mark(marked);
+    expect([await Promise.all([stop(marked), stop(marked)]), await attempt(marked), await mayHaveToppedUp(db, marked.load.id)]).toEqual([[true, true], ['topup', 'failed', 'PAYMENT_RETURNED'], false]);
+    // The next send turn starts nothing and opens no case.
+    expect([await run(marked, { at: later(48 * HOUR) }), calls(marked), await caseOf(marked)]).toEqual([{ status: 'stuck' }, [], undefined]);
+    // Asked and unanswered: it stays, and nobody is asked again.
+    const asked = await world();
+    bank.outage = 'before';
+    await run(asked);
+    expect([await stop(asked), await attempt(asked), (await run(asked)).status, calls(asked), await mayHaveToppedUp(db, asked.load.id)]).toEqual([false, ['topup', 'submitted', undefined], 'stuck', [1], true]);
+    // A transfer under the attempt's key that is not its own is not ended.
+    const other = await world();
+    await new TransferService(db).create({ idempotencyKey: topUpKey(other.load.id, 1), kind: 'fee', amount: NET }, NOW);
+    await mark(other);
+    expect([await stop(other), await attempt(other)]).toEqual([false, ['fee', 'created', undefined]]);
+    // No attempt, and a load that is not `pending`: nothing is stored for the second.
+    const none = await world();
+    const ended = await world({ events: ['submit', 'fail'] });
+    expect([await stop(none), await stop(ended)]).toEqual([true, true]);
+    const stored = async (w: World) => (await db.query<{ value: string }>('select value from ops.workflow_marker where kind = $1 and subject_id = $2', [RETURNED_MARKER, w.load.id])).rows.map((r) => r.value);
+    expect([await stored(none), await stored(ended)]).toEqual([['RETURNED'], []]);
+  });
 
   it('U7: a home or a binding that is not the one of the send turn pays nothing and opens the case', async () => {
     for (const [reason, change] of [['home_changed', (w: World) => homes.set(w.institution, 'h:another')], ['missing_ref', (w: World) => homes.delete(w.institution)], ['missing_binding', () => undefined]] as const) {

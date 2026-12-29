@@ -62,6 +62,7 @@ import { OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN
 import { RAIL_CASE, railCaseKey as creditRailCaseKey, STUCK_CASE as CREDIT_STUCK_CASE, stuckCaseKey as creditStuckCaseKey } from './per-diem-credit.ts';
 import { NOTE_PREFIX, legKey, parseMoveNote, STUCK_CASE as MOVE_STUCK_CASE, stuckCaseKey as moveStuckCaseKey } from './per-diem-move.ts';
 import { RESUME_BLOCKED_CASE, resumeBlockedKey } from './per-diem-move-resume.ts';
+import { perDiemRailSql, TOPUP_STUCK_CASE, topUpCaseKey } from './per-diem-topup.ts';
 
 export { refundKey };
 export const REFUND_JOURNAL_KIND = 'refund';
@@ -124,6 +125,19 @@ export const UNRESOLVED_PER_DIEM_SQL = `select ${TRANSFER_COLUMNS}, i.state::tex
       where o.kind = 'allowance' and o.to_party_id = $5`;
 
 /**
+ * T-2089 (REQ-WAL-016): the member's loads on the per-diem rail and the top-ups that have not ended; `$1` is the member's party id. A row that `blocks`
+ * is money not proven to be in the per-diem: a rail load that was collected (`pending_hold`, `pending`; one still `submitted` was not), or a `topup`
+ * that is neither `settled` nor `failed` (an attempt with no transfer yet has its load `pending`). The other rail loads are returned for their cases.
+ * `(to_party_id, created_at desc)` (0003) serves each arm (closure-money-index.test.ts): a load's `to_party_id` is the member, whoever pays it. A
+ * statement of its own, so UNRESOLVED_PER_DIEM_SQL stays the text its desktop plan was read for.
+ */
+export const UNRESOLVED_TOP_UP_SQL = `select t.id, t.state in ('pending_hold', 'pending') as blocks from ops.transfer t
+      where t.to_party_id = $1 and t.kind = 'load' and ${perDiemRailSql('t.id')}
+     union all
+     select t.id, true from ops.transfer t
+      where t.to_party_id = $1 and t.kind = 'topup' and t.state not in ('settled', 'failed')`;
+
+/**
  * T-1333 (REQ-WAL-011): true while per-diem money to or from one of the member's enrolments is not proven ended, read from Zuz's own rows
  * (`ops.transfer`, `ops.case`) only, so a bank outage cannot hide it. A SQL client in (T-1335 passes its transaction), a boolean out; no
  * enrolment, no query. Two-party ledger sends are never per-diem legs: a move's first leg has no `to_party_id`, a credit has no `from_party_id`.
@@ -135,15 +149,19 @@ export const UNRESOLVED_PER_DIEM_SQL = `select ${TRANSFER_COLUMNS}, i.state::tex
  *  - A CREDIT (kind `allowance`, to the member, a `PER_DIEM_NOTE` note naming one of the enrolments) ends only when `settled` or `failed`.
  *  - An open or investigating case on a move (stuck, resume-blocked) or on a credit (stuck, rail conflict) blocks even when the leg reads ended.
  *    The rail arm reads every `allowance` to the member, whatever its note: `railConflict` opens its case on the ledger-made row under the key.
+ *  - A TOP-UP (T-2089) as UNRESOLVED_TOP_UP_SQL reads it, or an open or investigating stuck case on a rail load, whatever the load's state. A rail load
+ *    is admitted through an enrolment of the member, and an enrolment is never taken from them, so no enrolment means no rail load.
  */
 export async function unresolvedPerDiemMoney(db: Pick<SqlClient, 'query'>, partyId: string, enrolmentIds: readonly string[]): Promise<boolean> {
   if (enrolmentIds.length === 0) return false;
+  const topUps = (await db.query<{ id: string; blocks: boolean }>(UNRESOLVED_TOP_UP_SQL, [partyId])).rows;
+  if (topUps.some((t) => t.blocks)) return true;
   const mine = new Set(enrolmentIds);
   const out = legKey('', 'out');
   // The statement is UNRESOLVED_PER_DIEM_SQL; the enrolment ids are read from the note by `parseMoveNote` / `STORED_NOTE` below, the SQL only
   // narrows to rows naming one of them.
   const rows = await db.query<TransferRow>(UNRESOLVED_PER_DIEM_SQL, [[...mine], out, legKey('', 'in'), legKey('', 'undo'), partyId]);
-  const caseKeys: string[] = [];
+  const caseKeys = topUps.map((t) => topUpCaseKey(t.id));
   for (const r of rows.rows) {
     if (r.kind === 'allowance') {
       // A ledger-path allowance under a key a per-diem credit then used (no per-diem note) is the one an `allowance_rail_conflict` case names:
@@ -171,7 +189,7 @@ export async function unresolvedPerDiemMoney(db: Pick<SqlClient, 'query'>, party
     if (workflowId !== undefined) caseKeys.push(moveStuckCaseKey(workflowId));
   }
   if (caseKeys.length === 0) return false;
-  const open = await db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and kind = any($2::text[]) and status in ('open', 'investigating') limit 1`, [caseKeys, [MOVE_STUCK_CASE, RESUME_BLOCKED_CASE, CREDIT_STUCK_CASE, RAIL_CASE]]);
+  const open = await db.query(`select 1 from ops.case where dedupe_key = any($1::text[]) and kind = any($2::text[]) and status in ('open', 'investigating') limit 1`, [caseKeys, [MOVE_STUCK_CASE, RESUME_BLOCKED_CASE, CREDIT_STUCK_CASE, RAIL_CASE, TOPUP_STUCK_CASE]]);
   return open.rows.length > 0;
 }
 
@@ -1029,7 +1047,8 @@ export class ClosureService {
    * from the instrument; its refunds so far, under every key of the load, are counted on both sides. A load is refunded once: only one whose
    * refunds were all cancelled, never sent, or ended by finance with the amount back in the wallet (T-2133), is refunded again, under its key
    * with the next number. A load with a journal out of force is left out
-   * (T-2013): a correction gave its money back. So is one with a refund returned by hand that the provider may still pay (T-2134).
+   * (T-2013): a correction gave its money back. So is one with a refund returned by hand that the provider may still pay (T-2134), and one on the
+   * per-diem rail (T-2089): its money went to the per-diem and was never in the purse.
    */
   private async refundableLoads(partyId: string, currency: Currency): Promise<RefundableLoad[]> {
     const r = await this.d.db.query<{ id: string; amount_minor: string; currency: Currency; received_minor: string | null; fx_rate_id: string | null; fx_rate_version: number | null; fx_rate_scaled: string | null; refunded: string; refunded_source: string; tries: number; final: boolean }>(
@@ -1043,7 +1062,7 @@ export class ClosureService {
                   coalesce(bool_or(f.state <> 'cancelled' and not exists (select 1 from ledger.journal n where n.transfer_id = f.id and n.kind = 'reversal' and n.metadata->>'byHand' = 'true')), false) as final
              from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and (f.idempotency_key = $3 || t.id or f.idempotency_key like $3 || t.id || ':%')
          ) r
-        where t.kind = 'load' and t.to_party_id = $1 and coalesce(t.received_currency, t.currency) = $2 and t.state = 'settled'
+        where t.kind = 'load' and t.to_party_id = $1 and coalesce(t.received_currency, t.currency) = $2 and t.state = 'settled' and not ${perDiemRailSql('t.id')}
         order by (select max(e.id) from ops.transfer_event e where e.transfer_id = t.id) desc`,
       [partyId, currency, closureRefundPrefix(partyId), this.d.provider],
     );

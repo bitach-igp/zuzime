@@ -15,7 +15,7 @@ afterEach(cleanup);
 const NOW = new Date('2026-12-09T10:00:00Z');
 const problem = (code: string, status: number) => Object.assign(new Error(code), { code, status });
 
-const report = (currency: 'USD' | 'ILS', memo?: string, leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'): PerDiemReport => ({
+const report = (currency: 'USD' | 'ILS', memo?: string, leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'topup' | 'reversal'): PerDiemReport => ({
   month: '2026-12',
   account: { status: 'open', balance: { minor: '4250', currency }, available: { minor: '4000', currency } },
   totals: { in: { minor: '10000', currency }, out: { minor: '5750', currency }, count: 2 },
@@ -25,7 +25,7 @@ const report = (currency: 'USD' | 'ILS', memo?: string, leg?: 'p2p_out' | 'p2p_i
   ],
 });
 
-function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'; kind?: 'credit' | 'debit'; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
+function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'topup' | 'reversal'; kind?: 'credit' | 'debit'; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
   const calls: string[] = [];
   let card: PerDiemCard['status'] = 'active';
   let fd: PerDiemFunderView = opts.fd ?? { candidates: [] };
@@ -122,7 +122,7 @@ describe('PerDiemView', () => {
 
   // T-1686: a row that is one of our legs shows our own copy in the member's language; the bank's text is never drawn, even if the server sent both.
   for (const locale of ['en', 'he'] as const) {
-    it.each([['p2p_out', 'member.tx.p2p.out'], ['p2p_in', 'member.tx.p2p.in'], ['allowance', 'member.tx.allowance'], ['reversal', 'member.tx.reversal']] as const)(
+    it.each([['p2p_out', 'member.tx.p2p.out'], ['p2p_in', 'member.tx.p2p.in'], ['allowance', 'member.tx.allowance'], ['topup', 'pay.perDiem.report.topup'], ['reversal', 'member.tx.reversal']] as const)(
       `${locale}: a %s row shows its own copy and not the bank text`,
       async (leg, key) => {
         mount(locale, { memo: 'wf-KEY-SECRET:out', leg });
@@ -135,12 +135,20 @@ describe('PerDiemView', () => {
     );
   }
 
+  // T-2091: the words themselves, so that a key left untranslated or drawn as a key does not pass.
+  it.each([['en', 'Money you added'], ['he', 'כסף שהוספת']] as const)('%s: a top-up row reads "%s"', async (locale, words) => {
+    mount(locale, { leg: 'topup', kind: 'credit' });
+    await settle();
+    expect(screen.getByText(words)).toBeTruthy();
+  });
+
   it('a leg the app does not know yet shows no subtitle: not a memo, and not the word undefined', async () => {
     mount('en', { memo: 'wf-KEY-SECRET:out', leg: 'a_future_leg' as never });
     await settle();
     const row = screen.getByTestId('per-diem-row-0').textContent ?? '';
     expect(row).toContain('3.00');
     expect(row).not.toContain('undefined');
+    expect(row).not.toMatch(/a_future_leg|perDiem\.|member\.tx/);
     expect(document.body.textContent).not.toContain('wf-KEY-SECRET');
   });
 
@@ -296,8 +304,8 @@ describe('PerDiemView funder section (T-1363, TST-WAL-014, TST-WAL-015)', () => 
 describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
   const icons = (i: number) => Array.from(screen.getByTestId(`per-diem-row-${i}`).querySelectorAll('img')).map((img) => /([a-z0-9-]+)\.png$/.exec(img.getAttribute('src') ?? '')?.[1]);
 
-  it.each([['p2p_out', 'arrow-up-right'], ['p2p_in', 'arrow-down-left'], ['allowance', 'arrow-down-left'], ['reversal', 'undo-2'], [undefined, 'receipt']] as const)('a %s row has the icon %s', async (leg, name) => {
-    mount('en', leg ? { leg, ...(leg === 'p2p_in' || leg === 'allowance' ? { kind: 'credit' as const } : {}) } : {});
+  it.each([['p2p_out', 'arrow-up-right'], ['p2p_in', 'arrow-down-left'], ['allowance', 'arrow-down-left'], ['topup', 'arrow-down-left'], ['reversal', 'undo-2'], [undefined, 'receipt']] as const)('a %s row has the icon %s', async (leg, name) => {
+    mount('en', leg ? { leg, ...(leg === 'p2p_in' || leg === 'allowance' || leg === 'topup' ? { kind: 'credit' as const } : {}) } : {});
     await settle();
     expect(icons(0)).toEqual([name]);
   });

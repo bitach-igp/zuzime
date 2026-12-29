@@ -133,7 +133,7 @@ import { FundingLinks, fundingLinkHandlers } from './billing/funding-links.ts';
 import { FeeAuthorizationService } from './billing/fee-authorization.ts';
 import { feeAuthorizationHandlers } from './billing/fee-authorization-handlers.ts';
 import { HouseholdService, householdHandlers } from './wallet/household.ts';
-import { PayPageLinks, payPageHandlers } from './wallet/pay-page.ts';
+import { PayPageLinks, payPageHandlers, paymentReturn } from './wallet/pay-page.ts';
 import { TransactionService, transactionHandlers } from './wallet/transactions.ts';
 import { EntitlementService } from './billing/entitlements.ts';
 import { MembershipService, type Membership } from './billing/memberships.ts';
@@ -256,6 +256,8 @@ export interface AppOptions {
   requestLinkWebOrigin?: string;
   /** Where the member app and the console are served (T-1803): the links in invites are built on them. While `appEnv` is `prod`, a send whose origin is unset or not a bare https origin answers PROVIDER_UNAVAILABLE; elsewhere the example hosts stand in for an unset one. */
   webOrigins?: WebOrigins;
+  /** Where a hosted payment ends (T-2096): the origin of our `/payment/done` and `/payment/not-completed`. main.ts passes the validated PAYMENT_RETURN_ORIGIN. Unset: a payer is sent nowhere. */
+  paymentReturnOrigin?: string;
   /** The release tag of the image this process runs (T-0095, IMAGE_TAG): `GET /status` answers it in `x-zuz-version`. Unset: no header. */
   imageTag?: string;
   /** Distinct senders one phone may be texted for in a rolling 7 days (T-1135). Unset: INVITES_PER_PHONE (3). main.ts passes the validated INVITES_PER_PHONE config. */
@@ -490,7 +492,9 @@ function buildServices(o: AppOptions) {
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const fundingProvider = o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator';
   const payPageLinks = new PayPageLinks({ issuer: o.issuer, index: (v, c) => pii.index(v, c) });
-  const loads = new LoadService({ payPage: payPageLinks, db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) }) } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
+  // The institution's home account of the per-diem binding: the payer source reads it, and a load on the per-diem rail is topped up from it (T-2087).
+  const loadHome = accountBinding ? perDiemHome({ banking: usBanking, kyb: kybGate, provider: accountBinding.provider }) : undefined;
+  const loads = new LoadService({ payPage: payPageLinks, ...(o.paymentReturnOrigin ? { paymentReturn: paymentReturn(o.paymentReturnOrigin) } : {}), db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, memberships, flags, provider: fundingProvider, rates, markups: fx, ...(accountBinding && loadHome ? { hostedPayer: perDiemPayer({ db: o.db, provider: accountBinding.provider, homeOf: loadHome }), perDiemRail: { port: o.registry.resolve<MemberAccountPort>('member-account', o.market), provider: accountBinding.provider, homeOf: loadHome } } : {}), ...(fundingProvider === CROWDED_PROVIDER ? { hostedOnly: true } : {}) });
   webhooks.bind(FUNDING_PROVIDER, { verifier: loads.webhookVerifier(), process: (e) => loads.applyWebhook(e, clock.now()).then(() => undefined) });
   const autoReload = new AutoReloadService(o.db, accounts, loads, flags, o.market);
   const p2pLimits = new P2pLimitService(o.db, memberships, entitlements, plans);
@@ -697,7 +701,7 @@ export function createApp(o: AppOptions): App {
     ...fundingLinkHandlers(s.fundingLinks, o.db, s.displayNames, s.audit),
     ...householdHandlers(s.households),
     ...transactionHandlers(s.transactions),
-    ...payPageHandlers({ links: s.payPageLinks, flags: s.flags, loads: s.loads }),
+    ...payPageHandlers({ links: s.payPageLinks, flags: s.flags, loads: s.loads, ...(o.paymentReturnOrigin ? { returnTo: paymentReturn(o.paymentReturnOrigin).done } : {}) }),
     ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit), { links: new StaffIdpLinks({ db: o.db, audit: s.audit }), identity: s.identity, tokens: s.tokens, audit: s.audit }),
     ...applicationHandlers(s.applications),
     ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf })),

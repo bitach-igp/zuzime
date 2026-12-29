@@ -5,7 +5,7 @@
 import { DomainError, uuidv7 } from '@zuz/domain';
 import type { Load as VendorLoad } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
-import type { CaseKind } from '../ops/cases.ts';
+import { openCase, type CaseKind } from '../ops/cases.ts';
 import type { Transfer } from '../transfers/service.ts';
 
 /** The kinds this file opens (T-1765), one constant each: the ops queue lists them by these names. */
@@ -77,13 +77,14 @@ export async function creditCase(db: SqlClient, transferId: string): Promise<{ o
  * closed member after a credit began (`MEMBER_CLOSED`: the vendor returned nothing): one case for people,
  * `load_returned_after_release`, high, per transfer. It moves nothing: no journal, no state change, no debit of the wallet (who bears
  * the loss is the owner's to decide). A resolved or dismissed case is reopened by a later report; an open one is left alone. The
- * payload holds ids, the amount and the code only. `stage` is `after_release` (the vendor read a settled load failed) or `before_journal` (our records show a credit began and no journal posted; the load is failed and its hold reversed).
+ * payload holds ids, the amount and the code only. `stage` is `after_release` (the vendor read a settled load failed) or `before_journal` (our records show a credit began and no journal posted; the load is failed and its hold reversed), or
+ * `after_topup` (T-2087: the load's payment to a per-diem was sent or may have been), which is read again on every sweep and so is opened once and never reopened.
  */
-export async function openReturnedCase(db: SqlClient, transfer: Transfer, loadId: string, failureCode: string, stage: 'after_release' | 'before_journal', now: Date): Promise<void> {
-  await reopenableCase(db, {
-    kind: LOAD_RETURNED_CASE, dedupeKey: returnedCaseKey(transfer.id), severity: 'high', now,
-    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, failureCode, reasonCode: failureCode, stage },
-  });
+export async function openReturnedCase(db: SqlClient, transfer: Transfer, loadId: string, failureCode: string, stage: 'after_release' | 'before_journal' | 'after_topup', now: Date): Promise<void> {
+  const dedupeKey = returnedCaseKey(transfer.id);
+  const payload = { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, failureCode, reasonCode: failureCode, stage };
+  if (stage === 'after_topup') await openCase(db, { kind: LOAD_RETURNED_CASE, dedupeKey, severity: 'high', now, payload });
+  else await reopenableCase(db, { kind: LOAD_RETURNED_CASE, dedupeKey, severity: 'high', now, payload });
 }
 
 /** A resolved or dismissed case is reopened by the next refusal (the earlier decision is kept in the payload); an open one is left alone. True when a row was inserted or reopened. */

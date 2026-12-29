@@ -715,6 +715,23 @@ describe('Stripe and notification provider choices (T-0041)', () => {
       expect(thrown(() => loadApiConfig({ ...env, CROWDED_EMBED_HOSTS: 'collect.vendor.example' })).invalid.join()).toMatch(/CROWDED_EMBED_HOSTS/);
     });
 
+    it('C5: PAYMENT_RETURN_ORIGIN is optional, a bare https origin on one of our redirect hosts, only with Crowded funding (T-2096)', () => {
+      for (const load of [loadApiConfig, loadWorkerConfig]) {
+        for (const off of [{}, { PAYMENT_RETURN_ORIGIN: '' }]) expect(load({ ...env, ...set, ...off }).PAYMENT_RETURN_ORIGIN).toBeUndefined();
+        expect(load({ ...env, ...set, PAYMENT_RETURN_ORIGIN: 'https://pay.example' }).PAYMENT_RETURN_ORIGIN).toBe('https://pay.example');
+      }
+      const refused = (e: Record<string, string>, value: string) => {
+        const err = thrown(() => loadApiConfig({ ...env, ...e, PAYMENT_RETURN_ORIGIN: value }));
+        expect(err.invalid.join(), value).toMatch(/PAYMENT_RETURN_ORIGIN/);
+        expect(err.message + JSON.stringify(err.invalid), value).not.toContain(value);
+      };
+      for (const bad of ['pay.example', 'https://pay.example/', 'https://pay.example/payment', 'https://pay.example?a=1', 'http://pay.example', 'https://*.example', 'https://u:p@pay.example', 'https://elsewhere.test', 'https://sub.pay.example', 'https://pay.example:8443']) refused(set, bad);
+      refused({}, 'https://app.example');
+      refused({ PROVIDER_FUNDING: 'sim' }, 'https://app.example');
+      const noHosts = thrown(() => loadApiConfig({ ...env, ...without('CROWDED_REDIRECT_HOSTS'), PAYMENT_RETURN_ORIGIN: 'https://app.example' }));
+      expect(noHosts.missing).toEqual(['CROWDED_REDIRECT_HOSTS']);
+    });
+
     it('refuses a 31-character funding key, a key shared with the member or PII keys, naming the key only', () => {
       const short = 'f'.repeat(31);
       const e = thrown(() => loadApiConfig({ ...env, ...set, CROWDED_FUNDING_HMAC_KEY: short }));
@@ -1710,7 +1727,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
         expect(() => load(bound(vendor, key, names, channel))).not.toThrow();
         expect(() => load(bound(vendor, key, [...names, 'a.extra'], channel))).not.toThrow();
       }
-      for (const gone of names.filter((n) => n !== 'auth.otp')) {
+      for (const gone of names.filter((n) => n !== 'auth.otp' && !Object.hasOwn(TEMPLATES_LEFT_OUT, n))) {
         const rest = names.filter((n) => n !== gone);
         for (const load of [loadApiConfig, loadWorkerConfig]) {
           const e = thrown(() => load(bound(vendor, key, rest, channel)));
@@ -1757,7 +1774,7 @@ describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
     const real = thrown(() => loadApiConfig({ ...bound('eum-sms', 'EUM_SMS_TEMPLATES', rest.slice(1), 'sms'), PROVIDER_AUTH_OTP: 'eum-sms' }));
     expect([times(said(real), 'auth.otp'), times(said(real), rest[0]!)]).toEqual([1, 1]);
 
-    const emails = templatesFor(copy, 'email');
+    const emails = templatesFor(copy, 'email').filter((n) => !Object.hasOwn(TEMPLATES_LEFT_OUT, n));
     const staffless = thrown(() => loadApiConfig({ ...bound('ses', 'SES_TEMPLATES', emails.slice(1), 'email'), STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' }));
     for (const name of [emails[0]!, 'zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued']) expect(times(said(staffless), name), name).toBe(1);
   });

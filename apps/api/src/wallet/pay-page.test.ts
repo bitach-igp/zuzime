@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { DomainError, money } from '@zuz/domain';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { HttpRequest } from '../http.ts';
-import { payPageHandlers, PayPageLinks, PAGES_PER_LOAD, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
+import { payPageHandlers, PayPageLinks, paymentReturn, PAGES_PER_LOAD, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
 
 const T = new Date('2026-12-28T09:00:00Z');
 const ID = '01890000-0000-7000-8000-000000000001';
@@ -15,10 +15,10 @@ const index = (value: string, context: string) => createHash('sha256').update(`$
 
 const links = (issuer = 'https://api.zuz.example') => new PayPageLinks({ issuer, index });
 const on = new StaticFlags(undefined, { 'funding.ach': true });
-function page(payable: (id: string) => Promise<Payable | undefined> = async () => ({ embedUrl: EMBED, amount: money(12_345n, 'USD') }), flags = on) {
+function page(payable: (id: string) => Promise<Payable | undefined> = async () => ({ embedUrl: EMBED, amount: money(12_345n, 'USD') }), flags = on, returnTo?: string) {
   const l = links();
   const asked: string[] = [];
-  const handler = payPageHandlers({ links: l, flags, loads: { payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
+  const handler = payPageHandlers({ links: l, flags, ...(returnTo === undefined ? {} : { returnTo }), loads: { payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
   const open = (token: string, now = T) => handler({ params: { token }, now, traceId: 't', headers: {} } as unknown as HttpRequest);
   const token = l.urlFor(ID, undefined, T)!.split('/').at(-1)!;
   const tokenOf = (n: number) => l.urlFor(`01890000-0000-7000-8000-${String(n).padStart(12, '0')}`, undefined, T)!.split('/').at(-1)!;
@@ -160,5 +160,86 @@ describe('a message from the frame', () => {
     expect(done).toContain('Go back to the app');
     expect(done).not.toMatch(/received|succeeded|complete/i);
     expect(html).not.toMatch(/fetch\(|XMLHttpRequest|postMessage/);
+  });
+});
+
+// T-2096: with a return address from configuration, the message the listener already accepts also moves this page there. The frame cannot: our pages refuse to be framed.
+describe('the page moves to our own return page (T-2096, TST-WAL-002)', () => {
+  const origin = 'https://collect.vendor.example';
+  const DONE = 'https://app.example/payment/done';
+  const success = { type: 'CrowdedPaymentSuccess' };
+  const render = async (returnTo?: string) => {
+    const p = page(undefined, on, returnTo);
+    const r = await p.open(p.token);
+    return { html: r.body as string, csp: r.headers!['content-security-policy']! };
+  };
+  const scriptOf = (html: string) => /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html)![1]!;
+  const unesc = (v: string) => v.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
+  /** Runs the page's own script; `moved` is every address it went to, with whether the `done` line showed by then. */
+  const run = (html: string) => {
+    const attrs = (id: string) => (name: string) => {
+      const tag = new RegExp(`<[a-z]+ id="${id}"[^>]*>`).exec(html)![0];
+      const v = new RegExp(` ${name}="([^"]*)"`).exec(tag)?.[1];
+      return v === undefined ? null : unesc(v);
+    };
+    const frame = { contentWindow: {}, getAttribute: attrs('pay') };
+    const done = { hidden: true, getAttribute: attrs('done') };
+    const moved: { to: string; shown: boolean }[] = [];
+    const location = { replace: (to: string) => void moved.push({ to, shown: !done.hidden }) };
+    let listener: ((e: unknown) => void) | undefined;
+    vm.runInNewContext(scriptOf(html), {
+      document: { getElementById: (id: string) => (id === 'pay' ? frame : id === 'done' ? done : null) },
+      location,
+      window: { location, addEventListener: (type: string, f: (e: unknown) => void) => type === 'message' && (listener = f) },
+    });
+    return { frame, done, moved, send: (e: object) => listener!(e) };
+  };
+
+  it('both addresses are constants of the configured origin', () => {
+    expect(paymentReturn('https://app.example')).toEqual({ done: DONE, notCompleted: 'https://app.example/payment/not-completed' });
+  });
+
+  it('the accepted message shows the line and then replaces the location once, with our address', async () => {
+    const { frame, done, moved, send } = run((await render(DONE)).html);
+    expect(moved).toEqual([]);
+    send({ origin, source: frame.contentWindow, data: success });
+    send({ origin, source: frame.contentWindow, data: 'CrowdedPaymentSuccess' });
+    expect(done.hidden).toBe(false);
+    expect(moved).toEqual([{ to: DONE, shown: true }]);
+  });
+
+  it('a message from elsewhere, of another shape or of a failure moves nothing, and an address in a message is never read', async () => {
+    const { frame, done, moved, send } = run((await render(DONE)).html);
+    const evil = 'https://evil.example/payment/done';
+    send({ origin: 'https://evil.example', source: frame.contentWindow, data: success });
+    send({ origin: `${origin}.evil.example`, source: frame.contentWindow, data: success });
+    send({ origin, source: {}, data: success });
+    for (const data of [null, undefined, 1, [], {}, 'CrowdedPaymentFailure', { type: 'CrowdedPaymentFailure', url: evil }, { url: evil }, evil, { type: evil }, { data: success }]) send({ origin, source: frame.contentWindow, data });
+    expect(moved).toEqual([]);
+    expect(done.hidden).toBe(true);
+    send({ origin, source: frame.contentWindow, data: { ...success, url: evil, successUrl: evil, returnTo: evil, 'data-return': evil } });
+    expect(moved).toEqual([{ to: DONE, shown: true }]);
+  });
+
+  it('the address is one escaped attribute, and the script holds none', async () => {
+    const { html } = await render(`${DONE}?a="><script>alert(1)</script>&b='`);
+    expect(html.match(/<script/g)).toHaveLength(1);
+    expect(html).toContain('data-return="https://app.example/payment/done?a=&#34;&#62;&#60;script&#62;alert(1)&#60;/script&#62;&#38;b=&#39;"');
+    expect(scriptOf(html)).not.toContain('app.example');
+    expect(scriptOf((await render(DONE)).html)).toBe(scriptOf(html));
+  });
+
+  it('unset, the script and the markup are as before; set, the policy and the frame are unchanged', async () => {
+    const plain = await render();
+    const set = await render(DONE);
+    const nonce = (v: string) => v.replace(/nonce(-|=")[^'"]+/g, 'nonce');
+    expect(scriptOf(plain.html)).toBe("var f=document.getElementById('pay'),d=document.getElementById('done'),o=f.getAttribute('data-origin');window.addEventListener('message',function(e){if(!o||e.origin!==o||e.source!==f.contentWindow)return;var m=e.data;if((m&&typeof m==='object'?m.type:m)==='CrowdedPaymentSuccess')d.hidden=false;});");
+    expect(plain.html).toContain('<div id="done" hidden><p');
+    expect(plain.html).not.toMatch(/data-return|location/);
+    expect(nonce(set.csp)).toBe(nonce(plain.csp));
+    expect(nonce(set.html).replace(` data-return="${DONE}"`, '').replace(scriptOf(set.html), '')).toBe(nonce(plain.html).replace(scriptOf(plain.html), ''));
+    const { frame, done, send, moved } = run(plain.html);
+    send({ origin, source: frame.contentWindow, data: success });
+    expect([done.hidden, moved]).toEqual([false, []]);
   });
 });

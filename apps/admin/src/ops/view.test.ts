@@ -250,6 +250,24 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
   });
 
+  it('T-2088 (TST-WAL-016): the stuck top-up follows the refund to pay by hand, and its hint says what each decision does and what to read first', () => {
+    const k = 'per_diem_topup_stuck' as const;
+    expect(KINDS[KINDS.indexOf('closure_refund_by_hand') + 1]).toBe(k);
+    const { label, hint } = KIND_WORDS[k];
+    expect(label).toBe('Per-diem top-up stuck');
+    expect(hint).toContain('Resolving lets Zuz send a new attempt after a refusal');
+    expect(hint).toContain('Read the bank before resolving an attempt that is pending or unanswered: such an attempt is never replaced');
+    expect(hint).toContain('Dismissing sends none: no new attempt, and an unanswered one is not asked for again');
+    expect(hint).toMatch(/Dismiss before anyone pays by hand, .*read the bank again/);
+    expect(hint).toContain('a dismissed one never is');
+    expect(`${label} ${hint}`).not.toMatch(/crowded|stripe/i);
+    expect(filterFrom({ kind: k })).toEqual({ kind: k });
+    expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS)).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/after_topup, .*per-diem.*no Zuz wallet was credited/);
+    // T-2270: nothing more is asked of the bank, and where a person reads whether the payment was made.
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/no further payment for that load.*stays pending.*memo that starts with topup:/);
+  });
+
   it('T-2232: the words of a payment on a failed load cover a load that ended and a load still open with a reversed journal', () => {
     const { label, hint } = KIND_WORDS.load_paid_after_failure;
     expect(label).toBe('Payment on an ended load or a reversed journal');

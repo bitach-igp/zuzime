@@ -8,7 +8,7 @@
 //     equals the text);
 //  3. a digest-shaped text no booking of ours explains is still ours: it is hidden and names no leg (fail closed). A card merchant's text never has that shape.
 // A text that is neither (a merchant, an instruction, anything else of the bank's) is not in the answer and stays the bank's untrusted data, as before.
-// Only a p2p or allowance transfer that names this member (`from_party_id` or `to_party_id`) gives a leg; a key of anyone else's, or of another kind, is hidden
+// Only a p2p, allowance or topup (T-2091) transfer that names this member (`from_party_id` or `to_party_id`) gives a leg; a key of anyone else's, or of another kind, is hidden
 // with no leg. `ownMemos` reads `ops.transfer` only (the unique key index and the two party indexes).
 //
 // `ownSends(db, partyId, keys)` (T-1737) answers, for the booked keys of the member's own p2p legs, which of them belong to a recorded per-diem send
@@ -18,12 +18,12 @@ import { isUuidShape } from '@zuz/domain';
 import type { SqlClient } from '../db.ts';
 import { legMemo } from './per-diem-leg.ts';
 
-/** What the member sees for one of our legs: the keys of the mobile copy `member.tx.p2p.out`, `.p2p.in`, `.allowance` and `.reversal`. */
-export type RowLeg = 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal';
+/** What the member sees for one of our legs: the keys of the mobile copy `member.tx.p2p.out`, `.p2p.in`, `.allowance` and `.reversal`, and `pay.perDiem.report.topup`. */
+export type RowLeg = 'p2p_out' | 'p2p_in' | 'allowance' | 'topup' | 'reversal';
 
-/** One text of the bank that is ours. `leg` is set only when the booking is one of this member's own p2p or allowance legs. */
+/** One text of the bank that is ours. `leg` is set only when the booking is one of this member's own p2p, allowance or top-up legs. */
 export interface OwnMemo {
-  leg?: 'p2p' | 'p2p_undo' | 'allowance';
+  leg?: 'p2p' | 'p2p_undo' | 'allowance' | 'topup';
   /** The member's role in the booking: the sender (`from_party_id`) or the receiver (`to_party_id`). A debit row needs the first, a credit row the second. */
   from?: boolean;
   to?: boolean;
@@ -36,10 +36,10 @@ const DIGEST = /^pd-[0-9a-f]{16,}/;
 /**
  * The shapes of our keys, for text that matches no booking exactly (the bank may pad, cut or re-case what we sent). Read from the key builders: a p2p leg is
  * `{workflow id}:out|:in|:undo` (per-diem-move.ts, the id caller-chosen), an allowance key `allowance:{schedule}:{date}:{party id}` (allowance/workflow.ts), a
- * load credit `load-credit:...`, and ours elsewhere carry a uuid. Compared on the trimmed text, in any case, with a suffix cut short still counting.
+ * load credit `load-credit:...`, a top-up `topup:{load id}:{n}` (per-diem-topup.ts), and ours elsewhere carry a uuid. Compared on the trimmed text, in any case, with a suffix cut short still counting.
  */
 const KEY_SUFFIX = /:(?:o|ou|out|i|in|u|un|und|undo)$/i;
-const KEY_PREFIX = /^(?:allowance[:-]|load-credit:|per-diem-|perdiem-|pdm1:|pda1:|pd-[0-9a-f]{8})/i;
+const KEY_PREFIX = /^(?:allowance[:-]|load-credit:|topup:[0-9a-f]|per-diem-|perdiem-|pdm1:|pda1:|pd-[0-9a-f]{8})/i;
 const UUID_START = /[0-9a-f]{8}-[0-9a-f]{4}-/i;
 
 /** True for a text shaped like one of our keys or digest memos: padded, cut or re-cased copies included. An ordinary text (a merchant, a sentence) is false. */
@@ -62,6 +62,7 @@ const own = (t: Booked, partyId: string): OwnMemo => {
   if (!mine) return {};
   const role = { from: t.from_party_id === partyId, to: t.to_party_id === partyId };
   if (t.kind === 'allowance') return { leg: 'allowance', ...role };
+  if (t.kind === 'topup') return { leg: 'topup', ...role };
   if (t.kind === 'p2p') return { leg: t.idempotency_key.endsWith(':undo') ? 'p2p_undo' : 'p2p', ...role, key: t.idempotency_key };
   return {};
 };
@@ -95,6 +96,7 @@ export async function ownMemos(db: SqlClient, partyId: string, memos: readonly s
 export function legOf(o: OwnMemo, kind: 'credit' | 'debit'): RowLeg | undefined {
   if (!(kind === 'debit' ? o.from : o.to)) return undefined; // the booking must put the member on this side of the row
   if (o.leg === 'allowance') return 'allowance';
+  if (o.leg === 'topup') return 'topup';
   if (o.leg === 'p2p_undo') return 'reversal';
   if (o.leg === 'p2p') return kind === 'debit' ? 'p2p_out' : 'p2p_in';
   return undefined;

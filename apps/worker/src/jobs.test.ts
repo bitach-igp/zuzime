@@ -16,6 +16,7 @@ import type { Transfer } from '@zuz/api/transfers/service';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
+import { MemberMails } from '@zuz/api/notify/member-mails';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
 import { runLoad } from '@zuz/api/wallet/loads';
@@ -25,6 +26,7 @@ import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarke
 import { ClosureMendJob } from './wallet/closure-mend-job.ts';
 import { AllowancePendingJob } from './institutions/allowance-pending-job.ts';
 import { LoadNoticesStep } from './wallet/load-notices.ts';
+import { PerDiemNoticesJob } from './wallet/per-diem-notices-job.ts';
 import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
 import { BillingError, BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type BillingPort, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
@@ -1430,5 +1432,80 @@ describe('allowance-pending finishes a stopped fee payment (T-2104, TST-INS-006)
     const fees = vi.spyOn(app.services.collections, 'finishStopped').mockRejectedValueOnce(new Error('fee pass'));
     await expect(job.run()).rejects.toThrow('allowance pass');
     expect(fees).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---- T-2098 (REQ-NOT-003): the `per-diem-notices` run also sends the two emails to a member ----------------------
+describe('per-diem-notices sends the emails to a member too (T-2098, TST-NOT-003)', () => {
+  const NOW = new Date('2026-11-10T10:00:00Z'); // 12:00 in Israel
+  const PROVIDER = 't2098-bank';
+  const NOTICES = { scanned: 0, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 };
+  const MAILS = { opened: 1, receipts: 0, sent: 1, queued: 0, dropped: 0, suppressed: 0, failed: 0 };
+  const sent: Notification[] = [];
+  let mdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  const jobWith = (over: Record<string, boolean>) => {
+    const { registry } = createRegistry('sim');
+    const port: NotifyPort = { send: async (n) => ({ messageId: `m-${sent.push(n)}`, channel: n.channel, status: 'sent' }), getDelivery: () => Promise.reject(new Error('not used')) };
+    registry.register('notify', 't2098-notify', () => port);
+    registry.bind({ capability: 'notify', market: 'IL', provider: 't2098-notify', mode: 'sim' });
+    registry.register('member-account', PROVIDER, () => new MemberAccountSimulator());
+    registry.bind({ capability: 'member-account', market: 'IL', provider: PROVIDER, mode: 'sim' });
+    app = createApp({ db: mdb, registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, over), pii, identity: new PostgresIdentityRepository(mdb, pii) });
+    return buildJobs({ app, db: mdb, registry, market: 'IL', clock: () => NOW, runs: pgRunLog(mdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'per-diem-notices')!;
+  };
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  let signingKey: Awaited<ReturnType<typeof generateSigningKey>>;
+
+  beforeAll(async () => {
+    mdb = await createTestDatabase();
+    signingKey = await generateSigningKey();
+  }, 60_000);
+  afterAll(async () => mdb.close());
+  beforeEach(() => void (sent.length = 0));
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A member whose account was opened just now. */
+  async function opened(): Promise<string> {
+    const [partyId, institution, enrolment] = [uuidv7(), uuidv7(), uuidv7()];
+    const email = `m${enrolment.slice(-6)}@example.test`;
+    await app.services.identity.createUser({ partyId, phone: `+97250${String(3_000_000 + Math.floor(Math.random() * 999_999))}`, status: 'active', roles: [], createdAt: NOW.toISOString() });
+    await app.services.fundingDetails.set(partyId, { firstName: 'Dana', lastName: 'Levi', email }, NOW);
+    await mdb.query(`insert into org.institution (id, name, market) values ($1, 'Seminar Example', 'IL')`, [institution]);
+    await mdb.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, institution, partyId]);
+    await mdb.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, created_at) values ('perdiem_open_attempt', $1, 1, 'attempt', $2)`, [enrolment, NOW]);
+    await linkRef(mdb, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: PROVIDER, externalId: `acc-${enrolment}` });
+    return email;
+  }
+
+  it('with the flag off the answer is that of the notices alone and no mail goes; on, one run sends it and says so', async () => {
+    const off = jobWith({});
+    const email = await opened();
+    expect(await off.run()).toEqual(NOTICES);
+    expect(sent).toEqual([]);
+    const on = jobWith({ 'notify.memberMail': true });
+    expect(await on.run()).toEqual({ ...NOTICES, mails: MAILS });
+    expect(sent).toMatchObject([{ channel: 'email', to: email, template: 'account.per_diem_opened' }]);
+    expect(await on.run()).toEqual(NOTICES);
+  });
+
+  it('a throw in the notices still sends the mails, and is rethrown, also when both throw', async () => {
+    const job = jobWith({ 'notify.memberMail': true });
+    const email = await opened();
+    vi.spyOn(PerDiemNoticesJob.prototype, 'run').mockRejectedValue(new Error('notices pass'));
+    await expect(job.run()).rejects.toThrow('notices pass');
+    expect(sent.map((n) => n.to)).toEqual([email]);
+    const mails = vi.spyOn(MemberMails.prototype, 'sweep').mockRejectedValueOnce(new Error('mails pass'));
+    await expect(job.run()).rejects.toThrow('notices pass');
+    expect(mails).toHaveBeenCalledTimes(1);
+  });
+
+  it('a throw in the mails comes after the notices, and is rethrown', async () => {
+    const job = jobWith({ 'notify.memberMail': true });
+    const order: string[] = [];
+    vi.spyOn(PerDiemNoticesJob.prototype, 'run').mockImplementationOnce(async () => (order.push('notices'), NOTICES));
+    vi.spyOn(MemberMails.prototype, 'sweep').mockImplementationOnce(async () => (order.push('mails'), Promise.reject(new Error('mails pass'))));
+    await expect(job.run()).rejects.toThrow('mails pass');
+    expect(order).toEqual(['notices', 'mails']);
   });
 });

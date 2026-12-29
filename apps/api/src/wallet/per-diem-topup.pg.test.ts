@@ -1,9 +1,11 @@
 // TST-WAL-016 (T-2086) on real Postgres, two connections as `club_app`: the send turn against another run, a failure of the load and a closure of the
-// member. CI's `postgres` job sets both URLs.
+// member, and a dismissal of its case against the bank call (T-2088). CI's `postgres` job sets both URLs.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { MemberAccountSimulator, type MoveInput, type MoveResult } from '@zuz/ports';
+import { MemberAccountError, MemberAccountSimulator, type MoveInput, type MoveResult } from '@zuz/ports';
+import { OpsCases } from '../admin/cases.ts';
+import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
@@ -31,8 +33,11 @@ const stop = () => {
 };
 class Bank extends MemberAccountSimulator {
   calls: string[] = [];
+  /** Runs inside the bank call, before the bank pays. */
+  during: () => Promise<void> = async () => undefined;
   override async move(input: MoveInput, key: string): Promise<MoveResult> {
     this.calls.push(key);
+    await this.during();
     return super.move(input, key);
   }
 }
@@ -134,5 +139,41 @@ const side = (base: Database, name: string, beforeCommit: () => Promise<void> = 
     await closed;
     expect([(await sent).status, await w.facts()]).toEqual(['stuck', [0, 0n]]);
     expect((await owner.query(`select payload->>'why' as why from ops.case where dedupe_key = $1`, [topUpCaseKey(w.load.id)])).rows).toEqual([{ why: 'member_closed' }]);
+  });
+
+  /** An unanswered attempt with its open case, and staff's dismissal of it. */
+  async function unanswered() {
+    const w = await world();
+    bank.during = async () => { throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer'); };
+    expect((await w.topUp(one)).status).toBe('pending');
+    bank.during = async () => undefined;
+    const id = uuidv7(NOW);
+    await owner.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'per_diem_topup_stuck', $2, 'high', 'open', '{}', $3)`, [id, topUpCaseKey(w.load.id), NOW]);
+    const dismiss = (db: Database) => new OpsCases(db, new AuditService(db)).decide(id, 'dismissed', 'Paid by hand', { subject: 'finance-b', partyId: uuidv7(NOW), role: 'finance' }, NOW);
+    return { ...w, dismiss };
+  }
+
+  it('a resume that meets a dismissal not yet committed waits for it and asks for no payment', async () => {
+    const w = await unanswered();
+    const gate = stop();
+    const dismissed = w.dismiss(side(one, w.names.first, gate.at));
+    await gate.reached;
+    const resumed = w.topUp(side(two, w.names.second));
+    await waitForLockWait(owner, { like: '%ops.case%for share', waiter: w.names.second, holder: w.names.first });
+    gate.go();
+    expect([(await dismissed).status, (await resumed).status, await w.facts()]).toEqual(['dismissed', 'stuck', [1, 0n]]);
+  });
+
+  it('a dismissal during the bank call is taken only once the call has ended, so none is under way after it', async () => {
+    const w = await unanswered();
+    const gate = stop();
+    bank.during = gate.at;
+    const resumed = w.topUp(side(one, w.names.first));
+    await gate.reached;
+    bank.during = async () => undefined;
+    const dismissed = w.dismiss(side(two, w.names.second));
+    await waitForLockWait(owner, { like: '%update ops.case%', waiter: w.names.second, holder: w.names.first });
+    gate.go();
+    expect([(await resumed).status, (await dismissed).status, await w.facts()]).toEqual(['settled', 'dismissed', [2, 2_400n]]);
   });
 });
