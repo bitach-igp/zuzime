@@ -112,6 +112,12 @@ export interface MemberAccountPort {
   openAccount(input: OpenMemberAccountInput, idempotencyKey: string): Promise<OpenedMemberAccount>;
   /** For staff (T-2051): releases a mobile held for an enrolment in a home, by the rules of `FundingAccountPort.releaseMobile`. */
   releaseMobile?(input: { subjectId: string; homeRef: string; mobile: string }): Promise<ReleaseMobileResult>;
+  /**
+   * The account's one digital card (T-2319): the `cardRef` of `openAccount`, for a card the provider lists only after the open. `undefined` when it
+   * does not list exactly one of this account and owner, or the account is not open. It only reads. `UNKNOWN_ACCOUNT` for a ref that is not an
+   * account, or not an owner of its chapter; `PROVIDER_UNAVAILABLE` when the list could not be read to its end.
+   */
+  cardOf?(accountRef: string, ownerRef: string): Promise<string | undefined>;
   /** `UNKNOWN_ACCOUNT` for any ref that is not exactly an account ref of this port. */
   account(accountRef: string): Promise<MemberAccountView>;
   /**

@@ -73,11 +73,29 @@ const w = (p: object) => world.get(p)!;
 const chapterOf = (ref: string): string => ref.split(':')[1]!;
 const accountIdOf = (ref: string): number => Number(ref.split(':')[2]);
 
+/** By adapter: the cards of the one account a case calls `listCards` for, its own digital one first. */
+const ownCards = new WeakMap<object, string[]>();
+
 memberAccountContract('crowded per-diem accounts (fake)', make, {
   ownerFailEmail: 'ownerfail@example.test',
   frozenEmail: 'frozen@example.test',
   outageEmail: 'outage@example.test',
   homes: HOMES,
+  listCards: async (p, ref, cards) => {
+    const { fake, client } = w(p);
+    const [chapter, account] = [chapterOf(ref), accountIdOf(ref)];
+    const NOWHERE = 0; // no account has it: the bank lists the card with no account
+    const own = ownCards.get(p) ?? [];
+    if (own.length === 0) for await (const c of client.list(`/chapters/${chapter}/cards`, { 'filter[depositProduct][]': 'perdiem' })) if ((c as { accountId?: string }).accountId === String(account)) own.push((c as { cardId: string }).cardId);
+    ownCards.set(p, own);
+    for (const id of own) fake.putCardOn(id, NOWHERE);
+    if (cards === 'one' || cards === 'two') fake.putCardOn(own[0]!, account);
+    if (cards === 'two' || cards === 'physical') {
+      const extra = fake.addCard(chapter, cards === 'physical' ? { type: 'physical' } : {});
+      fake.putCardOn(extra, account);
+      own.push(extra);
+    }
+  },
   controls: {
     fundHome: (p, home, amount) => w(p).fake.fund(chapterOf(home), amount.minor),
     credit: (p, ref, amount) => w(p).fake.creditWallet(accountIdOf(ref), amount.minor),
@@ -759,5 +777,45 @@ describe('the digital card made with a per-diem (T-2279)', () => {
     h.fake.setAccountStatus(accountIdOf(r.accountRef), 'Closed');
     const closed = await again(h);
     expect([closed.status, 'cardRef' in closed, cardReads()]).toEqual(['closed', false, reads]);
+  });
+
+  it('cardOf only reads: the account and the card list, and no request at all for a ref it does not know (T-2319)', async () => {
+    const h = harness();
+    const r = await openIn(h);
+    const before = h.fake.calls.length;
+    await expect(h.adapter.cardOf('d:ch', r.ownerRef)).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT' });
+    await expect(h.adapter.cardOf(r.accountRef, `o:${h.chapters[1]}:1`)).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT' });
+    expect(h.fake.calls).toHaveLength(before);
+    expect(await h.adapter.cardOf(r.accountRef, r.ownerRef)).toBe(r.cardRef);
+    const made = h.fake.calls.slice(before);
+    expect(made.map((c) => c.method)).toEqual(['GET', 'GET']);
+    expect(made[1]!.path).toBe(`/chapters/${h.chapters[0]}/cards`);
+    h.fake.setAccountStatus(accountIdOf(r.accountRef), 'Frozen');
+    expect(await h.adapter.cardOf(r.accountRef, r.ownerRef)).toBeUndefined();
+    expect(h.fake.calls.filter((c) => c.path.endsWith('/cards'))).toHaveLength(2); // the open's and the first cardOf's
+  });
+
+  it('cardOf on a list that fails or is cut short after 20 pages is PROVIDER_UNAVAILABLE, not "no card" (T-2319)', async () => {
+    let down = false;
+    const h = harness({ wrap: (real) => (input, init) => (down && isCards(input) ? Promise.resolve(new Response('{"message":"Unavailable"}', { status: 503 })) : real(input, init)) });
+    const r = await openIn(h);
+    const unavailable = { code: 'PROVIDER_UNAVAILABLE', message: UNAVAILABLE };
+    down = true;
+    await expect(h.adapter.cardOf(r.accountRef, r.ownerRef)).rejects.toMatchObject(unavailable);
+    down = false;
+    for (let i = 0; i < 40; i++) h.fake.addCard(h.chapters[0]!);
+    const before = h.fake.calls.length;
+    await expect(h.adapter.cardOf(r.accountRef, r.ownerRef)).rejects.toMatchObject(unavailable);
+    expect(h.fake.calls.slice(before).filter((c) => c.path.endsWith('/cards'))).toHaveLength(20);
+  });
+
+  it('cardOf takes a row with no contact by its account, and none whose contact is another (T-2319)', async () => {
+    let contact: string | undefined;
+    const h = harness({ wrap: (real) => async (input, init) => (contact !== undefined && isCards(input) ? new Response((await (await real(input, init)).text()).replace(/"contactId":"[^"]*",/g, contact), { status: 200 }) : real(input, init)) });
+    const r = await openIn(h);
+    contact = '';
+    expect(await h.adapter.cardOf(r.accountRef, r.ownerRef)).toBe(r.cardRef);
+    contact = '"contactId":"999999",';
+    expect(await h.adapter.cardOf(r.accountRef, r.ownerRef)).toBeUndefined();
   });
 });

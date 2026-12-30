@@ -18,6 +18,11 @@ import {
 // Fixtures (`ownerFailEmail`, `frozenEmail`, `outageEmail`) apply on the FIRST create only: a replay or a second key for an existing
 // subject answers the stored account (with its current status) whatever email it carries.
 export interface MemberAccountContractOptions {
+  /**
+   * Sets what the provider lists for the account's cards (T-2319): its own digital card, none, that one and a second digital one, or a physical one
+   * alone. Without it the cases that need it do not run.
+   */
+  listCards?: (port: MemberAccountPort, accountRef: string, cards: 'one' | 'none' | 'two' | 'physical') => void | Promise<void>;
   ownerFailEmail: string;
   frozenEmail: string;
   outageEmail: string;
@@ -110,6 +115,57 @@ export function memberAccountContract(name: string, make: () => MemberAccountPor
       expect('cardRef' in refused).toBe(false);
       const frozen = await port.openAccount(open('enrol-4', { mobile: mobile(4), email: opts.frozenEmail }), 'open-key-0005');
       expect([frozen.status, 'cardRef' in frozen]).toEqual(['frozen', false]);
+    });
+
+    it('cardOf answers the card the open named, for its own owner alone, and nothing for an account that is not open (T-2319)', async () => {
+      const port = make();
+      const a = await port.openAccount(open('enrol-1'), 'open-key-0001');
+      const b = await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0002');
+      if (!('accountRef' in a) || !('accountRef' in b)) throw new Error('expected two accounts');
+      expect(a.cardRef).toBeTruthy();
+      expect(await port.cardOf!(a.accountRef, a.ownerRef)).toBe(a.cardRef);
+      expect(await port.cardOf!(b.accountRef, b.ownerRef)).toBe(b.cardRef);
+      expect(await port.cardOf!(a.accountRef, b.ownerRef)).toBeUndefined();
+      for (const status of ['frozen', 'closed'] as const) {
+        c.setStatus(port, a.accountRef, status);
+        expect(await port.cardOf!(a.accountRef, a.ownerRef), status).toBeUndefined();
+      }
+    });
+
+    it('cardOf answers UNKNOWN_ACCOUNT for a ref that is no account, no owner, or an owner of another chapter (T-2319)', async () => {
+      const port = make();
+      const a = await port.openAccount(open('enrol-1'), 'open-key-0001');
+      if (!('accountRef' in a)) throw new Error('expected an account');
+      const bad: Array<[string, string]> = [
+        ['', a.ownerRef],
+        [H1, a.ownerRef],
+        [a.ownerRef, a.ownerRef],
+        [`${a.accountRef}:x`, a.ownerRef],
+        [`d:${chapterOf(H1)}:no-such-id`, a.ownerRef],
+        [a.accountRef, ''],
+        [a.accountRef, a.accountRef],
+        [a.accountRef, `${a.ownerRef}:x`],
+        [a.accountRef, swapChapter(a.ownerRef, chapterOf(H2))],
+      ];
+      for (const [account, owner] of bad) {
+        const e = await attempt(port.cardOf!(account, owner));
+        expect(e, `${account} ${owner}`).toBeInstanceOf(MemberAccountError);
+        expect(e, `${account} ${owner}`).toMatchObject({ code: 'UNKNOWN_ACCOUNT' });
+      }
+    });
+
+    it.runIf(opts.listCards !== undefined)('cardOf answers a card listed after the open; none, two digital ones, a physical one and another account\'s are not answered (T-2319)', async () => {
+      const port = make();
+      const a = await port.openAccount(open('enrol-1'), 'open-key-0001');
+      await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0002');
+      if (!('accountRef' in a)) throw new Error('expected an account');
+      for (const cards of ['none', 'physical', 'two'] as const) {
+        await opts.listCards!(port, a.accountRef, cards);
+        expect(await port.cardOf!(a.accountRef, a.ownerRef), cards).toBeUndefined();
+        expect(await port.openAccount(open('enrol-1'), 'open-key-0001'), cards).toEqual({ ownerRef: a.ownerRef, accountRef: a.accountRef, status: 'open' });
+      }
+      await opts.listCards!(port, a.accountRef, 'one');
+      expect(await port.cardOf!(a.accountRef, a.ownerRef)).toBe(a.cardRef);
     });
 
     it('refuses a reused key with different input and returns no refs', async () => {
