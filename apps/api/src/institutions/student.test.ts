@@ -12,7 +12,7 @@ import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { RosterList } from './roster-list.ts';
+import { RosterList, type RosterRow } from './roster-list.ts';
 import { StudentDetail, type Student } from './student.ts';
 import { signedUp } from '../test-accounts.ts';
 
@@ -94,6 +94,20 @@ describe('one student for staff (TST-INS-005, T-0641)', () => {
     expect(await asApp(read)).not.toHaveProperty('spend');
     await db.query(`update org.consent_grant set revoked_at = null where member_party_id = $1 and institution_id = $2`, [MAYA_PARTY, OHR]);
     expect((await asApp(read)).spend).toHaveLength(2);
+  });
+
+  it('the roster row is asked for the per-diem only when the caller sees it (T-2306)', async () => {
+    const asked: boolean[] = [];
+    const row: RosterRow = { id: MAYA, name: 'Maya', status: 'active', card: 'none', balances: [] };
+    const detail = new StudentDetail(db, {
+      one: async (_institutionId, _memberId, seesPerDiem = false) => {
+        asked.push(seesPerDiem);
+        return seesPerDiem ? { ...row, perDiem: { account: 'open', card: 'issued' } } : row;
+      },
+    });
+    expect((await detail.read(OHR, MAYA, true)).member.perDiem).toEqual({ account: 'open', card: 'issued' });
+    expect((await detail.read(OHR, MAYA)).member).not.toHaveProperty('perDiem');
+    expect(asked).toEqual([true, false]);
   });
 
   it("another institution's staff, and a member of another roster, get 404", async () => {

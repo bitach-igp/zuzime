@@ -7,7 +7,7 @@ import { getConfig } from '../../../src/config.ts';
 import { showCard } from '../../../src/funder-link.ts';
 import { t } from '../../../src/i18n.ts';
 import { requestContext } from '../../../src/request.ts';
-import { showCard as showPerDiem } from '../../../src/per-diem.ts';
+import { cardPill, showCard as showPerDiem } from '../../../src/per-diem.ts';
 import { owed, spendView } from '../../../src/student.ts';
 import { FunderLink } from './FunderLink.tsx';
 import { PerDiem } from './PerDiem.tsx';
@@ -38,7 +38,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
       <p><a href="/roster">{t('student.back', locale)}</a></p>
       <h1 data-testid="student-name">{s.member.name}</h1>
       <p>
-        {t(`roster.status.${s.member.status}`, locale)} · {t(`roster.card.${s.member.card}`, locale)}
+        {t(`roster.status.${s.member.status}`, locale)} · {t(cardPill(s.member).key, locale)}
         {s.member.cohort ? <> · {t('student.cohort', locale, { name: s.member.cohort.name })}</> : null}
       </p>
       <div className="card" data-testid="student-allowances">
@@ -63,7 +63,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
         )}
       </div>
       {showCard(landing.role, features) ? <FunderLink locale={locale} memberId={memberId} /> : null}
-      {showPerDiem(landing.role, features, s.member.status) ? <PerDiem key={memberId} locale={locale} memberId={memberId} /> : null}
+      {s.member.perDiem && showPerDiem(landing.role, features, s.member.status) ? <PerDiem key={memberId} locale={locale} memberId={memberId} state={s.member.perDiem} /> : null}
     </>
   );
 }

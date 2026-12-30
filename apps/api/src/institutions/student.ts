@@ -33,8 +33,9 @@ export class StudentDetail {
     this.roster = roster;
   }
 
-  async read(institutionId: string, memberId: string): Promise<Student> {
-    const member = await this.roster.one(institutionId, memberId);
+  /** `seesPerDiem`: as in `RosterList.page` (T-2306). */
+  async read(institutionId: string, memberId: string, seesPerDiem = false): Promise<Student> {
+    const member = await this.roster.one(institutionId, memberId, seesPerDiem);
     if (!member) throw new DomainError('NOT_FOUND', 'Student not found');
     const party = (await this.db.query<{ member_party_id: string | null }>('select member_party_id from org.member where id = $1', [memberId])).rows[0]?.member_party_id;
     if (!party) return { member, allowances: [], fees: [] };
@@ -75,7 +76,7 @@ export function studentHandlers(students: StudentDetail, staffOf: StaffOf): Reco
       const { staff } = await institutionStaff(req, staffOf);
       const institutionId = req.params['id'] ?? '';
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-      return ok(await students.read(institutionId, req.params['memberId'] ?? ''));
+      return ok(await students.read(institutionId, req.params['memberId'] ?? '', staff.role !== 'staff'));
     }),
   };
 }

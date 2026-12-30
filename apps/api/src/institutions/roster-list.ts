@@ -3,9 +3,13 @@
 // currency and plan. A row type with no spend field at all: merchant-level spend reaches staff only through the
 // student's live consent (REQ-INS-005, T-0641), never here. Balances are read from the ledger's postings and never
 // create accounts, so a GET writes nothing.
+// `perDiem` (T-2306, REQ-WAL-002) says whether the per-diem account and its card are open, from Zuz's own rows with no call to the bank: absent
+// while `wallet.perDiem` is off or no per-diem bank is bound, and for the role `staff`. It never holds a reference, a balance or a card number.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
+import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { ok, route, type Handler } from '../http.ts';
+import { PER_DIEM_FLAG, PERDIEM_ACCOUNT_REF, PERDIEM_CARD_REF, PERDIEM_OPEN_ATTEMPT, PERDIEM_OPEN_OUTCOME, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
 
 export const PAGE = 50;
@@ -14,6 +18,21 @@ type Status = (typeof STATUSES)[number];
 const CURRENCIES: readonly Currency[] = ['ILS', 'USD'];
 
 export type CardState = 'none' | 'inactive' | 'active' | 'frozen';
+
+/**
+ * `opening`: an attempt has no outcome, so the bank may have opened it. `refused`: the bank refused the owner, and operations have the case.
+ * An attempt that ended with no account (details not accepted, or nothing found) reads as `none`, because it can be asked for again.
+ */
+export interface PerDiemState {
+  account: 'none' | 'opening' | 'open' | 'refused';
+  card: 'none' | 'issued';
+}
+
+/** Where the per-diem rows are read: the flag, and the ops.external_ref provider name of the per-diem binding (none bound: no field). */
+export interface PerDiemRows {
+  flags: FeatureFlags;
+  provider: string | undefined;
+}
 
 /** One roster row. Its keys are pinned by the test: nothing about where or on what a member spends. */
 export interface RosterRow {
@@ -24,6 +43,7 @@ export interface RosterRow {
   card: CardState;
   balances: ReturnType<typeof toWire>[];
   planCode?: string;
+  perDiem?: PerDiemState;
 }
 
 interface Row {
@@ -52,11 +72,14 @@ const CARD_RANK: Record<string, number> = { active: 0, frozen: 1, inactive: 2 };
 
 export class RosterList {
   private readonly db: Database;
-  constructor(db: Database) {
+  private readonly perDiemRows: PerDiemRows | undefined;
+  constructor(db: Database, perDiemRows?: PerDiemRows) {
     this.db = db;
+    this.perDiemRows = perDiemRows;
   }
 
-  async page(institutionId: string, filter: { status?: string | undefined; cohort?: string | undefined; cursor?: string | undefined; memberId?: string | undefined }): Promise<{ items: RosterRow[]; nextCursor?: string }> {
+  /** `seesPerDiem`: the caller's role may see the per-diem of a row; the default is no. */
+  async page(institutionId: string, filter: { status?: string | undefined; cohort?: string | undefined; cursor?: string | undefined; memberId?: string | undefined }, seesPerDiem = false): Promise<{ items: RosterRow[]; nextCursor?: string }> {
     if (filter.status !== undefined && !(STATUSES as readonly string[]).includes(filter.status)) throw new DomainError('VALIDATION_FAILED', `status must be one of ${STATUSES.join(', ')}`);
     if (filter.cohort !== undefined && !isUuidShape(filter.cohort)) throw new DomainError('VALIDATION_FAILED', 'cohort must be a cohort id');
     const after = decodeCursor(filter.cursor);
@@ -74,8 +97,10 @@ export class RosterList {
     const rows = r.rows.slice(0, PAGE);
     const parties = rows.map((x) => x.member_party_id).filter((x): x is string => !!x);
     const [cards, balances, plans] = parties.length ? await Promise.all([this.cards(parties), this.balances(parties), this.plans(parties)]) : [new Map(), new Map(), new Map()];
+    const perDiems = seesPerDiem ? await this.perDiems(rows.map((x) => x.id)) : undefined;
     const items = rows.map((x): RosterRow => {
       const party = x.member_party_id;
+      const perDiem = perDiems?.get(x.id);
       const held = party ? (balances.get(party) ?? new Map<Currency, bigint>()) : undefined;
       return {
         id: x.id,
@@ -85,6 +110,7 @@ export class RosterList {
         card: (party && cards.get(party)) || 'none',
         balances: held ? CURRENCIES.map((c) => toWire(money(held.get(c) ?? 0n, c))) : [],
         ...(party && plans.get(party) ? { planCode: plans.get(party) } : {}),
+        ...(perDiem ? { perDiem } : {}),
       };
     });
     const last = rows.at(-1);
@@ -92,9 +118,31 @@ export class RosterList {
   }
 
   /** One member's roster row, for the student page (T-0641); another institution's member reads as none. */
-  async one(institutionId: string, memberId: string): Promise<RosterRow | undefined> {
+  async one(institutionId: string, memberId: string, seesPerDiem = false): Promise<RosterRow | undefined> {
     if (!isUuidShape(memberId)) return undefined;
-    return (await this.page(institutionId, { memberId })).items[0];
+    return (await this.page(institutionId, { memberId }, seesPerDiem)).items[0];
+  }
+
+  /**
+   * Each enrolment's per-diem in one query; `undefined` while the rail is off. The rows are read as `MemberAccountService` reads them: a stored
+   * account is `open`, an owner with no account is `refused`, and any attempt with no outcome counts, not only the newest, until an answer is stored.
+   */
+  private async perDiems(enrolmentIds: string[]): Promise<Map<string, PerDiemState> | undefined> {
+    const at = this.perDiemRows;
+    if (!at?.provider || !(await at.flags.isOn(PER_DIEM_FLAG))) return undefined;
+    const r = await this.db.query<{ id: string; account: PerDiemState['account']; card: PerDiemState['card'] }>(
+      `select m.id,
+              case when exists (select 1 from ops.external_ref r where r.entity_type = $3 and r.entity_id = m.id and r.provider = $2) then 'open'
+                   when exists (select 1 from ops.external_ref r where r.entity_type = $4 and r.entity_id = m.id and r.provider = $2) then 'refused'
+                   when exists (select 1 from ops.external_ref r where r.entity_type in ($3, $4) and r.entity_id = m.id) then 'none'
+                   when exists (select 1 from ops.workflow_marker a where a.kind = $6 and a.subject_id = m.id
+                                  and not exists (select 1 from ops.workflow_marker o where o.kind = $7 and o.subject_id = a.subject_id and o.seq = a.seq)) then 'opening'
+                   else 'none' end as account,
+              case when exists (select 1 from ops.external_ref r where r.entity_type = $5 and r.entity_id = m.id and r.provider = $2) then 'issued' else 'none' end as card
+         from unnest($1::uuid[]) as m(id)`,
+      [enrolmentIds, at.provider, PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF, PERDIEM_CARD_REF, PERDIEM_OPEN_ATTEMPT, PERDIEM_OPEN_OUTCOME],
+    );
+    return new Map(r.rows.map((x) => [x.id, { account: x.account, card: x.card }]));
   }
 
   private async cards(parties: string[]): Promise<Map<string, CardState>> {
@@ -142,7 +190,7 @@ export function rosterListHandlers(roster: RosterList, staffOf: StaffOf): Record
       const { staff } = await institutionStaff(req, staffOf);
       const institutionId = req.params['id'] ?? '';
       if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-      return ok(await roster.page(institutionId, { status: req.query['status'], cohort: req.query['cohort'], cursor: req.query['cursor'] }));
+      return ok(await roster.page(institutionId, { status: req.query['status'], cohort: req.query['cohort'], cursor: req.query['cursor'] }, staff.role !== 'staff'));
     }),
   };
 }

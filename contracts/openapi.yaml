@@ -3548,7 +3548,8 @@ paths:
       description: >-
         REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row
         has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency
-        and plan. A row never carries merchant-level spend (REQ-INS-005).
+        and plan. A row never carries merchant-level spend (REQ-INS-005). Finance staff and admins also get `perDiem` (T-2306) while
+        wallet.perDiem is on.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: status, in: query, required: false, schema: { type: string, enum: [invited, verified, active, declined, removed] } }
@@ -9619,6 +9620,16 @@ components:
         card: { type: string, enum: [none, inactive, active, frozen] }
         balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: Wallet balances per currency; empty before the member joined }
         planCode: { type: string }
+        perDiem:
+          type: object
+          description: >-
+            Whether the per-diem account and its card are open, as Zuz has recorded it (T-2306). Absent while wallet.perDiem is off and for the
+            role staff. `opening` means the bank's answer is not known yet; `refused` means the bank refused the account owner.
+          required: [account, card]
+          additionalProperties: false
+          properties:
+            account: { type: string, enum: [none, opening, open, refused] }
+            card: { type: string, enum: [none, issued] }
     UsFundingQuote:
       type: object
       required: [quoteId, amount, fee, expiresAt, holder]
