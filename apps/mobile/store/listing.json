@@ -23,6 +23,11 @@
   "privacyUrl": "https://zuzime.com/legal/privacy",
   "marketingUrl": "https://zuzime.com",
   "category": "Finance",
+  "contact": {
+    "email": "support@zuzime.com",
+    "website": "https://zuzime.com",
+    "phone": "+1 786-871-6711"
+  },
   "accountDeletion": {
     "en": "You can close your account in the app (Home, Settings, Close account).",
     "he": "אפשר לסגור את החשבון באפליקציה (בית, הגדרות, סגירת החשבון).",
