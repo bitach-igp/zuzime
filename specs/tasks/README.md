@@ -1605,7 +1605,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2315](T-2315.md) | APP | With only the per-diem on, the app and the listing name nothing that is off (after T-2280) | REQ-WAL-013, REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#NNNN) |
+| [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1731) |
 | [T-2317](T-2317.md) | INS | BLOCKED: the join page follows its flag in production (after T-2187, T-2280, T-2290, T-2291, T-2292, T-2297, T-2300, T-2302, T-2303, T-2316) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
 | [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · SLICED 2026-12-30 |
