@@ -1,6 +1,6 @@
 // An institution's KYB review (T-0926, REQ-INS-010, REQ-INS-011, ADR-017):
 // - the decision and what each money capability does under it;
-// - the people, with their KYC tier, and for compliance a form that adds one (T-1796);
+// - the people, with their KYC tier, and for compliance a form that adds one (T-1796), linked to their Zuz account when it is known (T-2310);
 // - every check, with its result and evidence reference;
 // - for compliance, a form that records a check by hand and one that runs the provider checks (T-1797);
 // - Dispose on each open hit;
@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
@@ -85,7 +85,15 @@ export default async function KybPage({ params, searchParams }: { params: Promis
             <ul>
               {k.people.map((p) => (
                 <li key={p.id}>
-                  {p.fullName} · {p.roles.join(', ')} · <span className={`tag ${p.kycTier === 'T2' ? 'green' : 'amber'}`}>{p.kycTier ?? 'no KYC'}</span>
+                  {p.fullName} · {p.roles.join(', ')} · <span className={`tag ${p.linked ? 'green' : 'amber'}`}>{p.linked ? 'linked' : 'not linked'}</span>{' '}
+                  <span className={`tag ${p.kycTier === 'T2' ? 'green' : 'amber'}`}>{p.kycTier ?? 'no KYC'}</span>
+                  {p.partyId ? (
+                    <>
+                      {' · '}
+                      <a href={`/customers/${encodeURIComponent(p.partyId)}`}>their account</a>
+                    </>
+                  ) : null}
+                  {p.replaced ? <span className="muted"> · replaced by the linked entry added later; a hit on this one still counts</span> : null}
                 </li>
               ))}
             </ul>
@@ -108,6 +116,21 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                   </label>
                 ))}
               </fieldset>
+              <label>
+                Their Zuz account (optional)
+                <br />
+                <input name="partyId" list="kyb-accounts" maxLength={36} autoComplete="off" spellCheck={false} aria-invalid={personProblems.includes('account')} />
+              </label>
+              <datalist id="kyb-accounts">
+                {accountChoices(inst.staff).map((s) => (
+                  <option key={s.partyId} value={s.partyId}>
+                    {s.words}
+                  </option>
+                ))}
+              </datalist>
+              <p className="muted">
+                Choose one of the institution’s active staff, or paste the party id from the person’s customer page. To link someone already on the record, add them again with the same name and roles: each linked entry takes the place of one earlier entry. A link cannot be changed afterwards.
+              </p>
               {personProblems.length ? (
                 <ul role="alert">
                   {personProblems.map((p) => (

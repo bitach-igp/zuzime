@@ -19,6 +19,7 @@ function errorCode(action: string | undefined, e: AdminDataError): string {
   const own = (codes: Partial<Record<AdminDataError['code'], string>>) => codes[e.code] ?? e.code;
   switch (action) {
     case 'add-person':
+      if (e.code === 'INVALID' && e.field === 'partyId') return 'PERSON_ACCOUNT';
       return own({ CONFLICT: 'PERSON_CONFLICT', INVALID: 'PERSON_INVALID' });
     case 'record-check':
       return own({ CONFLICT: 'CHECK_FAILED', INVALID: 'CHECK_INVALID' });
@@ -40,9 +41,9 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   const action = field(form, 'action');
   try {
     switch (action) {
-      // The typed name stays in the body: a redirect carries codes only.
+      // The typed name and account id stay in the body: a redirect carries codes only.
       case 'add-person': {
-        const parsed = parsePersonForm({ fullName: field(form, 'fullName'), roles: form.getAll('roles').map(String) });
+        const parsed = parsePersonForm({ fullName: field(form, 'fullName'), roles: form.getAll('roles').map(String), partyId: field(form, 'partyId') });
         if (!parsed.ok) return to(`person=${parsed.problems.join(',')}`);
         await data.addKybPerson(id, parsed.input, field(form, 'key') ?? '', by, now);
         return to('done=person_added');

@@ -2,7 +2,8 @@
 // apart from rendering. Every reason the API would refuse an approval for is put in words, naming the person
 // it is about, before anything is sent; compliance disposes of hits and decides, and a high-risk approval is
 // approved by a second compliance member, never its proposer; support reads the page and has no buttons.
-import type { AdminActor, KybCheckInput, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybRunInput, KybStatus, KybView, Risk } from '../data/types.ts';
+import { isUuidShape } from '@zuz/domain';
+import type { AdminActor, InstitutionStaffRow, KybCheckInput, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybRunInput, KybStatus, KybView, Risk } from '../data/types.ts';
 
 export type Capability = 'deposits' | 'allowances' | 'credit' | 'payouts';
 export const CAPABILITIES: readonly Capability[] = ['deposits', 'allowances', 'credit', 'payouts'];
@@ -50,7 +51,9 @@ export const kindWords = (k: KybCheckView['kind']): string => KIND_WORDS[k];
 /** Who a check or a code is about: the institution, or the person by name. */
 export function subjectOf(k: Pick<KybView, 'people'>, personId: string | undefined): string {
   if (!personId || personId === 'institution') return 'the institution';
-  return k.people.find((p) => p.id === personId)?.fullName ?? 'a person no longer in the record';
+  const person = k.people.find((p) => p.id === personId);
+  if (!person) return 'a person no longer in the record';
+  return person.replaced ? `${person.fullName} (replaced entry)` : person.fullName;
 }
 
 /** One blocking code from the API in words, naming whom it is about. An unknown code is shown as it came. */
@@ -77,7 +80,9 @@ export function blockingWords(k: Pick<KybView, 'people' | 'checks'>, code: strin
     case 'no_control_person':
       return 'Name at least one control person.';
     case 'control_person_not_t2':
-      return `${capital(subjectOf(k, ref))} is a control person without approved T2 KYC.`;
+      return k.people.find((p) => p.id === ref)?.linked
+        ? `${capital(subjectOf(k, ref))} is a control person linked to a Zuz account whose T2 identity check is not approved.`
+        : `${capital(subjectOf(k, ref))} is a control person not linked to a Zuz account. Add them again with the same name and roles, and their account.`;
     case 'pep_requires_high_risk':
       return 'A politically exposed person is a true match, so an approval must be rated high risk.';
     default:
@@ -129,10 +134,14 @@ export const canAddPerson = (actor: AdminActor): boolean => isCompliance(actor);
 
 export const ROLE_WORDS: Record<KybRole, string> = { board: 'Board member', control: 'Control person', signatory: 'Signatory' };
 
-export type PersonProblem = 'name' | 'name_long' | 'roles' | 'role_unknown' | 'role_repeated';
+/** The institution's active staff as the account field offers them (T-2310): the API's masked phone and the role. */
+export const accountChoices = (staff: readonly InstitutionStaffRow[]): { partyId: string; words: string }[] =>
+  staff.filter((s) => s.active).map((s) => ({ partyId: s.partyId, words: s.phoneMasked ? `${s.phoneMasked} · ${s.role}` : s.role }));
+
+export type PersonProblem = 'name' | 'name_long' | 'roles' | 'role_unknown' | 'role_repeated' | 'account';
 
 /** The add-a-person form, checked before the call. */
-export function parsePersonForm(f: { fullName?: string | undefined; roles: readonly string[] }): { ok: true; input: KybPersonInput } | { ok: false; problems: PersonProblem[] } {
+export function parsePersonForm(f: { fullName?: string | undefined; roles: readonly string[]; partyId?: string | undefined }): { ok: true; input: KybPersonInput } | { ok: false; problems: PersonProblem[] } {
   const problems: PersonProblem[] = [];
   const fullName = (f.fullName ?? '').trim();
   if (!fullName) problems.push('name');
@@ -141,7 +150,9 @@ export function parsePersonForm(f: { fullName?: string | undefined; roles: reado
   if (!f.roles.length) problems.push('roles');
   if (roles.length !== f.roles.length) problems.push('role_unknown');
   if (new Set(f.roles).size !== f.roles.length) problems.push('role_repeated');
-  return problems.length ? { ok: false, problems } : { ok: true, input: { fullName, roles } };
+  const partyId = (f.partyId ?? '').trim().toLowerCase();
+  if (partyId && !isUuidShape(partyId)) problems.push('account');
+  return problems.length ? { ok: false, problems } : { ok: true, input: { fullName, roles, ...(partyId ? { partyId } : {}) } };
 }
 
 const PERSON_PROBLEM_WORDS: Record<PersonProblem, string> = {
@@ -150,6 +161,7 @@ const PERSON_PROBLEM_WORDS: Record<PersonProblem, string> = {
   roles: 'Choose at least one role.',
   role_unknown: 'A role is board member, control person or signatory.',
   role_repeated: 'Choose each role once.',
+  account: 'Their Zuz account is a staff member from the list, or the party id from their customer page.',
 };
 export const personProblemWords = (p: PersonProblem): string => PERSON_PROBLEM_WORDS[p];
 export const personProblem = (v: string): PersonProblem | undefined => (Object.hasOwn(PERSON_PROBLEM_WORDS, v) ? (v as PersonProblem) : undefined);
@@ -274,6 +286,8 @@ export function kybErrorWords(code: string | undefined): string | undefined {
       return 'The checks did not finish. The record below shows what is recorded.';
     case 'PERSON_INVALID':
       return 'The person was not added: check the name and the roles.';
+    case 'PERSON_ACCOUNT':
+      return 'The person was not added: no open Zuz account has that id.';
     case 'SAME_APPROVER':
       return 'You proposed this high-risk approval, so a different compliance member approves it.';
     case 'FORBIDDEN':
