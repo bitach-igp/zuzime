@@ -2,7 +2,8 @@
 // banking partner: where the application stands, the account once approved, and funding the master account from it. Funding is two people:
 // one finance user or admin asks (with a quote that shows the fee and the date), a second approves; the screen never offers a person their
 // own request to approve (the API refuses it too). Amounts are bigint minor units from the first keystroke to the wire: nothing here is a float.
-// The console has no flag read of its own: a switched-off flag is the API's 404 FEATURE_OFF, and the page then sends the person home.
+// US banking switched off is the API's 404 FEATURE_OFF, and the page then sends the person home. Funding needs institutions.deposits too: the
+// page reads that one from the capabilities, and while it is off shows and reads nothing of funding (T-2308).
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
 import { parseDollars } from './deposits.ts';
@@ -35,6 +36,34 @@ export function bankingState(b: UsBanking): CopyKey {
       return b.moneyOpen ? 'usbank.state.approved' : 'usbank.state.approved_kyb';
     default:
       return 'usbank.state.not_linked';
+  }
+}
+
+const DEPOSITS_FLAG = 'institutions.deposits';
+const READ_TIMEOUT_MS = 5_000;
+
+/** While the capabilities say deposits are on; an answer that cannot be read offers no funding. */
+export async function fundingOffered(capabilities: (signal: AbortSignal) => Promise<{ features: Readonly<Record<string, boolean>> }>): Promise<boolean> {
+  try {
+    return (await capabilities(AbortSignal.timeout(READ_TIMEOUT_MS))).features[DEPOSITS_FLAG] === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The one thing that comes next, as copy: both the bank's decision and Zuz's own review are needed before money moves. */
+export function nextStep(l: Landing, b: UsBanking, funding: boolean): CopyKey {
+  switch (b.status) {
+    case 'pending':
+      return 'usbank.next.pending';
+    case 'needs_info':
+      return 'usbank.next.needs_info';
+    case 'rejected':
+      return 'usbank.next.rejected';
+    case 'approved':
+      return !b.moneyOpen ? 'usbank.next.review' : funding ? 'usbank.next.fund' : 'usbank.next.roster';
+    default:
+      return canStart(l, b) ? 'usbank.next.start' : 'usbank.next.ask_admin';
   }
 }
 
