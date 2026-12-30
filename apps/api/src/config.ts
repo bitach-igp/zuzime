@@ -1066,7 +1066,7 @@ export const PORT_FLAGS: Readonly<Record<string, readonly string[]>> = {
   billing: ['billing.stripe', 'billing.applePay', 'billing.googlePay'],
   funding: ['funding.ach', 'funding.rtp', 'wallet.enabled'],
   bank: ['institutions.bankFeed'],
-  'institution-banking': ['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money'],
+  'institution-banking': ['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money', 'institutions.perDiemFunding'],
   'card-issuing': ['card.virtual', 'card.physical', 'card.agentic', 'card.paymentPasskey'],
   'wallet-provisioning': ['card.pushProvisioning', 'card.webPushProvisioning'],
   kyc: ['kyc.mdl'],

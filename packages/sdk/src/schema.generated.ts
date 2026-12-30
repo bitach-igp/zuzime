@@ -3289,13 +3289,13 @@ export interface paths {
         };
         /**
          * The institution's allowance runs, newest first, with who requested and approved each
-         * @description REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is the sum of the run's settled journals; staff appear by display name only, never by party id or phone.
+         * @description REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is the sum of the run's settled journals; staff appear by display name only, never by party id or phone. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly get: operations["listAllowanceRuns"];
         readonly put?: never;
         /**
          * Dry-run or execute an allowance schedule for a date
-         * @description REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008).
+         * @description REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF.
          */
         readonly post: operations["runAllowance"];
         readonly delete?: never;
@@ -3313,13 +3313,13 @@ export interface paths {
         };
         /**
          * The institution's active allowance schedules, with each one's cohort and next date
-         * @description REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is today for a schedule that has not run, one week or one month after its last run otherwise (never before today), and absent for a one-off that has run.
+         * @description REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is today for a schedule that has not run, one week or one month after its last run otherwise (never before today), and absent for a one-off that has run. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly get: operations["listAllowanceSchedules"];
         readonly put?: never;
         /**
          * Create an allowance schedule for every active member or a listed few
-         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id (on the per-diem rail also verified members who hold a per-diem account), and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id (on the per-diem rail also verified members who hold a per-diem account), and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly post: operations["createAllowanceSchedule"];
         readonly delete?: never;
@@ -3339,7 +3339,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Stop an allowance schedule; it starts no run again
-         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly post: operations["stopAllowanceSchedule"];
         readonly delete?: never;
@@ -4303,7 +4303,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Submit the person's details, once
-         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 14 on the UTC date (T-2291) is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: under_minimum_age`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
          */
         readonly post: operations["submitJoin"];
         readonly delete?: never;

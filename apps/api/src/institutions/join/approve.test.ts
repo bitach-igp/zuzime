@@ -89,12 +89,12 @@ async function opened(at = NOW, institutionId = inst): Promise<Request & { token
   const { request } = await store.create(real, { institutionId, memberName: 'Dana E', createdBy: uuidv7(NOW), idempotencyKey: `t2078-${uuidv7()}`, token }, at);
   return { id: request.id, memberId: request.memberId, phone: nextPhone(), token };
 }
-async function submitted(o: { at?: Date; phone?: string; institutionId?: string; dateOfBirth?: string } = {}): Promise<Request> {
+async function submitted(o: { at?: Date; phone?: string; institutionId?: string } = {}): Promise<Request> {
   const at = o.at ?? NOW;
   const { token, ...r } = await opened(at, o.institutionId);
   const [phone, session] = [o.phone ?? r.phone, secret()];
   expect(await store.confirmPhone(real, token, { phone, session }, at)).toBe(true);
-  expect(await store.submit(real, token, session, { ...DETAILS, ...(o.dateOfBirth ? { dateOfBirth: o.dateOfBirth } : {}) }, at)).toBe(true);
+  expect(await store.submit(real, token, session, DETAILS, at)).toBe(true);
   return { ...r, phone };
 }
 
@@ -383,14 +383,18 @@ describe('from the approval to the per-diem account (TST-INS-031, TST-WAL-002)',
     const ref = (await platform.services.usBanking.account(inst))!.ref!;
     await platform.services.usBanking.onProviderApplication(ref, host.simulators['institution-banking'].decide(ref), NOW);
   });
-  /** A submitted request that staff approve; the details are read as the open will read them. */
-  async function approved(dateOfBirth?: string): Promise<Request> {
-    const r = await submitted(dateOfBirth ? { dateOfBirth } : {});
+  /** A request submitted on the join page that staff approve; the details are read as the open will read them. */
+  async function approved(dateOfBirth = DETAILS.dateOfBirth): Promise<Request> {
+    const { token, ...r } = await opened(NOW);
+    const session = secret();
+    expect(await store.confirmPhone(real, token, { phone: r.phone, session }, NOW)).toBe(true);
+    const rawBody = JSON.stringify({ token, session, ...DETAILS, dateOfBirth });
+    expect(await dispatch(app, { method: 'POST', url: '/v1/join/submit', headers: {}, rawBody, now: NOW })).toMatchObject({ status: 200, body: { status: 'received' } });
     expect((await approve(r)).status).toBe(200);
     expect(bankCalls).toEqual([]);
     const party = (await member(r.memberId)).member_party_id!;
     owners.set(party, await app.services.fundingDetails.read(party));
-    expect(owners.get(party)).toEqual({ owner: { firstName: DETAILS.firstName, lastName: DETAILS.lastName, email: DETAILS.email, mobile: r.phone, dateOfBirth: dateOfBirth ?? DETAILS.dateOfBirth } });
+    expect(owners.get(party)).toEqual({ owner: { firstName: DETAILS.firstName, lastName: DETAILS.lastName, email: DETAILS.email, mobile: r.phone, dateOfBirth } });
     return r;
   }
 
@@ -401,7 +405,7 @@ describe('from the approval to the per-diem account (TST-INS-031, TST-WAL-002)',
     expect(opens()).toBe(1);
   });
 
-  it('a holder of 16 is approved to the roster, and the open is refused with no bank call (T-2290)', async () => {
+  it('a holder of 16 is submitted and approved to the roster, and the open is refused with no bank call (T-2290, T-2291)', async () => {
     const r = await approved('2010-12-28');
     expect(await open(r, platform)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', eligibilityRequired: true, reason: 'guardian_consent_required' } });
     expect(opens()).toBe(0);

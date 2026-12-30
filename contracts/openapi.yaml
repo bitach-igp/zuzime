@@ -4393,7 +4393,8 @@ paths:
       description: >-
         REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is
         today for a schedule that has not run, one week or one month after its last run otherwise (never before
-        today), and absent for a one-off that has run.
+        today), and absent for a one-off that has run. Behind `institutions.money`, or `institutions.perDiemFunding` for an
+        institution on the per-diem rail (404 FEATURE_OFF otherwise).
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -4415,7 +4416,8 @@ paths:
         cohort names active members by their roster member id (on the per-diem rail also verified members who hold a
         per-diem account), and naming anyone else answers 422. A retry with
         the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409.
-        Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
+        Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`,
+        or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4442,7 +4444,8 @@ paths:
         and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs;
         its runs and payments stay in the history, and a run that waits for its second approver is refused from then on.
         While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`.
-        Behind `institutions.money`.
+        Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF
+        otherwise).
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: scheduleId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -4461,6 +4464,8 @@ paths:
       description: >-
         REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is
         the sum of the run's settled journals; staff appear by display name only, never by party id or phone.
+        Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF
+        otherwise).
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -4481,7 +4486,9 @@ paths:
         allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes
         (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that
         the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`,
-        `reserved` and `needed` (REQ-INS-008).
+        `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or
+        `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on
+        the ledger rail answers 404 FEATURE_OFF.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4945,8 +4952,8 @@ paths:
       description: >-
         REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by
         its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person
-        under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page
-        session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account
+        under 14 on the UTC date (T-2291) is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: under_minimum_age`, nothing
+        given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account
         is made before staff approve.
         A link that is malformed, unknown, expired, replaced or used
         answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
