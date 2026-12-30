@@ -2,14 +2,17 @@
 // keyed by the provider's reference (a payment with no row is created through the T-0652 insert and noted, a row with no payment, an amount
 // mismatch, an outbound debit with no funding request, a payment for a page we never made); a rerun opens none; a provider page boundary
 // mid-day loses nothing; an outage is retried with back-off and then costs one case for the institution; the flag off asks the provider nothing.
+// T-2320 (TST-INS-026, TST-INS-029, TST-INS-022): a member's spending on a known per-diem account is no break; an allowance explains one debit on the home account.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingError, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, type AdvanceableClock, type BankTransaction, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
 import { createApp, type App } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
 import { linkRef } from '@zuz/api/ops/external-ref';
 import { createRegistry } from '@zuz/api/registry';
+import { creditNote } from '@zuz/api/wallet/per-diem-credit';
+import { legMemo } from '@zuz/api/wallet/per-diem-leg';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { decideKyb } from '@zuz/api/test-institution';
 import { israelDayStart, previousIsraelDay, UsBankingRecon } from './us-banking.ts';
@@ -417,5 +420,203 @@ describe('the institutions of each market the worker is told to cover (T-2298, T
       read.mockRestore();
       await db.query(`update org.institution set market = 'IL' where id = $1`, [INST]);
     }
+  });
+});
+
+// T-2320: which account a debit is on decides what may explain it.
+describe('per-diem accounts and allowances (T-2320, TST-INS-026, TST-INS-029, TST-INS-022)', () => {
+  const HOME = { ref: 'acct_home', home: true };
+  const OTHER = uuidv7(RUN);
+  const BANK_TEXT = 'Corner Bakery';
+  let n = 0;
+  let enrolment = '';
+  let perDiem = { ref: '', home: false };
+
+  /** An enrolment; with `ref`, its stored per-diem account. */
+  async function enrol(institution = INST, ref?: string, provider = 'sim'): Promise<string> {
+    const id = uuidv7(RUN);
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Student', $3, 'active')`, [id, institution, uuidv7(RUN)]);
+    if (ref) await linkRef(db, { entityType: 'perdiem_account', entityId: id, provider, externalId: ref });
+    return id;
+  }
+  /** A per-diem allowance transfer as `creditPerDiem` makes it, or another one with `over`. */
+  async function allowance(over: { key?: string; minor?: bigint; state?: string; kind?: 'allowance' | 'p2p'; note?: string; of?: string; paymentRef?: string } = {}) {
+    n += 1;
+    const key = over.key ?? `allowance:t2320:${String(n).padStart(4, '0')}`;
+    const note = over.note ?? creditNote(over.of ?? enrolment, 'h:home');
+    const t = await app.services.transfers.create({ idempotencyKey: key, kind: over.kind ?? 'allowance', toPartyId: uuidv7(RUN), amount: money(over.minor ?? 5_000n, 'USD'), note }, RUN);
+    await db.query('update ops.transfer set state = $2 where id = $1', [t.id, over.state ?? 'settled']);
+    if (over.paymentRef) await linkRef(db, { entityType: 'perdiem_payment', entityId: t.id, provider: 'sim', externalId: over.paymentRef });
+    return { id: t.id, key, memo: legMemo(key) };
+  }
+  const LONG = (tail: string) => `allowance:${uuidv7(RUN)}:2026-12-01:${uuidv7(RUN)}-${tail}`;
+  /** A debit as the bank lists it; `account` undefined names none. */
+  const debit = (description: string, account: BankTransaction['account'] = HOME, minor = 5_000n): BankTransaction => {
+    n += 1;
+    return { transactionRef: `t2320-${n}`, kind: 'debit', amount: money(minor, 'USD'), postedAt: RUN, description, ...(account ? { account } : {}) };
+  };
+  const unnamed = (description: string, minor?: bigint): BankTransaction => {
+    const { account: _account, ...row } = debit(description, HOME, minor);
+    return row;
+  };
+  // Each night is its own day, from 2026-12-02 on.
+  let nights = 0;
+  const night = () => new Date(Date.UTC(2026, 11, 2 + nights++, 3, 30));
+  /** Runs one night over these rows and answers the refs that have a break. */
+  async function run(rows: BankTransaction[], at = night(), times = 1): Promise<{ broken: string[]; breaks: number }> {
+    const postedAt = new Date(at.getTime() - 12 * 3_600_000);
+    const read = vi.spyOn(port(), 'transactions').mockImplementation(async function* () {
+      yield* rows.map((r) => ({ ...r, postedAt }));
+    });
+    let breaks: number;
+    try {
+      const reports = await Promise.all(Array.from({ length: times }, () => job(true, () => at).run(at)));
+      expect(reports.map((r) => r.outages)).toEqual(reports.map(() => 0));
+      breaks = reports.reduce((sum, r) => sum + r.breaks, 0);
+    } finally {
+      read.mockRestore();
+    }
+    const refs: string[] = rows.map((r) => r.transactionRef);
+    const open = await db.query<{ ref: string }>(`select payload->>'externalId' as ref from ops.case where kind = 'recon_break' and payload->>'reason' = 'outbound_without_request' and payload->>'externalId' = any($1::text[])`, [refs]);
+    return { broken: open.rows.map((r) => r.ref).sort((a, b) => refs.indexOf(a) - refs.indexOf(b)), breaks };
+  }
+  const accountSaid = async (t: BankTransaction) => (await db.query<{ a: string | null }>(`select payload->>'account' as a from ops.case where payload->>'externalId' = $1`, [t.transactionRef])).rows.map((r) => r.a);
+
+  beforeAll(async () => {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Another School', 'IL')`, [OTHER]);
+    perDiem = { ref: 'd:home:3001', home: false };
+    enrolment = await enrol(INST, perDiem.ref);
+    await enrol(OTHER, 'd:home:3002');
+    await enrol(INST, 'd:home:3003', 'another-bank');
+  });
+
+  it('a card purchase and any other debit on a known per-diem account open nothing', async () => {
+    const rows = [debit(BANK_TEXT, perDiem, 700n), debit('ACH to a stranger', perDiem, 1n), debit('', perDiem, 9_007_199_254_740_993n)];
+    expect(await run(rows)).toEqual({ broken: [], breaks: 0 });
+  });
+
+  it('the same debit on an account that is not stored, is stored for another institution or under another provider, or is not named, opens one break that says which', async () => {
+    const rows = [debit(BANK_TEXT, { ref: 'd:home:3999', home: false }, 700n), debit(BANK_TEXT, { ref: 'd:home:3002', home: false }, 700n), debit(BANK_TEXT, { ref: 'd:home:3003', home: false }, 700n), unnamed(BANK_TEXT), debit(BANK_TEXT)];
+    expect(await run(rows)).toEqual({ broken: rows.map((r) => r.transactionRef), breaks: 5 });
+    expect(await Promise.all(rows.map(accountSaid))).toEqual([['not_known'], ['not_known'], ['not_known'], ['not_named'], [null]]);
+  });
+
+  it('a debit on no known account is still explained by a funding request', async () => {
+    // The request of the first describe: 900.00 under ZUZ-RECON001. A member's own debit with the same text does not use it up.
+    const rows = [debit('ZUZ-RECON001', perDiem, 90_000n), unnamed('ZUZ-RECON001', 90_000n)];
+    expect((await run(rows)).broken).toEqual([]);
+  });
+
+  describe.each(['settled', 'submitted'])('a %s allowance explains its debit on the home account', (state) => {
+    it.each(['a short key', 'a key over 80 characters'])('by its memo, alone and inside other text: %s', async (name) => {
+      const k = name === 'a short key' ? undefined : LONG(state);
+      for (const [i, text] of [(m: string) => m, (m: string) => `Per diem ${m} (book)`, (m: string) => `${m},x`].entries()) {
+        const a = await allowance({ state, ...(k ? { key: `${k}${i}` } : {}) });
+        expect(a.memo === a.key).toBe(k === undefined);
+        expect(await run([debit(text(a.memo))])).toEqual({ broken: [], breaks: 0 });
+      }
+    });
+
+    it('by its payment ref, as the row\'s own ref or in its text', async () => {
+      await allowance({ state, paymentRef: `p:home:${state}1` });
+      await allowance({ state, paymentRef: `p:home:${state}2` });
+      expect((await run([{ ...debit(BANK_TEXT), transactionRef: `p:home:${state}1` }, debit(`Book p:home:${state}2`)])).broken).toEqual([]);
+      const longer = debit(`Book p:home:${state}10`);
+      expect((await run([longer])).broken).toEqual([longer.transactionRef]);
+      // The payment ref decides where the row carries one: another transfer's memo beside it does not.
+      const other = await allowance({ state });
+      await allowance({ state, minor: 4_000n, paymentRef: `p:home:${state}3` });
+      const mixed = debit(`p:home:${state}3 ${other.memo}`);
+      expect((await run([mixed])).broken).toEqual([mixed.transactionRef]);
+    });
+  });
+
+  it.each(['first', 'last'])('the same memo and amount on a per-diem account, listed %s, opens nothing and leaves the pair to the home debit', async (order) => {
+    const a = await allowance();
+    const rows = [debit(a.memo, perDiem), debit(a.memo)];
+    expect((await run(order === 'first' ? rows : rows.reverse())).broken).toEqual([]);
+  });
+
+  it('a debit on an account that is not known, or not named, takes no allowance', async () => {
+    const a = await allowance();
+    const rows = [debit(a.memo, { ref: 'd:home:3999', home: false }), unnamed(a.memo), debit(a.memo)];
+    expect((await run(rows)).broken).toEqual([rows[0]!.transactionRef, rows[1]!.transactionRef]);
+  });
+
+  it.each([
+    ['one cent more at the bank', async () => debit((await allowance({ minor: 4_999n })).memo)],
+    ['one cent less at the bank', async () => debit((await allowance({ minor: 5_001n })).memo)],
+    ['another institution\'s transfer', async () => debit((await allowance({ of: await enrol(OTHER) })).memo)],
+    ...['created', 'pending', 'pending_hold', 'failed', 'reversed', 'cancelled'].map((state) => [`a ${state} transfer`, async () => debit((await allowance({ state })).memo)] as const),
+    ['another kind', async () => debit((await allowance({ kind: 'p2p' })).memo)],
+    ['an allowance of the ledger', async () => debit((await allowance({ note: 'Weekly allowance' })).memo)],
+    ...['A', 'z', '0', '.', '_', ':', '-'].flatMap((c) => [
+      [`a memo after "${c}"`, async () => debit(`x ${c}${(await allowance()).memo}`)] as const,
+      [`a memo before "${c}"`, async () => debit(`${(await allowance()).memo}${c} x`)] as const,
+    ]),
+    ['part of a memo', async () => debit((await allowance()).memo.slice(0, -1))],
+  ] as const)('leaves the break: %s', async (_name, row) => {
+    const t = await row();
+    expect(await run([t])).toEqual({ broken: [t.transactionRef], breaks: 1 });
+  });
+
+  it('a memo that stands alone after one inside a longer key is a match', async () => {
+    const a = await allowance();
+    expect((await run([debit(`${a.memo}1 ${a.memo}`)])).broken).toEqual([]);
+  });
+
+  it('two debits with one reference: one is explained and one is a break, on one night and on two; a rerun finds its own pair', async () => {
+    const a = await allowance();
+    const same = [debit(a.memo), debit(a.memo)];
+    const at = night();
+    expect(await run(same, at)).toEqual({ broken: [same[1]!.transactionRef], breaks: 1 });
+    // Listed the other way round the next time: the pair is the one that was kept.
+    expect(await run([...same].reverse(), at)).toEqual({ broken: [same[1]!.transactionRef], breaks: 0 });
+    const later = debit(a.memo);
+    expect(await run([later])).toEqual({ broken: [later.transactionRef], breaks: 1 });
+  });
+
+  it('two runs of one night at the same time keep one pair and open one break', async () => {
+    const a = await allowance();
+    const rows = [debit(a.memo), debit(a.memo)];
+    expect((await run(rows, night(), 2)).broken).toHaveLength(1);
+  });
+
+  it('a debit whose text holds two memos is claimed by one transfer on every run, and the other still explains its own debit', async () => {
+    const [a, b] = [await allowance(), await allowance()];
+    const both = debit(`${a.memo} ${b.memo}`);
+    const at = night();
+    for (let i = 0; i < 2; i++) expect((await run([both], at)).broken).toEqual([]);
+    const held = (await db.query<{ subject_id: string }>('select subject_id from ops.workflow_marker where claim = $1', [both.transactionRef])).rows.map((r) => r.subject_id);
+    expect(held).toHaveLength(1);
+    const [own, spent] = held[0] === a.id ? [b, a] : [a, b];
+    const rows = [debit(own.memo), debit(spent.memo)];
+    expect((await run(rows)).broken).toEqual([rows[1]!.transactionRef]);
+  });
+
+  it.each([0, 1])('on one night the debit that only one transfer fits gets it, whichever is listed first and whichever transfer it is', async (which) => {
+    const pair = [await allowance(), await allowance()];
+    const rows = [debit(`${pair[0]!.memo} ${pair[1]!.memo}`), debit(pair[which]!.memo)];
+    expect((await run(rows)).broken).toEqual([]);
+  });
+
+  it('no case holds the bank\'s text, and the job changes no transfer and posts no journal', async () => {
+    const a = await allowance({ state: 'submitted' });
+    const state = async () => (await db.query(`select t.state, t.updated_at, (select count(*)::int from ledger.journal) as journals from ops.transfer t where t.id = $1`, [a.id])).rows;
+    const before = await state();
+    expect((await run([debit(a.memo), debit(`${BANK_TEXT} ${a.memo}`)])).broken).toHaveLength(1);
+    expect(await state()).toEqual(before);
+    const text = JSON.stringify((await db.query(`select payload, dedupe_key from ops.case where kind = 'recon_break'`)).rows);
+    for (const secret of [BANK_TEXT, a.memo, 'd:home:']) expect(text).not.toContain(secret);
+  });
+
+  it('with the flag off nothing is read and no pair is kept', async () => {
+    const pairs = async () => (await db.query<{ n: number }>('select count(*)::int as n from ops.workflow_marker')).rows[0]!.n;
+    const before = await pairs();
+    const read = vi.spyOn(port(), 'transactions');
+    expect(await job(false).run(RUN)).toMatchObject({ skipped: 'flag_off' });
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+    expect(await pairs()).toBe(before);
   });
 });

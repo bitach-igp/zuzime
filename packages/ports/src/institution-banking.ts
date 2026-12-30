@@ -49,6 +49,11 @@ export interface BankTransaction {
   postedAt: Date;
   /** The provider's free text. Untrusted. */
   description: string;
+  /**
+   * The account the row belongs to, as the provider's row names it, never worked out from its text, type or amount (T-2320): the ref in the form a per-diem
+   * account's ref is stored in, and whether it is the entity's home account. Left out when the row names none.
+   */
+  account?: { ref: string; home: boolean };
 }
 
 /** One webhook event. Hints only: the caller re-reads the object through the port and acts on its current state. */
