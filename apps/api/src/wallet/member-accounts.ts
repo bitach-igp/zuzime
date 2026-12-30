@@ -12,8 +12,9 @@
 //   2. the enrolment (`org.member`) exists, has a student and is `verified` or `active`: else NOT_FOUND;
 //   3. the stored refs: found, they are the answer and nobody is asked;
 //   4. the institution's home (`homeOf`): none is FEATURE_OFF, before the owner details are read;
-//   5. `eligible(enrolmentId)` (skipped on a replay of an unresolved attempt, which was admitted when it was made) (default: refuse, so a minor never gets an account by accident; T-0738 I4, T-0759 question 7);
-//   6. the owner details (T-0738's reader): none is 422 `detailsRequired`; `ownerEligible`, when given (T-1902), then answers as step 5 does.
+//   5. `eligible(enrolmentId)` (skipped on a replay of an unresolved attempt, which was admitted when it was made) (default: refuse);
+//   6. the owner details (T-0738's reader): none is 422 `detailsRequired`; `ownerEligible` (T-2290, skipped on a replay like step 5) then decides by the date
+//      of birth on file: 422 with the `reason`, or with `field: dateOfBirth` when there is no date. No refusal names the date or the age.
 // Then ONE port call under `perdiem-account:{enrolmentId}`. A frozen or closed answer is FEATURE_OFF naming the status and writes no refs. An
 // `owner_rejected` answer writes the owner ref only and opens ONE `perdiem_owner_rejected` case (the enrolment id, nothing personal); the
 // close-and-reissue (R5) waits on Q63/Q74 and is not built here.
@@ -52,6 +53,7 @@ import { linkRef, refOf, type RefLink } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { reopenableCase } from './load-cases.ts';
 import { noneClosed } from './member-closed.ts';
+import type { PerDiemAdmission, PerDiemEligibility } from './per-diem-eligibility.ts';
 import type { OwnerDetailsReader } from './sub-accounts.ts';
 
 export const PER_DIEM_FLAG = 'wallet.perDiem';
@@ -102,10 +104,10 @@ export interface MemberAccountServiceDeps {
   /** `perDiemHome({ banking, kyb, provider })` (T-1220): `h:<chapterId>` or `undefined`. Given the transaction's client. */
   homeOf: (institutionId: string, client?: SqlClient) => Promise<string | undefined>;
   owners: OwnerDetailsReader;
-  /** Default: nobody is eligible (a minor gets no account). */
-  eligible?: (enrolmentId: string) => Promise<boolean>;
-  /** T-1902: a second admission check, on the owner details step 6 reads. A no is step 5's refusal; skipped on a replay, like `eligible`. Default: none. */
-  ownerEligible?: (owner: OpenMemberAccountInput['owner'], now: Date) => boolean;
+  /** Default: nobody is eligible. The app wires both of `perDiemEligibility` (T-2290). */
+  eligible?: PerDiemEligibility['eligible'];
+  /** On the owner details step 6 reads: anything but `admitted` refuses. Skipped on a replay, like `eligible`. */
+  ownerEligible?: PerDiemEligibility['ownerEligible'];
   /** T-1338: read live in (A) and (B) for the call window, so a call held up between them is judged by the time it would start. Default: the request's `now`. */
   clock?: { now(): Date };
 }
@@ -141,7 +143,12 @@ async function storeRef(tx: SqlClient, link: RefLink, accountAnswered: boolean):
   if (!(await linkRef(tx, link)) && (await refOf(tx, link.entityType, link.entityId, link.provider)) !== link.externalId) throw new RefNotStored(accountAnswered);
 }
 
-const notEligible = (): DomainError => new DomainError('VALIDATION_FAILED', 'This member cannot have a per-diem account', { eligibilityRequired: true });
+/** T-2290: the refusal of an admission. Fixed text, with no date and no age. */
+function notEligible(a: PerDiemAdmission = 'not_open'): DomainError {
+  if (a === 'date_of_birth_required') return new DomainError('VALIDATION_FAILED', 'A date of birth is needed first', { detailsRequired: true, field: 'dateOfBirth' });
+  if (a === 'guardian_consent_required') return new DomainError('VALIDATION_FAILED', 'The consent of a parent or guardian is needed first', { eligibilityRequired: true, reason: a });
+  return new DomainError('VALIDATION_FAILED', 'This member cannot have a per-diem account', { eligibilityRequired: true, ...(a === 'under_minimum_age' ? { reason: a } : {}) });
+}
 
 export class MemberAccountService {
   private readonly d: MemberAccountServiceDeps;
@@ -204,7 +211,10 @@ export class MemberAccountService {
       if (!replay && (!this.d.eligible || !(await this.d.eligible(enrolmentId)))) throw notEligible();
       const details = await this.d.owners.read(m.member_party_id);
       if (!details?.owner) throw new DomainError('VALIDATION_FAILED', 'Owner details are needed first', { detailsRequired: true });
-      if (!replay && this.d.ownerEligible && !this.d.ownerEligible(details.owner, now)) throw notEligible();
+      if (!replay && this.d.ownerEligible) {
+        const admission = await this.d.ownerEligible(enrolmentId, details.owner, now);
+        if (admission !== 'admitted') throw notEligible(admission);
+      }
 
       if (unresolved !== undefined && !aged) {
         await putMarker(tx, { kind: PERDIEM_OPEN_REPLAY, subjectId: enrolmentId, seq: unresolved, value: 'replay' });

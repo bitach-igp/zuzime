@@ -100,7 +100,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       ...(socialConfigured(config) ? { social: { callbackUrl: config.SOCIAL_CALLBACK_URL ?? new URL('/auth/social/callback', config.TOKEN_ISSUER).href } } : {}),
       ...(config.REQUEST_LINK_WEB_ORIGIN ? { requestLinkWebOrigin: config.REQUEST_LINK_WEB_ORIGIN } : {}),
       ...(config.PAYMENT_RETURN_ORIGIN ? { paymentReturnOrigin: config.PAYMENT_RETURN_ORIGIN } : {}),
-      ...(config.PERDIEM_TEST_ENROLMENTS ? { perDiemTest: { enrolments: config.PERDIEM_TEST_ENROLMENTS, crowdedBinding: config.CROWDED_BINDING } } : {}),
+      perDiem: { crowdedBinding: config.CROWDED_BINDING, ...(config.PERDIEM_TEST_ENROLMENTS ? { enrolments: config.PERDIEM_TEST_ENROLMENTS } : {}) },
       ...(config.US_BANKING_SANDBOX_LINK ? { usBankingSandboxLink: config.US_BANKING_SANDBOX_LINK } : {}),
       ...(config.IMAGE_TAG ? { imageTag: config.IMAGE_TAG } : {}),
       ...(config.MEMBER_APP_URL ? { oauth: { consentUrl: `${config.MEMBER_APP_URL.replace(/\/$/, '')}/connect` } } : {}),

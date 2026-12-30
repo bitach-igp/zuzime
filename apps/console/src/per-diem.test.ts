@@ -80,6 +80,15 @@ describe('openPerDiem (T-1806)', () => {
     expect(await problem(422, { code: 'VALIDATION_FAILED' })).toEqual({ ok: true, value: { kind: 'retry' } });
   });
 
+  it('each refusal of the open reads as its own answer (T-2290); a reason or a field it does not know reads as the general one', async () => {
+    const refusal = async (body: object) => ((await problem(422, { code: 'VALIDATION_FAILED', ...body })) as { value: { kind: string } }).value.kind;
+    expect(await refusal({ detailsRequired: true, field: 'dateOfBirth' })).toBe('birthDate');
+    expect(await refusal({ eligibilityRequired: true, reason: 'under_minimum_age' })).toBe('underAge');
+    expect(await refusal({ eligibilityRequired: true, reason: 'guardian_consent_required' })).toBe('consent');
+    expect(await refusal({ detailsRequired: true, field: 'other' })).toBe('details');
+    expect(await refusal({ eligibilityRequired: true, reason: 'other' })).toBe('eligibility');
+  });
+
   it('403 reads as no longer available; 404 and FEATURE_OFF hide the card', async () => {
     expect(await problem(403, { code: 'FORBIDDEN' })).toEqual({ ok: true, value: { kind: 'gone' } });
     expect(await problem(404, { code: 'NOT_FOUND' })).toEqual({ ok: true, value: { kind: 'hidden' } });
@@ -116,7 +125,7 @@ describe('openPerDiem (T-1806)', () => {
 
 describe('the line and the key (T-1806)', () => {
   it.each(['en', 'he'] as const)('each answer is its own line in %s; a hidden card has none', (locale) => {
-    const kinds = ['opened', 'already', 'rejected', 'details', 'eligibility', 'gone', 'retry', 'unknown'] as const;
+    const kinds = ['opened', 'already', 'rejected', 'details', 'birthDate', 'eligibility', 'underAge', 'consent', 'gone', 'retry', 'unknown'] as const;
     for (const kind of kinds) expect(lineOf({ kind }, locale)?.text).toBe(COPY[locale][`perDiem.${kind}`]);
     expect(new Set(kinds.map((kind) => lineOf({ kind }, locale)?.text)).size).toBe(kinds.length);
     expect(lineOf({ kind: 'hidden' }, locale)).toBeUndefined();
@@ -130,6 +139,6 @@ describe('the line and the key (T-1806)', () => {
     expect(pressFor(first, 'm2', newKey).key).toBe('key-2');
     expect(pressFor(undefined, 'm1', newKey).key).toBe('key-3');
     expect((['unknown', 'retry'] as const).map((kind) => settled({ kind }))).toEqual([false, false]);
-    expect((['opened', 'already', 'rejected', 'details', 'eligibility', 'gone', 'hidden'] as const).map((kind) => settled({ kind }))).not.toContain(false);
+    expect((['opened', 'already', 'rejected', 'details', 'birthDate', 'eligibility', 'underAge', 'consent', 'gone', 'hidden'] as const).map((kind) => settled({ kind }))).not.toContain(false);
   });
 });
