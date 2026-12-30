@@ -1610,4 +1610,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
 | [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · SLICED 2026-12-30 |
 | [T-2320](T-2320.md) | INS | The nightly US reconciliation matches a per-diem credit to its transfer (after T-2298; reviewer-money) | REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1733) |
-| [T-2321](T-2321.md) | INS | A one-time allowance schedule pays on one date (after T-1811, T-2112, T-2304; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#pending); the review is owed. |
+| [T-2321](T-2321.md) | INS | A one-time allowance schedule pays on one date (after T-1811, T-2112, T-2304; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1742); the review is owed. |
