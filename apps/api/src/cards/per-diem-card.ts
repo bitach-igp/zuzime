@@ -1,6 +1,6 @@
 // PerDiemCardService (T-1221, REQ-CRD-004, REQ-CRD-005, ADR-019 consequence (c)): a member reads, freezes and unfreezes their OWN per-diem
 // card through the MemberCardPort (T-1165), behind `wallet.perDiem`. Freeze is the only spend control (O3 option (ii)): the public surface is
-// exactly `card`, `freeze` and `unfreeze`; there is no limit, merchant block or category block. Service only: no route (T-1222), no binding
+// exactly `card`, `freeze`, `unfreeze` and `detailsToken`; there is no limit, merchant block or category block. Service only: no route (T-1222), no binding
 // (T-1192). Issuing a card is T-1147: until a card is issued nobody has a card ref and every call answers NOT_FOUND.
 //
 // Guard, in order, each before any port call: the flag and a port that passes `isMemberCardPort` (else FEATURE_OFF); the client key's length
@@ -8,9 +8,12 @@
 // so nothing leaks about who holds a card). The step-up for unfreeze is the route's. After an answer: one audit row and ONE security notice
 // (keyed `{portKey}:notify`, so a replay sends nothing new); a failed or missing notice never fails or undoes the action. Nothing here logs,
 // and no answer, error, audit payload or notice holds the card ref, a card number, a name or an email; the phone is only the notice's `to`.
+//
+// `detailsToken` (T-2280, REQ-CRD-002) passes on the bank partner's short-lived token for its own card component, for an active or frozen card; the
+// token is the bank contact's, so the card must be held by the contact stored when the enrolment's account was opened, else the one NOT_FOUND. An ended card is 422, as `cardDetailsToken` answers. The audit row says who asked and for which enrolment, never the token. No notice: nothing changed.
 import { createHash } from 'node:crypto';
 import { DomainError, guarded, stdoutMetrics, type Metrics } from '@zuz/domain';
-import { isMemberCardPort, MEMBER_CARD_DOMAIN_CODE, MemberCardError, type MemberCardErrorCode, type MemberCardPort, type MemberCardResult, type MemberCardStatus, type NotifyPort } from '@zuz/ports';
+import { isMemberCardDetailsPort, isMemberCardPort, MEMBER_CARD_DOMAIN_CODE, MemberCardError, type MemberCardDetailsToken, type MemberCardErrorCode, type MemberCardPort, type MemberCardResult, type MemberCardStatus, type NotifyPort } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -18,7 +21,7 @@ import type { SqlClient } from '../db.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
 import { refOf } from '../ops/external-ref.ts';
 
-import { PER_DIEM_FLAG } from '../wallet/member-accounts.ts';
+import { PER_DIEM_FLAG, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
 export const PERDIEM_CARD_REF = 'perdiem_card';
 export const NOTICE_FROZEN = 'card.perdiem.frozen';
 export const NOTICE_UNFROZEN = 'card.perdiem.unfrozen';
@@ -65,6 +68,24 @@ export class PerDiemCardService {
     const port = await guard(this.d);
     const ref = await ownCard(this.d, partyId, enrolmentId);
     return view(await call(() => port.cardStatus(ref)));
+  }
+
+  async detailsToken(partyId: string, enrolmentId: string, now: Date): Promise<MemberCardDetailsToken> {
+    const port: unknown = await guard(this.d);
+    if (!isMemberCardDetailsPort(port)) throw new DomainError('FEATURE_OFF', 'Per-diem card details are not enabled');
+    const ref = await ownCard(this.d, partyId, enrolmentId);
+    const owner = await refOf(this.d.db, PERDIEM_OWNER_REF, enrolmentId, this.d.provider);
+    if (!owner) throw new DomainError('NOT_FOUND', NOT_FOUND);
+    const t = await call(async () => {
+      try {
+        return await port.detailsToken(ref, owner);
+      } catch (e) {
+        if (e instanceof MemberCardError && e.code === 'ILLEGAL_TRANSITION') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
+        throw e;
+      }
+    });
+    await this.d.audit.record({ actorId: partyId, actorRole: 'member', action: 'card.perdiem.details', subject: enrolmentId, reason: 'member asked to see their per-diem card (REQ-CRD-002)', payload: { enrolmentId } }, now);
+    return { token: t.token, expiresAt: t.expiresAt };
   }
 
   async freeze(partyId: string, enrolmentId: string, clientKey: string, now: Date): Promise<PerDiemCardView> {
