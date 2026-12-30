@@ -200,7 +200,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Optional US-nonprofit banking for \"American Friends of\" institutions (InstitutionBankingPort; first candidate Crowded)",
-    "turnOnTrigger": "Vendor contract + adapter passing the contract suite; T-2298 and T-2299 are merged and deployed, and applied where they are under infra/; in production also T-2187, T-2294, T-2295 and T-2296; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
+    "turnOnTrigger": "Vendor contract + adapter passing the contract suite; T-2298, T-2299 and T-2308 are merged and deployed, and applied where they are under infra/; in production also T-2187, T-2294, T-2295 and T-2296; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
   },
   {
     "key": "institutions.usBankingRecon",

@@ -77,7 +77,7 @@ test('the four flags go on once each, in one order, in each environment', () => 
 
 test('every step says what is seen', () => {
   const t = read(RUN_FILE);
-  for (const [env, count] of [['Staging', 11], ['Production', 9]]) {
+  for (const [env, count] of [['Staging', 13], ['Production', 10]]) {
     const list = steps(section(t, `${env}, in order`));
     assert.equal(list.length, count, env);
     list.forEach((s, i) => assert.match(s, /^\s+Seen: \S/m, `${env} step ${i + 1}`));
@@ -87,7 +87,7 @@ test('every step says what is seen', () => {
 test('in production the cards a flag rests on stand before it', () => {
   const list = steps(section(read(RUN_FILE), 'Production, in order'));
   const need = {
-    'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299'],
+    'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299', 'T-2308'],
     'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2291', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311'],
     'phase1.joinPage': ['T-2297', 'T-2300', 'T-2317'],
     'institutions.perDiemFunding': ['T-2304', 'T-2305', 'T-2320'],
@@ -102,11 +102,47 @@ test('in production the cards a flag rests on stand before it', () => {
 test('staging names what must be deployed before its first step, and checks the SQL before the first flag', () => {
   const s = section(read(RUN_FILE), 'Staging, in order');
   const intro = s.slice(0, s.indexOf('\n1. '));
-  for (const c of ['T-2279', 'T-2280', 'T-2290', 'T-2298', 'T-2299', 'T-2304', 'T-2305', 'T-2310', 'T-2320']) assert.ok(intro.includes(c), `${c} is not named`);
+  for (const c of ['T-2279', 'T-2280', 'T-2290', 'T-2298', 'T-2299', 'T-2304', 'T-2305', 'T-2308', 'T-2310', 'T-2319', 'T-2320']) assert.ok(intro.includes(c), `${c} is not named`);
   const list = steps(s);
+  assertBeforeFlag(list, 'T-2308', 'institutions.usBanking');
   assert.ok(list[stepOf(list, 'institutions.perDiemFunding')].split('Turn on `')[0].includes('T-2320'), 'the funding step does not name T-2320 before its flag');
   const sql = list.findIndex((x) => x.includes('answers 0 and 0'));
   assert.ok(sql >= 0 && sql < stepOf(list, 'institutions.usBanking'));
+});
+
+test('the step before the funding sees the money in the home account, in each environment', () => {
+  const t = read(RUN_FILE);
+  for (const env of ['Staging', 'Production']) {
+    const list = steps(section(t, `${env}, in order`));
+    const seen = list[stepOf(list, 'institutions.perDiemFunding') - 1].split('Seen: ')[1];
+    assert.match(seen, /`\/us-banking`.*balance.*at least the amount/, env);
+  }
+});
+
+test('T-2319 stands before the first step after the open that sees the card, in each environment', () => {
+  const t = read(RUN_FILE);
+  for (const env of ['Staging', 'Production']) {
+    const list = steps(section(t, `${env}, in order`));
+    const sees = list.findIndex((s) => /its card/.test(s.split('Seen: ')[1]));
+    assert.ok(sees >= 0, `${env}: no step sees the card`);
+    const before = [...list.slice(0, sees), list[sees].split('Seen: ')[0]].join('\n');
+    assert.match(before, /T-2319[^.]*(is|are) deployed/, env);
+  }
+});
+
+test('staging has one clean night of reconciliation after the funding, and production waits for staging', () => {
+  const t = read(RUN_FILE);
+  const list = steps(section(t, 'Staging, in order'));
+  const night = list[stepOf(list, 'institutions.perDiemFunding') + 1];
+  assert.match(night, /one night of `us-banking-recon`/);
+  assert.match(night.split('Seen: ')[1], /kind=recon_break&status=open` lists nothing/);
+  assert.match(section(t, 'Production, in order').split('\n1. ')[0], /every step of staging is done, the clean night after its funding included/);
+});
+
+test('the trigger text that T-2305 gives its flag names the cards of the funding step', () => {
+  const line = read('specs/tasks/T-2305.md').split('\n').find((l) => l.includes('New flag `institutions.perDiemFunding`'));
+  const trigger = line.slice(line.indexOf('Turn-on trigger:'));
+  for (const w of ['T-2304', 'T-2320']) assert.ok(trigger.includes(w), `the trigger does not name ${w}`);
 });
 
 test('the case kinds that stop the next step are kinds of the ops queue', () => {
@@ -122,7 +158,7 @@ test('the case kinds that stop the next step are kinds of the ops queue', () => 
 test('the triggers name the cards of their step and this runbook, and the flags stay off by default', () => {
   const flags = registry();
   const need = {
-    'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299', 'contract suite'],
+    'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299', 'T-2308', 'contract suite'],
     'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2291', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311', 'T-2031', 'T-2040', 'T-2044', 'T-1960', 'T-2041', 'T-2047', 'T-2048', 'T-2049'],
     'phase1.joinPage': ['T-2073 to T-2082', 'T-2092', 'T-2291', 'T-2297', 'T-2300', 'T-2317'],
   };
