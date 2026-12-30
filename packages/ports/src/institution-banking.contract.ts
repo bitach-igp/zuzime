@@ -6,7 +6,7 @@
 // - makes one payment page per key, and lists each collected payment once, across pages;
 // - finds a funder's page without making one (T-2002): by its key, else among the collection's pages that are not taken;
 // - sends one ACH per key, cancels it only while it has not been sent, and reports its status;
-// - lists the account's transactions each exactly once, across pages;
+// - lists the account's transactions each exactly once, across pages, each with the account it belongs to and whether that is the home account (T-2320);
 // - for a platform entity: makes one sub-account per key, and either gives it an account of its own (it can then be
 //   moved to by book transfer, once per key, never overdrawing) or says it shares the pooled account (nothing is
 //   booked at the bank); an institution's own entity has no sub-accounts;
@@ -27,6 +27,11 @@ export interface InstitutionBankingContractOptions<P extends InstitutionBankingP
   fund(port: P, entityRef: string, minor: bigint): Promise<void>;
   /** Posts `count` transactions on the entity's account. */
   post(port: P, entityRef: string, count: number): Promise<void>;
+  /**
+   * With money on the home account: a book move of 2 500 from it to a per-diem account of the entity, a card purchase of 700 on that account, and a debit of
+   * 900 whose row names no account. Answers the per-diem account's ref as the provider's per-diem binding stores it.
+   */
+  spread(port: P, entityRef: string): Promise<{ accountRef: string }>;
   /** A funder pays a payment page; answers the provider's signed webhook for it. */
   pay(port: P, intentRef: string): Promise<{ headers: Record<string, string>; rawBody: string }>;
   /** A pending ACH moves on one step (pending → sent). */
@@ -174,6 +179,22 @@ export function institutionBankingContract<P extends InstitutionBankingPort>(nam
       }
       expect(refs).toHaveLength(5);
       expect(new Set(refs).size).toBe(5);
+    });
+
+    it('each row names its account, a card purchase and both rows of a book move included; only the home account is marked; a row that names none says none (T-2320)', async () => {
+      const port = make();
+      const entityRef = await approved(port);
+      await opts.fund(port, entityRef, 10_000n);
+      const { accountRef } = await opts.spread(port, entityRef);
+      const rows: string[] = [];
+      const homes = new Set<string>();
+      for await (const t of port.transactions({ entityRef, from: SINCE, to: UNTIL })) {
+        if (t.account?.home) homes.add(t.account.ref);
+        rows.push(`${t.kind} ${t.amount.minor} ${t.account === undefined ? 'none' : t.account.home ? 'home' : t.account.ref}`);
+      }
+      expect(rows.sort()).toEqual(['credit 10000 home', `credit 2500 ${accountRef}`, 'debit 2500 home', `debit 700 ${accountRef}`, 'debit 900 none'].sort());
+      expect(homes.size).toBe(1);
+      expect(homes.has(accountRef)).toBe(false);
     });
 
     it.skipIf(opts.holder !== 'institution')('gives an institution\'s own entity no sub-accounts', async () => {

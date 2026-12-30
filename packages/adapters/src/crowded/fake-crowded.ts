@@ -109,9 +109,9 @@ export const FAKE_ACH_FEE = 25n;
 /** The summary the fee row carries: it names the fee's kind (as the sandbox's `finance.transaction.created` does), never an amount. */
 const ACH_FEE_TITLE = 'originatedACH fee';
 /** The `type` a listed row carries on the chapter feed: it comes from the row, never inferred from its counterparty. */
-type RowType = 'bookTransaction' | 'achTransaction' | 'feeTransaction';
+type RowType = 'bookTransaction' | 'achTransaction' | 'feeTransaction' | 'purchaseTransaction';
 /** One stored ledger row (what both transaction feeds list). */
-type LedgerRow = { id: string; chapterId: string; accountId: string; type: RowType; accountFeedType?: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string };
+type LedgerRow = { id: string; chapterId: string; accountId: string; type: RowType; accountFeedType?: RowType; direction: 'Credit' | 'Debit'; amount: bigint; title: string; at: Date; collectPaymentId?: string; counterpartyId?: string; paymentId?: string; cardId?: string; unnamed?: true };
 /** The `title` of a booked move's two rows: the bank's own label, equal in both rows and not our text (T-1672). A made-up word; the sandbox's value is not recorded. */
 const BOOK_ROW_TITLE = 'Book payment';
 /**
@@ -127,7 +127,7 @@ const BOOK_ROW_TITLE = 'Book payment';
 function listRow(t: LedgerRow, type: RowType, opts: { accountFeed?: boolean } = {}): Record<string, unknown> {
   return {
     id: t.paymentId ?? t.id,
-    accountId: t.accountId,
+    ...(t.unnamed ? {} : { accountId: t.accountId }),
     type,
     direction: t.direction,
     amount: wire(t.amount),
@@ -136,6 +136,7 @@ function listRow(t: LedgerRow, type: RowType, opts: { accountFeed?: boolean } = 
     createdAt: t.at.toISOString(),
     transactionTags: [],
     ...(t.collectPaymentId ? { collectPaymentId: t.collectPaymentId } : {}),
+    ...(t.cardId ? { cardId: t.cardId } : {}),
     ...(opts.accountFeed && t.paymentId ? { transactionId: t.paymentId } : {}),
     ...(t.counterpartyId ? { counterparty: { accountId: t.counterpartyId } } : {}),
   };
@@ -592,6 +593,18 @@ export class FakeCrowded {
   }
   debitWallet(id: number, minor: bigint, title = 'Debit'): void {
     this.postWallet(this.wallet(id), 'Debit', minor, title);
+  }
+  /** A card purchase on an account: the row the docs give it, `accountId` and `cardId` both on it (T-2320; its keys are documented, not observed on the sandbox). */
+  purchase(id: number, minor: bigint, merchant = 'Merchant Example'): void {
+    const w = this.wallet(id);
+    w.balance -= minor;
+    this.ledger.push({ id: this.id('tx'), chapterId: w.chapterId, accountId: String(w.id), type: 'purchaseTransaction', accountFeedType: 'purchaseTransaction', direction: 'Debit', amount: minor, title: merchant, at: this.now(), cardId: this.id('card') });
+  }
+  /** A debit of the checking account whose list row has no `accountId`: made up, for a reader that must not guess the account (T-2320). */
+  debitUnnamed(chapterId: string, minor: bigint, title = 'Unattributed'): void {
+    const a = this.accountOf(chapterId);
+    a.balance -= minor;
+    this.ledger.push({ id: this.id('tx'), chapterId, accountId: a.id, type: 'achTransaction', direction: 'Debit', amount: minor, title, at: this.now(), unnamed: true });
   }
   holdWallet(id: number, minor: bigint): void {
     this.wallet(id).hold = minor;
