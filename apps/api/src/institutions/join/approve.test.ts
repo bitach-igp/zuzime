@@ -60,7 +60,7 @@ const build = (o: { on?: boolean; appEnv?: 'staging' | 'prod'; enrolments?: stri
     flags: new StaticFlags(undefined, { 'phase1.joinPage': o.on ?? true, 'wallet.perDiem': true, 'institutions.usBanking': true }),
     memberAccountOwners: { read: async (partyId) => owners.get(partyId) },
     ...(o.platform ? { usBankingPlatformEntityRef: o.platform } : {}),
-    ...(o.enrolments ? { perDiemTest: { enrolments: o.enrolments, crowdedBinding: 'sandbox' as const } } : {}),
+    perDiem: { crowdedBinding: 'sandbox', ...(o.enrolments ? { enrolments: o.enrolments } : {}) },
   });
 
 async function institution(): Promise<string> {
@@ -89,12 +89,12 @@ async function opened(at = NOW, institutionId = inst): Promise<Request & { token
   const { request } = await store.create(real, { institutionId, memberName: 'Dana E', createdBy: uuidv7(NOW), idempotencyKey: `t2078-${uuidv7()}`, token }, at);
   return { id: request.id, memberId: request.memberId, phone: nextPhone(), token };
 }
-async function submitted(o: { at?: Date; phone?: string; institutionId?: string } = {}): Promise<Request> {
+async function submitted(o: { at?: Date; phone?: string; institutionId?: string; dateOfBirth?: string } = {}): Promise<Request> {
   const at = o.at ?? NOW;
   const { token, ...r } = await opened(at, o.institutionId);
   const [phone, session] = [o.phone ?? r.phone, secret()];
   expect(await store.confirmPhone(real, token, { phone, session }, at)).toBe(true);
-  expect(await store.submit(real, token, session, DETAILS, at)).toBe(true);
+  expect(await store.submit(real, token, session, { ...DETAILS, ...(o.dateOfBirth ? { dateOfBirth: o.dateOfBirth } : {}) }, at)).toBe(true);
   return { ...r, phone };
 }
 
@@ -372,28 +372,46 @@ describe('what an approval refuses (TST-INS-031)', () => {
   });
 });
 
-describe('from the approval to the per-diem account (TST-INS-031)', () => {
-  it('openMemberPerDiem refuses an enrolment that is not named, opens for the named adult, and a replay makes no second account', async () => {
-    const platform = build();
+describe('from the approval to the per-diem account (TST-INS-031, TST-WAL-002)', () => {
+  const open = (r: Request, on: App) => call('openMemberPerDiem', { id: inst, memberId: r.memberId }, admin, { on });
+  const opens = () => bankCalls.filter((c) => c === 'openAccount').length;
+  let platform: App;
+  beforeEach(async () => {
+    platform = build();
     await decideKyb(real, inst, 'approved');
     await platform.services.usBanking.link(inst, uuidv7(NOW), { holder: 'institution', usEntity: { legalName: 'ent_ok Friends of Example', ein: '12-3456789' } }, `t2078-link-${uuidv7()}`, '198.51.100.4', NOW);
     const ref = (await platform.services.usBanking.account(inst))!.ref!;
     await platform.services.usBanking.onProviderApplication(ref, host.simulators['institution-banking'].decide(ref), NOW);
-
-    const r = await submitted();
+  });
+  /** A submitted request that staff approve; the details are read as the open will read them. */
+  async function approved(dateOfBirth?: string): Promise<Request> {
+    const r = await submitted(dateOfBirth ? { dateOfBirth } : {});
     expect((await approve(r)).status).toBe(200);
     expect(bankCalls).toEqual([]);
     const party = (await member(r.memberId)).member_party_id!;
     owners.set(party, await app.services.fundingDetails.read(party));
-    expect(owners.get(party)).toEqual({ owner: { firstName: DETAILS.firstName, lastName: DETAILS.lastName, email: DETAILS.email, mobile: r.phone, dateOfBirth: DETAILS.dateOfBirth } });
+    expect(owners.get(party)).toEqual({ owner: { firstName: DETAILS.firstName, lastName: DETAILS.lastName, email: DETAILS.email, mobile: r.phone, dateOfBirth: dateOfBirth ?? DETAILS.dateOfBirth } });
+    return r;
+  }
 
-    const open = (on: App) => call('openMemberPerDiem', { id: inst, memberId: r.memberId }, admin, { on });
-    const opens = () => bankCalls.filter((c) => c === 'openAccount').length;
-    expect(await open(build({ enrolments: [uuidv7(NOW)] }))).toMatchObject({ status: 422, body: { eligibilityRequired: true } });
+  it('an adult opens, and a replay makes no second account (T-2290)', async () => {
+    const r = await approved();
+    expect(await open(r, platform)).toMatchObject({ status: 200, body: { enrolmentId: r.memberId, status: 'open', created: true } });
+    expect(await open(r, platform)).toMatchObject({ status: 200, body: { enrolmentId: r.memberId, status: 'open', created: false } });
+    expect(opens()).toBe(1);
+  });
+
+  it('a holder of 16 is approved to the roster, and the open is refused with no bank call (T-2290)', async () => {
+    const r = await approved('2010-12-28');
+    expect(await open(r, platform)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', eligibilityRequired: true, reason: 'guardian_consent_required' } });
     expect(opens()).toBe(0);
-    const named = build({ enrolments: [r.memberId] });
-    expect(await open(named)).toMatchObject({ status: 200, body: { enrolmentId: r.memberId, status: 'open', created: true } });
-    expect(await open(named)).toMatchObject({ status: 200, body: { enrolmentId: r.memberId, status: 'open', created: false } });
+  });
+
+  it('while enrolments are named, an adult who is not is refused and one who is opens', async () => {
+    const r = await approved();
+    expect(await open(r, build({ enrolments: [uuidv7(NOW)] }))).toMatchObject({ status: 422, body: { eligibilityRequired: true } });
+    expect(opens()).toBe(0);
+    expect(await open(r, build({ enrolments: [r.memberId] }))).toMatchObject({ status: 200, body: { status: 'open', created: true } });
     expect(opens()).toBe(1);
   });
 });

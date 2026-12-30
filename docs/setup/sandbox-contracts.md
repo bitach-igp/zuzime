@@ -231,18 +231,20 @@ the unit tests with an injected `fetch` assert the body.
 
 ## Per-diem test enrolments (T-1902)
 
-In staging a per-diem can be opened for enrolments named in configuration; production has no such setting. A person names adult test
-members only.
+A per-diem opens for a holder of 18 or older, and for one of 14 to 17 whose guardian's consent is recorded (T-2290,
+`apps/api/src/wallet/per-diem-eligibility.ts`). The environment has to agree with the bank binding: `APP_ENV=prod` with `CROWDED_BINDING=live`,
+any other with `sandbox`. In staging, while enrolments are named in configuration, only those are opened, by the same rule; production has no
+such setting. A person names adult test members only.
 
 1. Take the enrolment id of each test member from the institution's roster (`GET /v1/institutions/{id}/members`): at most 20.
 2. Each of those members stores funding details with a `dateOfBirth` showing 18 or over (`PATCH /v1/me/funding-details`). Without one the
-   open is refused. The date is what the member typed; it does not replace choosing adults.
+   open is refused. It is set once: another date is refused. The date is what the member typed; it does not replace choosing adults.
 3. Add `perdiem_test_enrolments = ["<enrolment id>"]` to staging's tfvars (`docs/setup/deploy.md` says where they are kept) and deploy. The
    API and worker receive `PERDIEM_TEST_ENROLMENTS`, a comma list of lower-case ids.
 4. Every other condition stays: `wallet.perDiem` on, the member verified or active and not closed, the institution banking under its own
    entity, and the finance staff member's step-up (`POST /v1/institutions/{id}/members/{memberId}/per-diem`).
 
-To stop, remove the variable and deploy: new opens are refused. Accounts already opened stay as they are.
+Without the variable the rule applies to every enrolment. To open none, turn `wallet.perDiem` off. Accounts already opened stay as they are.
 
 ## An existing sandbox account as one institution's US account (T-2257)
 
