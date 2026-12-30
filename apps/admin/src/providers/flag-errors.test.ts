@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { flagErrorWords } from './flag-errors.ts';
+import { gatesFor } from '@zuz/domain';
+import { flagErrorWords, gateWords, missingGateWords } from './flag-errors.ts';
 
 const ADMIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const source = (rel: string) => fs.readFileSync(path.join(ADMIN, rel), 'utf8');
@@ -22,6 +23,22 @@ describe('flagErrorWords', () => {
 
   it('(a) gives nothing for the step-up code, empty, missing or free text', () => {
     for (const v of ['STEP_UP_REQUIRED', '', undefined, 'Call 555 0100 to restore access', 'gates_incomplete', 'constructor', '__proto__', 'toString']) expect(flagErrorWords(v), String(v)).toBeUndefined();
+  });
+});
+
+describe('the words of the checklist (T-2296)', () => {
+  it('every gate says what it means and what to record; an id that is no gate has no words', () => {
+    for (const g of gatesFor('wallet.enabled')) {
+      expect(gateWords(g.id)?.means, g.id).toMatch(/\w.*\.$/);
+      expect(gateWords(g.id)?.record, g.id).toMatch(/\w.*\.$/);
+    }
+    for (const id of ['nope', '', 'constructor', '__proto__']) expect(gateWords(id), id).toBeUndefined();
+  });
+
+  it('a refusal names its gates by their labels, in the order of the checklist, and never prints an id it does not know', () => {
+    const label = (id: string) => gatesFor('wallet.enabled').find((g) => g.id === id)!.label;
+    expect(missingGateWords('wallet.enabled', ['pentest', 'tests', '<b>x</b>'])).toBe(`Not signed off yet: ${label('tests')}; ${label('pentest')}`);
+    for (const none of [[], ['<b>x</b>'], ['pentest']]) expect(missingGateWords('esim.airalo', none)).toBe(flagErrorWords('GATES_INCOMPLETE'));
   });
 });
 
