@@ -64,7 +64,7 @@ On Windows PowerShell, set `$env:EXPO_PUBLIC_API_URL` and `$env:EXPO_PUBLIC_APP_
 
 ## Native session store (T-1250)
 
-On iOS and Android the token pair and the install id live in the platform secure store (`expo-secure-store`, pinned 58.0.3), through
+On iOS and Android the token pair and the install id live in the platform secure store (`expo-secure-store`, pinned 58.0.4), through
 `src/secure-session.ts` behind the same `Session` and `InstallIdStore` seams the web build uses.
 
 - `src/native-bindings.native.ts` is the only file that imports a native module. Metro picks it on iOS and Android; Vitest and the web
@@ -98,7 +98,7 @@ Android Credential Manager. It imports only types from the library; `native-bind
 
 ## Native push token (T-1255)
 
-`src/native-push.ts` is the phone's `PushSource` over `expo-notifications` 58.1.9 (pinned exactly) and `expo-constants`. It imports only types
+`src/native-push.ts` is the phone's `PushSource` over `expo-notifications` 58.1.11 (pinned exactly) and `expo-constants`. It imports only types
 from them and takes each module as an argument; `native-bindings.native.ts` is the one file that imports the code (`push` in `NativeBindings`).
 `src/push.ts` is the seam: `PushRegistrar` (`register(pushToken)`, `remove(accessToken)`) and `withPush(session, registrar, push)`, which
 `createRootDeps` wraps around the session on a phone only (web has no push), so every sign-in and sign-out goes through it.
@@ -134,7 +134,7 @@ the code (`device` in `NativeBindings`), and `createRootDeps` uses it instead of
 
 ## Scanning a pay code (T-1922)
 
-`src/scanner.ts` (`createScanner`) is the phone's `device.camera` over `expo-camera` 58.0.14 (pinned exactly); `components/ScannerSheet.tsx`
+`src/scanner.ts` (`createScanner`) is the phone's `device.camera` over `expo-camera` 58.0.15 (pinned exactly); `components/ScannerSheet.tsx`
 is its full-screen sheet, mounted by the root layout for a signed-in member. `native-bindings.native.ts` is the one file that imports the
 module, so the web build has neither the module nor the sheet.
 

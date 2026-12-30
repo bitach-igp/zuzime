@@ -26,6 +26,7 @@ are **not** in a build made from this card; a build from here cannot sign in wit
 | Product and display name | `Zuz` | `apps/mobile/app.json` `expo.name` |
 | iOS bundle identifier | `com.zuzime.app` | `expo.ios.bundleIdentifier`; `apps/web/src/app-ids.ts` `iosBundleId` |
 | Android package | `com.zuzime.app` | `expo.android.package`; `apps/web/src/app-ids.ts` `androidPackage` |
+| Minimum Android version | Android 9 (API 28), which passkeys need | `android.minSdkVersion` of the `expo-build-properties` plugin in `apps/mobile/app.json` (a test checks) |
 | URL scheme | `zuz` | `expo.scheme` (the pre-rename scheme is gone; no alias is kept) |
 | Launch domain | `zuzime.com` | associated domains below |
 | API (production) | `https://api.zuzime.com` | `eas.json` `production`, enforced by `src/config.ts` |
@@ -366,7 +367,7 @@ safety form to match it: check both against the table above before that build is
 "Continue with Apple" and "Continue with Google" open the phone's own sign-in browser. Two native modules serve it, both pinned exactly
 and loaded only by `apps/mobile/src/native-bindings.native.ts`:
 
-- `expo-web-browser` 58.0.8 opens `ASWebAuthenticationSession` on iOS and a custom tab on Android, and answers the address it ends on.
+- `expo-web-browser` 58.1.0 opens `ASWebAuthenticationSession` on iOS and a custom tab on Android, and answers the address it ends on.
 - `expo-crypto` 58.0.9 gives the 32 random bytes of the verifier and its SHA-256.
 
 Neither has a permission, a permission string or a privacy manifest of its own, and neither needs an entry under `plugins` in `app.json`.
