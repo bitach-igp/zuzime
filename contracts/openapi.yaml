@@ -4488,7 +4488,9 @@ paths:
         the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`,
         `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or
         `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on
-        the ledger rail answers 404 FEATURE_OFF.
+        the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has
+        paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with
+        `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }

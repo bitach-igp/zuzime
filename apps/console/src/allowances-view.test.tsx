@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // TST-INS-003 and TST-INS-004 at the screen (T-2211): the keyboard stays with the stop question and returns to the button that asked;
 // a run whose answer never comes leaves the page usable and says so; a waiting run of a stopped schedule is not offered for approval.
+// T-2321: a one-time schedule that has run is not offered again, on its page or on the list.
 // The buttons are driven with the real server actions over a stubbed `fetch`.
 // T-2223: a new schedule with no answer keeps its key and frees its button; a run that is still paying says so.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -17,10 +18,14 @@ vi.mock('next/navigation', () => ({
   redirect: (to: string) => {
     throw new Error(`redirect ${to}`);
   },
+  notFound: () => {
+    throw new Error('not found');
+  },
 }));
 vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: vi.fn(async () => true) }));
 
 import { NewSchedule } from '../app/allowances/Allowances.tsx';
+import SchedulePage from '../app/allowances/[scheduleId]/page.tsx';
 import AllowancesPage from '../app/allowances/page.tsx';
 import { ApproveButton, RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
@@ -40,6 +45,9 @@ type Reply = { status: number; body: unknown } | 'silent';
 let reply: Reply = 'silent';
 let previewReply: Reply = { status: 200, body: preview };
 let keys: (string | null)[] = [];
+/** The two lists the pages read. */
+const weekly = { id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 1 } };
+let lists: { schedules: unknown[]; runs: unknown[] } = { schedules: [], runs: [] };
 const click = (id: string) =>
   act(async () => {
     fireEvent.click(screen.getByTestId(id));
@@ -49,6 +57,7 @@ beforeEach(() => {
   reply = 'silent';
   previewReply = { status: 200, body: preview };
   keys = [];
+  lists = { schedules: [weekly], runs: [waiting(SCHEDULE), waiting(STOPPED)] };
   state.refresh.mockReset();
   state.push.mockReset();
   state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
@@ -58,8 +67,8 @@ beforeEach(() => {
     const json = (status: number, body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status }));
     const answer = (r: Reply) => (r === 'silent' ? new Promise<Response>(() => {}) : json(r.status, r.body));
     if (String(init?.body).includes('"dryRun":true')) return answer(previewReply);
-    if (init?.method === 'GET' && String(url).endsWith('/allowance-schedules')) return json(200, { items: [{ id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 1 } }] });
-    if (init?.method === 'GET') return json(200, { items: [waiting(SCHEDULE), waiting(STOPPED)] });
+    if (init?.method === 'GET' && String(url).endsWith('/allowance-schedules')) return json(200, { items: lists.schedules });
+    if (init?.method === 'GET') return json(200, { items: lists.runs });
     keys.push(new Headers(init?.headers).get('idempotency-key'));
     return answer(reply);
   });
@@ -341,5 +350,74 @@ describe('the words of a run that is still paying (T-2223, REQ-INS-004, TST-INS-
       expect(COPY.en[key]).toMatch(/still paying.*run history/);
       expect(COPY.he[key]).toMatch(/עדיין משלמת.*היסטוריית ההרצות/);
     }
+  });
+});
+
+describe('a one-time schedule that has run (T-2321, REQ-INS-003, TST-INS-003)', () => {
+  const once = (nextDate?: string) => ({ ...weekly, name: 'One time', cadence: 'once', ...(nextDate ? { nextDate } : {}) });
+  const ran = (over: object = {}) => ({ ...waiting(SCHEDULE), status: 'completed', paid: 1, ...over });
+  const parse = (html: string) => new DOMParser().parseFromString(html, 'text/html');
+  const schedulePage = async () => parse(renderToStaticMarkup(await SchedulePage({ params: Promise.resolve({ scheduleId: SCHEDULE }) })));
+  const listPage = async () => parse(renderToStaticMarkup(await AllowancesPage()));
+  const has = (doc: Document, id: string) => doc.querySelector(`[data-testid="${id}"]`) !== null;
+
+  it.each([
+    ['paid', [ran()]],
+    ['paid some', [ran({ status: 'failed', paid: 1, failed: 1 })]],
+    ['is still paying', [ran({ status: 'running', paid: 0 })]],
+    ['has a payment at the bank', [ran({ status: 'running', paid: 0, pending: 1 })]],
+    ['is older than the history the API gives', []],
+  ])('whose run %s: its page offers no date, no preview and no run, says why, and still stops it; the list says so too', async (_name, runs) => {
+    lists = { schedules: [once()], runs };
+    const page = await schedulePage();
+    expect([has(page, 'run-date'), has(page, 'run-preview'), has(page, 'run-go')]).toEqual([false, false, false]);
+    expect(page.querySelector('[data-testid="run-once"]')?.textContent).toBe(COPY.en['allowances.run.once']);
+    expect(has(page, 'schedule-stop')).toBe(true);
+    const list = await listPage();
+    expect(list.querySelector(`[data-testid="schedule-${SCHEDULE}"] a`)?.textContent).toBe(COPY.en['allowances.open.once']);
+  });
+
+  it.each([
+    ['has no run', once('2026-11-21'), []],
+    ['has a run that paid nobody', once(), [ran({ status: 'failed', paid: 0, failed: 1 })]],
+    ['waits for a second approver', once(), [waiting(SCHEDULE)]],
+    ['is weekly and has paid', weekly, [ran()]],
+  ])('one that %s is offered as before', async (_name, schedule, runs) => {
+    lists = { schedules: [schedule], runs };
+    const page = await schedulePage();
+    expect([has(page, 'run-date'), has(page, 'run-preview'), has(page, 'run-once')]).toEqual([true, true, false]);
+    expect((await listPage()).querySelector(`[data-testid="schedule-${SCHEDULE}"] a`)?.textContent).toBe(COPY.en['allowances.open']);
+  });
+
+  it('another date of it that waits for a second approver is not offered for approval, and says why', async () => {
+    const other = { ...waiting(SCHEDULE), workflowId: `allowance:${SCHEDULE}:2026-11-22`, runDate: '2026-11-22' };
+    lists = { schedules: [once()], runs: [other, ran()] };
+    const doc = await listPage();
+    expect(has(doc, `approve-${SCHEDULE}-2026-11-22`)).toBe(false);
+    expect(doc.querySelector(`[data-testid="run-${SCHEDULE}-2026-11-22"] [data-testid="run-once"]`)?.textContent).toBe(COPY.en['allowances.run.once.waiting']);
+  });
+
+  it('the outcome of the run just made stays on the page when the page learns that it has run', async () => {
+    reply = { status: 200, body: { workflowId: preview.workflowId, status: 'completed', memberCount: 1, total: ils('20000'), failures: 0 } };
+    const props = { scheduleId: SCHEDULE, defaultDate: DATE, locale: 'en' as const, canRun: true };
+    const view = render(<RunPanel {...props} runs={[]} />);
+    await click('run-preview');
+    await click('run-go');
+    view.rerender(<RunPanel {...props} runs={[ran() as never]} spent />);
+    expect(screen.getByTestId('run-done')).toBeTruthy();
+    expect([screen.queryByTestId('run-date'), screen.queryByTestId('run-preview'), screen.queryByTestId('run-go')]).toEqual([null, null, null]);
+  });
+
+  it('a refused second date is not said to be paid or unpaid, and points to the run history', async () => {
+    reply = { status: 409, body: { type: 't', title: 't', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'schedule_already_ran' } };
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale="en" canRun runs={[]} />);
+    await click('run-preview');
+    await click('run-go');
+    expect(screen.getByTestId('run-unknown').textContent).toBe(COPY.en['allowances.run.unknown']);
+  });
+
+  it('the words say that it runs one time and that a new schedule pays again, in both languages', () => {
+    expect(COPY.en['allowances.run.once']).toMatch(/one time.*new schedule/);
+    expect(COPY.he['allowances.run.once']).toMatch(/פעם אחת.*תוכנית חדשה/);
   });
 });

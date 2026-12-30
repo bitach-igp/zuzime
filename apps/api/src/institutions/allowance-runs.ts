@@ -2,7 +2,8 @@
 // preview a schedule's run for a date, or run it. The run is the allowance workflow (one per schedule and
 // date, workflow id allowance:{schedule}:{date}); over ₪5,000 it waits until a second finance member asks
 // for the same run. Every payment is an allowance transfer, so the monitoring job and the member's history
-// see it, and a rerun pays nobody twice. Every operation here is behind `institutions.money`, or, for an institution on the per-diem
+// see it, and a rerun pays nobody twice. A `once` schedule pays on one date: while a run of it has paid or is in flight, another date is refused,
+// its preview too (T-2321). Every operation here is behind `institutions.money`, or, for an institution on the per-diem
 // rail, `institutions.perDiemFunding` (T-2305), under which no run starts on the ledger. A run, and its
 // preview, the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS (T-0616).
 // GET /institutions/{id}/allowance-schedules and /allowance-runs (T-0609) are what I07 reads: the active
@@ -28,7 +29,7 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { endOpenPayments, INSTITUTIONS_MONEY_FLAG, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
 import { preview, run } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
 
@@ -326,6 +327,9 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         await requireStepUp(d.stepUp, req);
         assertNotRestricted(p, 'payout', req.now);
       }
+
+      // Before the preview's row and any approval; `startRun` asks again under the schedule's lock, and decides. A stopped schedule keeps its own answer.
+      if (schedule.active && (await ranOnAnotherDate(d.db, b.scheduleId, b.date))) throw alreadyRan();
 
       const activities = d.activities.forRun(b.scheduleId, b.date, perDiemOnly);
       const planned = await preview(activities, b.scheduleId, b.date);

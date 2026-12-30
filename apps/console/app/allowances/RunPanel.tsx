@@ -49,7 +49,8 @@ function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
   }
 }
 
-export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { scheduleId: string; defaultDate: string; locale: Locale; canRun: boolean; runs: readonly RunSummary[] }) {
+/** `spent`: a one-time schedule that has had its run (T-2321). No date, preview or run is offered; the outcome of a run just made stays. */
+export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent = false }: { scheduleId: string; defaultDate: string; locale: Locale; canRun: boolean; runs: readonly RunSummary[]; spent?: boolean }) {
   const deps = useDeps();
   const router = useRouter();
   const [date, setDate] = useState(defaultDate);
@@ -77,14 +78,16 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
 
   return (
     <div className="card">
-      <div className="row">
-        <label>
-          {t('allowances.date', locale)}{' '}
-          <input type="date" value={date} onChange={(e) => { setDate(e.target.value); setPreview(undefined); setOutcome(undefined); }} data-testid="run-date" />
-        </label>
-        <button type="button" disabled={busy} onClick={() => void doPreview()} data-testid="run-preview">{t('allowances.preview', locale)}</button>
-      </div>
-      {already ? <p className="muted" data-testid="run-earlier">{already.requestedByMe && already.status === 'awaiting_second_approval' ? t('allowances.run.mine', locale) : t('allowances.run.earlier', locale, { date: already.runDate })}</p> : null}
+      {spent ? <p data-testid="run-once">{t('allowances.run.once', locale)}</p> : (
+        <div className="row">
+          <label>
+            {t('allowances.date', locale)}{' '}
+            <input type="date" value={date} onChange={(e) => { setDate(e.target.value); setPreview(undefined); setOutcome(undefined); }} data-testid="run-date" />
+          </label>
+          <button type="button" disabled={busy} onClick={() => void doPreview()} data-testid="run-preview">{t('allowances.preview', locale)}</button>
+        </div>
+      )}
+      {already && !spent ? <p className="muted" data-testid="run-earlier">{already.requestedByMe && already.status === 'awaiting_second_approval' ? t('allowances.run.mine', locale) : t('allowances.run.earlier', locale, { date: already.runDate })}</p> : null}
       {preview?.kind === 'preview' ? (
         <>
           <div className="stats" data-testid="preview-stats">
@@ -111,7 +114,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
             </table>
           ) : <p className="muted">{t(paidKey('allowances.preview.empty', preview.run.rail), locale)}</p>}
           <p data-testid="preview-total"><strong>{t(paidKey('allowances.preview.total', preview.run.rail), locale, { count: preview.run.memberCount, total: fmt(preview.run.total, locale) })}</strong></p>
-          {canRun && !already && preview.run.memberCount > 0 && !outcome && !unconfirmed.has(date) ? (
+          {canRun && !already && !spent && preview.run.memberCount > 0 && !outcome && !unconfirmed.has(date) ? (
             <button className="primary" type="button" disabled={busy} onClick={() => void doRun()} data-testid="run-go">{t('allowances.run', locale)}</button>
           ) : null}
         </>
