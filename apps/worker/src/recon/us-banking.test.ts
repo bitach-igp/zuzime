@@ -29,8 +29,8 @@ const port = () => host.registry.resolve<InstitutionBankingPort>('institution-ba
 const cases = async () => (await db.query<{ reason: string; ref: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref from ops.case where kind = 'recon_break' order by payload->>'reason', payload->>'externalId'`)).rows;
 const intentOf = async (i: number) => (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [items[i]])).rows[0]!.external_id;
 // `on`: true is `institutions.usBanking` alone (as before), false is none, or the flag keys that are on (T-1520).
-const job = (on: boolean | readonly string[] = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined, markets: readonly Market[] = ['US', 'IL']) =>
-  new UsBankingRecon(db, new StaticFlags(undefined, Object.fromEntries((on === true ? ['institutions.usBanking'] : on === false ? [] : on).map((k) => [k, true]))), app.services.usCollections, port, 'IL', () => markets, clock, sleep);
+const job = (on: boolean | readonly string[] = true, clock = () => RUN, sleep: (ms: number) => Promise<void> = async () => undefined, markets: readonly Market[] = ['US', 'IL'], covers: readonly Market[] = ['IL']) =>
+  new UsBankingRecon(db, new StaticFlags(undefined, Object.fromEntries((on === true ? ['institutions.usBanking'] : on === false ? [] : on).map((k) => [k, true]))), app.services.usCollections, port, 'IL', covers, () => markets, clock, sleep);
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -384,5 +384,38 @@ describe('R7: the recon-only flag (T-1520, TST-INS-026)', () => {
       read.mockRestore();
     }
     expect(await dayCases()).toEqual([{ reason: 'payment_without_page', ref: 'r7pay0001' }]);
+  });
+});
+
+// T-2298: a worker told both markets reads the US institutions too, each through its own market's port, in one run.
+describe('the institutions of each market the worker is told to cover (T-2298, TST-INS-026)', () => {
+  const RUN3 = new Date('2026-11-25T03:30:00Z'); // reconciles 2026-11-24
+  const stray: CollectedPayment = { paymentRef: 'r8pay0001', intentRef: 'chr8:colr8:intr8', collectionRef: 'chr8:colr8', amount: money(1_100n, 'USD'), status: 'paid', paidAt: new Date('2026-11-24T09:00:00Z') } as CollectedPayment;
+  const dayCases = async () => (await db.query<{ reason: string; ref: string; inst: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref, payload->>'institutionId' as inst from ops.case where kind = 'recon_break' and payload->>'day' = '2026-11-24'`)).rows;
+  const run = async (covers: readonly Market[]) => {
+    const asked: Market[] = [];
+    const byMarket = (m: Market) => (asked.push(m), host.registry.resolve<InstitutionBankingPort>('institution-banking', m));
+    const flags = new StaticFlags(undefined, { 'institutions.usBankingRecon': true });
+    return { report: await new UsBankingRecon(db, flags, app.services.usCollections, byMarket, 'IL', covers, () => ['US', 'IL'], () => RUN3, async () => undefined).run(RUN3), asked };
+  };
+
+  it('with IL alone a US institution is not read; with IL and US one run reads it once and opens one case for its break', async () => {
+    await db.query(`update org.institution set market = 'US' where id = $1`, [INST]);
+    const read = vi.spyOn(port(), 'collectPayments').mockImplementation(async function* () {
+      yield stray;
+    });
+    try {
+      expect(await run(['IL'])).toMatchObject({ report: { institutions: 0, breaks: 0 }, asked: [] });
+      expect(read).not.toHaveBeenCalled();
+      expect(await run(['IL', 'US'])).toMatchObject({ report: { institutions: 1, breaks: 1 }, asked: ['US'] });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(await dayCases()).toEqual([{ reason: 'payment_without_page', ref: 'r8pay0001', inst: INST }]);
+      // The next run the same day finds the case it opened.
+      expect(await run(['IL', 'US'])).toMatchObject({ report: { institutions: 1, breaks: 0 } });
+      expect(await dayCases()).toHaveLength(1);
+    } finally {
+      read.mockRestore();
+      await db.query(`update org.institution set market = 'IL' where id = $1`, [INST]);
+    }
   });
 });

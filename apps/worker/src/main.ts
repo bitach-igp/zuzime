@@ -70,13 +70,14 @@ export async function main(env: Record<string, string | undefined>, opts: Worker
     const { registry, providers } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
     const clock = opts.clock ?? (() => new Date());
     // T-0043: prod may leave a port on its simulator only while every flag it gates is off (registry default and store).
-    await assertProdSimulatorsSafe(config.APP_ENV, registry, config.MARKET, bootFlags);
+    // T-2298: for each market whose institutions the jobs cover, MARKET among them.
+    for (const market of config.INSTITUTION_MARKETS) await assertProdSimulatorsSafe(config.APP_ENV, registry, market, bootFlags);
     const app = createApp({
       refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV, db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, webOrigins: { memberApp: config.MEMBER_APP_URL, console: config.CONSOLE_WEB_ORIGIN }, identity: new PostgresIdentityRepository(db, pii), pii, clock, ...(sso.orgIdp ? { orgIdp: withSsoAddresses(sso.orgIdp, config.CONSOLE_WEB_ORIGIN) } : {}), crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
       // T-1426: the replay job finds a binding only where the API has one, so a delivery-events event that failed once (a subscription GET) is retried here. The ARNs only: the worker serves no HTTP.
       ...(config.SES_EVENTS_TOPIC_ARN ? { sesEvents: { topicArn: config.SES_EVENTS_TOPIC_ARN } } : {}),
       ...(config.EUM_EVENTS_TOPIC_ARN ? { eumSmsEvents: { topicArn: config.EUM_EVENTS_TOPIC_ARN } } : {}) });
-    const jobs = (opts.buildJobs ?? defaultJobs)({ app, db, registry, market: config.MARKET, clock, runs: pgRunLog(db), catalogue, staffAlertEmail: config.STAFF_ALERT_EMAIL });
+    const jobs = (opts.buildJobs ?? defaultJobs)({ app, db, registry, market: config.MARKET, institutionMarkets: config.INSTITUTION_MARKETS, clock, runs: pgRunLog(db), catalogue, staffAlertEmail: config.STAFF_ALERT_EMAIL });
     const scheduler = new Scheduler(jobs, advisoryLock(locks, config.MARKET), emit);
     scheduler.start();
     // The worker's Log takes flat fields: the per-port providers go as one JSON string.

@@ -180,6 +180,21 @@ describe('TST-NOT-003 the emails to a member (T-2098)', () => {
     expect(sent()).toEqual([opened(p)]);
   });
 
+  it("M2: a run told both markets tells each market's member once, each under the provider of that institution's own market; a load keeps the run's own market (T-2298)", async () => {
+    const [us, il] = [await person(), await person()];
+    await enrol(us);
+    await enrol(il, { market: 'IL' });
+    const load = await paid(us); // a load of the US process
+    const both = { market: 'IL' as const, markets: ['IL', 'US'] as const };
+    expect(await mails({ market: 'IL', provider: () => 'another' }).sweep(now)).toEqual(counts());
+    expect(await mails({ ...both, provider: (m) => (m === 'US' ? 'another' : PROVIDER) }).sweep(now)).toEqual(counts({ opened: 1, sent: 1 }));
+    expect(sent()).toEqual([opened(il)]);
+    expect(await mails({ ...both, provider: (m) => (m === 'US' ? PROVIDER : undefined) }).sweep(now)).toEqual(counts({ opened: 1, sent: 1 }));
+    expect(sent()).toEqual([opened(il), opened(us)]);
+    expect(await mails(both).sweep(now)).toEqual(counts());
+    expect(await marker('receipt', load.id)).toBeUndefined();
+  });
+
   it('M2: it is the newest attempt that counts, so an account whose first answer was lost is told once it is stored', async () => {
     const p = await person();
     bank.outcome = 'lost';
