@@ -352,3 +352,26 @@ describe('one proposal, one change', () => {
     expect(await written(m)).toEqual(before);
   });
 });
+
+describe('one compliance person outside production (T-2322)', () => {
+  const tiersIn = (appEnv: string | undefined) => new RiskTierChange({ db, flags: new StaticFlags(undefined, { [RISK_TIER_FLAG]: true }), approvals: new ApprovalService(db, undefined, appEnv), audit, limits });
+
+  it('staging: the proposer approves their own change and the audit says so; their own rejection is refused as before', async () => {
+    const m = await member({ kyc: 'T1' });
+    const own = tiersIn('staging');
+    const p = await own.propose(m, 'standard', 'T-2322', alice, NOW);
+    await expect(own.reject(p.id, 'no', alice, NOW)).rejects.toMatchObject(forbidden);
+    expect(await limits.tierOf(m)).toBe('new');
+    expect((await own.approve(p.id, alice, NOW)).status).toBe('approved');
+    expect(await limits.tierOf(m)).toBe('standard');
+    expect((await audit.list(m)).find((e) => e.action === 'risk_tier.approved')!.payload).toEqual({ from: 'new', to: 'standard', requestId: p.id, proposedBy: alice.partyId, approvedOwnProposal: true });
+  });
+
+  it.each(['prod', 'development', undefined])('%s: refused', async (appEnv) => {
+    const m = await member({ kyc: 'T1' });
+    const two = tiersIn(appEnv);
+    const p = await two.propose(m, 'standard', 'T-2322', alice, NOW);
+    await expect(two.approve(p.id, alice, NOW)).rejects.toMatchObject(forbidden);
+    expect(await limits.tierOf(m)).toBe('new');
+  });
+});

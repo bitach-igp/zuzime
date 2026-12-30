@@ -5,10 +5,11 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { format } from '@zuz/domain';
-import { canDecide, canPropose, canReadRisk, isProposer, offeredTiers, REASON_MAX, riskBlockWords, riskDoneWords, riskErrorWords, TIER_WORDS, TIERS } from '../../../../src/customers/risk-tier.ts';
+import { canApproveOwn, canDecide, canPropose, canReadRisk, isProposer, offeredTiers, REASON_MAX, riskBlockWords, riskDoneWords, riskErrorWords, TIER_WORDS, TIERS } from '../../../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 const when = (at: string): string => `${at.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -132,8 +133,9 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
             <dd>{when(open.expiresAt)}</dd>
           </dl>
           {open.from !== view.tier ? <p className="tag amber">The level moved since this was proposed, so it cannot be approved: turn it down and propose again.</p> : null}
-          {canDecide(open, actor, now) ? (
+          {canDecide(open, actor, now) || canApproveOwn(open, actor, now, ownApprovalHere()) ? (
             <>
+              {isProposer(open, actor) ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
               {open.from === view.tier ? (
                 <form method="post" action={action} aria-label="Approve this change">
                   <input type="hidden" name="action" value="approve" />
@@ -143,16 +145,18 @@ export default async function RiskTierPage({ params, searchParams }: { params: P
                   </button>
                 </form>
               ) : null}
-              <form method="post" action={action} aria-label="Turn this change down">
-                <input type="hidden" name="action" value="reject" />
-                <input type="hidden" name="requestId" value={open.id} />
-                <label>
-                  Reason to turn it down
-                  <br />
-                  <input name="reason" dir="auto" maxLength={REASON_MAX} required />
-                </label>{' '}
-                <button type="submit">Reject</button>
-              </form>
+              {isProposer(open, actor) ? null : (
+                <form method="post" action={action} aria-label="Turn this change down">
+                  <input type="hidden" name="action" value="reject" />
+                  <input type="hidden" name="requestId" value={open.id} />
+                  <label>
+                    Reason to turn it down
+                    <br />
+                    <input name="reason" dir="auto" maxLength={REASON_MAX} required />
+                  </label>{' '}
+                  <button type="submit">Reject</button>
+                </form>
+              )}
             </>
           ) : (
             <p className="muted">{isProposer(open, actor) ? 'You proposed this one, so a different compliance person has to decide it.' : 'A compliance person other than the one who proposed it decides it.'}</p>

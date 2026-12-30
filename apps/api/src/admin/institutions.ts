@@ -17,6 +17,7 @@
 // the institution's admin lock, then the person's, in the transaction that writes.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { inGoodStanding } from '../auth/recovery.ts';
@@ -350,7 +351,7 @@ export class InstitutionAdmin {
     const pre = isUuidShape(grantId) ? await this.approvals.get(grantId) : undefined;
     if (!pre || pre.kind !== 'staff_grant') throw new DomainError('NOT_FOUND', 'Staff grant not found');
     const p = pre.payload as unknown as GrantPayload;
-    if (await approvedBy(this.db, pre, actor.partyId)) {
+    if ((await approvedBy(this.db, pre, actor.partyId)) || (pre.status === 'approved' && this.approvals.mayApproveOwn(pre, actor))) {
       const same = await this.db.query<StaffRow>('select party_id, institution_id, role, active, created_at from org.staff where party_id = $1 and institution_id = $2 and active and role = $3', [p.partyId, p.institutionId, p.role]);
       if (same.rows[0]) {
         await followStaffRole(this.db, this.identity, p.partyId);
@@ -367,7 +368,7 @@ export class InstitutionAdmin {
       if (grant.status !== 'approved') return { grant };
       // A refusal here rolls the decision back with it.
       const none = p.role !== 'admin' && (await takesLastAdmin(tx, p.institutionId, p.partyId, p.leavesNoAdmin === true));
-      return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId, ...(none ? { leavesNoAdmin: true } : {}) }) };
+      return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId, ...ownApprovalNote(pre.requestedBy, actor), ...(none ? { leavesNoAdmin: true } : {}) }) };
     });
     if (!done.row) return { grant: done.grant };
     if (!(await followStaffRole(this.db, this.identity, p.partyId))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This member was removed');

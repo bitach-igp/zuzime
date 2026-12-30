@@ -15,6 +15,7 @@ import { getAdminData } from '../../../../src/data/index.ts';
 import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 const DONE: Record<string, string> = {
   person_added: 'Added. The record below lists the person.',
@@ -297,10 +298,11 @@ export default async function KybPage({ params, searchParams }: { params: Promis
           <p>
             {STATUS_WORDS[k.pendingApproval.outcome]} at {k.pendingApproval.risk ?? 'high'} risk, proposed{k.pendingApproval.proposedByMe ? ' by you' : ''}.
           </p>
-          {canApprove(k, actor) ? (
+          {canApprove(k, actor, ownApprovalHere()) ? (
             <form method="post" action={action}>
               <input type="hidden" name="action" value="approve" />
               <input type="hidden" name="approvalId" value={k.pendingApproval.id} />
+              {k.pendingApproval.proposedByMe ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
               <button type="submit" className="primary">
                 Approve
               </button>

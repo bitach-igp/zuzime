@@ -5,8 +5,8 @@ import type { AdminActor, PayoutAccountInput, PayoutAccountRow } from '../data/t
 import { isCompliance } from './kyb.ts';
 
 export const canRecord = (actor: AdminActor): boolean => isCompliance(actor);
-/** The second approval is compliance, on a pending account, and never its recorder. */
-export const canApprove = (a: PayoutAccountRow, actor: AdminActor): boolean => isCompliance(actor) && a.status === 'pending' && a.recordedBy !== actor.subject;
+/** The second approval is compliance, on a pending account, and its recorder's only where one person may (`own`, `ui/own-approval.ts`). */
+export const canApprove = (a: PayoutAccountRow, actor: AdminActor, own = false): boolean => isCompliance(actor) && a.status === 'pending' && (own || a.recordedBy !== actor.subject);
 
 export type PayoutProblem = 'iban' | 'iban_long' | 'holder' | 'holder_long' | 'evidence' | 'evidence_long';
 

@@ -6,6 +6,7 @@ import { at, MARKETS, type Fact } from '../addons/view.ts';
 import { SIGN_IN_REASON_TEXT } from '../auth/guard.ts';
 import { ClosureRefundOutcomeUnknownError, type AdminActor, type AdminDataError, type ClosureRefundDecisionInput, type ClosureRefundDetail, type ClosureRefundOutcome, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type ClosureRefundState } from '../data/types.ts';
 import { money$ } from '../institutions/view.ts';
+import { OWN_APPROVAL_WORDS } from '../ui/own-approval.ts';
 
 export const refundHref = (id: string): string => `/closure-refunds/${encodeURIComponent(id)}`;
 export const actionsHref = (id: string): string => `${refundHref(id)}/actions`;
@@ -45,12 +46,13 @@ export interface RefundModel {
 const fact = (label: string, value: string | undefined, href?: string): Fact[] => (value ? [{ label, value, ...(href ? { href } : {}) }] : []);
 
 /** A convenience for the screen: the API's role and two-person checks are the gate. */
-export function refundModel(r: ClosureRefundDetail, actor: AdminActor, now: Date, resend?: Resend): RefundModel {
+export function refundModel(r: ClosureRefundDetail, actor: AdminActor, now: Date, resend?: Resend, ownApproval = false): RefundModel {
   const finance = actor.roles.includes('finance');
   const p = r.proposal;
   const own = p !== undefined && p.requestedBy.toLowerCase() === actor.subject.toLowerCase();
-  const decides = finance && !own && p !== undefined && Date.parse(p.expiresAt) > now.getTime();
-  const waiting = !finance ? 'A second finance member decides this proposal.' : own ? 'You proposed this. A different finance member decides it.' : 'Check the payment on the bank’s own list and the refund at the funding provider, then approve or reject.';
+  const open = finance && p !== undefined && Date.parse(p.expiresAt) > now.getTime();
+  const decides = open && !own;
+  const waiting = !finance ? 'A second finance member decides this proposal.' : own ? (ownApproval ? OWN_APPROVAL_WORDS : 'You proposed this. A different finance member decides it.') : 'Check the payment on the bank’s own list and the refund at the funding provider, then approve or reject.';
   const settling = p ? undefined : !r.waitsByHand ? 'This refund does not wait to be paid by hand, so there is nothing to propose.' : !finance ? 'Finance settles this refund.' : undefined;
   const repeat = finance && !p && r.state === 'settled' && resend?.action === 'approve' ? resend.proposalId : undefined;
   return {
@@ -70,7 +72,7 @@ export function refundModel(r: ClosureRefundDetail, actor: AdminActor, now: Date
           proposal: {
             id: p.id,
             facts: [...fact('Outcome', OUTCOME_WORDS[p.outcome]), ...fact('Bank payment reference', p.reference), ...fact('Paid on', p.paidOn), ...fact('Proposed by', p.requestedBy), ...fact('Expires', at(p.expiresAt))],
-            canApprove: decides && r.waitsByHand,
+            canApprove: open && (!own || ownApproval) && r.waitsByHand,
             canReject: decides,
             waiting,
           },

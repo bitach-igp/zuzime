@@ -8,8 +8,9 @@ import { Fragment } from 'react';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../src/data/index.ts';
 import { capabilities, STATUS_WORDS } from '../../../src/institutions/kyb.ts';
-import { canDecide, errorWords, formProblem, isFinance, money$, problemWords, RAILS } from '../../../src/institutions/view.ts';
+import { canApproveOwn, canDecide, errorWords, formProblem, isFinance, money$, problemWords, RAILS } from '../../../src/institutions/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../src/ui/own-approval.ts';
 
 export default async function InstitutionPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
@@ -203,6 +204,13 @@ export default async function InstitutionPage({ params, searchParams }: { params
                             <button type="submit">Reject</button>
                           </form>
                         </>
+                      ) : canApproveOwn(d, actor, ownApprovalHere()) ? (
+                        <form method="post" action={`${base}/deposits/${encodeURIComponent(d.id)}/approve`} className="inline">
+                          <button type="submit" className="primary">
+                            Approve and post
+                          </button>{' '}
+                          <span className="muted">{OWN_APPROVAL_WORDS}</span>
+                        </form>
                       ) : d.status === 'pending' && d.recordedByMe ? (
                         <span className="muted">Waiting for a second finance approver: you recorded this one.</span>
                       ) : (

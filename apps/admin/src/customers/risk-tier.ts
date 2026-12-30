@@ -13,6 +13,8 @@ export const canPropose = (actor: AdminActor): boolean => actor.roles.includes('
 export const isOpen = (p: Pick<RiskTierProposalRow, 'status' | 'expiresAt'>, now: Date): boolean => (p.status === 'pending' || p.status === 'awaiting_second_approval') && Date.parse(p.expiresAt) > now.getTime();
 /** Staff ids compare without regard to letter case. */
 export const isProposer = (p: Pick<RiskTierProposalRow, 'proposedBy'>, actor: AdminActor): boolean => p.proposedBy.toLowerCase() === actor.subject.toLowerCase();
+/** Approve alone, on one's own open proposal, where one person may (`ui/own-approval.ts`). */
+export const canApproveOwn = (p: RiskTierProposalRow, actor: AdminActor, now: Date, own: boolean): boolean => own && canPropose(actor) && isOpen(p, now) && isProposer(p, actor);
 /** Approving and turning down are a compliance person's, on an open proposal, and never its proposer's. */
 export const canDecide = (p: RiskTierProposalRow, actor: AdminActor, now: Date): boolean => canPropose(actor) && isOpen(p, now) && !isProposer(p, actor);
 

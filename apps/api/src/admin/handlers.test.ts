@@ -82,9 +82,12 @@ describe('flag flips through the API (TST-ADM-002) and the audit chain (TST-ADM-
     // Not flipped yet, and the pending flip shows on the list.
     const mid = (await call('GET', '/v1/admin/flags', undefined, b)).body as { items: { key: string; value: boolean; pendingFlip?: { id: string } }[] };
     expect(mid.items.find((f) => f.key === 'esim.airalo')).toMatchObject({ value: false, pendingFlip: { id: req.id } });
-    // The proposer cannot be the second approver.
+    // The proposer cannot be the second approver where two people are needed (this app states `test`, where one may: T-2322, below).
+    const stated = app.services.approvals.appEnv;
+    Object.assign(app.services.approvals, { appEnv: 'prod' });
     const same = await call('POST', `/v1/admin/flag-flips/${req.id}/approve`, undefined, a);
-    expect(same.status).toBeGreaterThanOrEqual(400);
+    Object.assign(app.services.approvals, { appEnv: stated });
+    expect(same).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
     const second = await call('POST', `/v1/admin/flag-flips/${req.id}/approve`, undefined, b);
     expect(second.status).toBe(200);
     expect((second.body as { status: string }).status).toBe('approved');
@@ -98,6 +101,17 @@ describe('flag flips through the API (TST-ADM-002) and the audit chain (TST-ADM-
     expect(verify.body).toMatchObject({ ok: true });
     const unknown = await call('POST', '/v1/admin/flags/not.a.flag/flips', { to: true, reason: 'x' }, a);
     expect(unknown.status).toBe(404);
+  });
+
+  it('where one person may, the proposer approves their own flip, still only with a fresh step-up, and the chain says who (T-2322)', async () => {
+    const a = await staffToken('ops-1', ['admin']);
+    const { id } = (await call('POST', '/v1/admin/flags/esim.airalo/flips', { to: false, reason: 'T-2322' }, a)).body as { id: string };
+    const url = `/v1/admin/flag-flips/${id}/approve`;
+    const bare = await dispatch(app, { method: 'POST', url, headers: { authorization: `Bearer ${a}` }, rawBody: '', now: NOW });
+    expect(bare).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect(await call('POST', url, undefined, a)).toMatchObject({ status: 200, body: { status: 'approved', approvals: 1 } });
+    const audit = (await call('GET', '/v1/admin/audit?subject=esim.airalo', undefined, a)).body as { items: unknown[] };
+    expect(audit.items[0]).toMatchObject({ action: 'flag.flip', actorId: staffOf(db, 'ops-1').staffId, payload: { approvalId: id, approvedOwnProposal: true } });
   });
 });
 

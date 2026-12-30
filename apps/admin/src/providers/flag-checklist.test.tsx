@@ -152,6 +152,26 @@ describe('the flag page', () => {
     expect(prod).toContain('only when every gate of its checklist is signed off and two admins approve');
     expect(prod).not.toContain(CHECKLIST_INFO_COPY);
   });
+
+  it('who approves is said as the environment has it, on the list and on the flag page (T-2322)', async () => {
+    const list = async () => renderToStaticMarkup(await (await import('../../app/providers/page.tsx')).default());
+    data = { ...data, listBindings: async () => [], auditLog: async () => [] };
+    const TWO = /two admins|second admin|different admin|2 admins/i;
+    for (const e of ['staging', 'preview']) {
+      vi.stubEnv('ADMIN_ENVIRONMENT', (environment = e));
+      for (const html of [await list(), await page()]) {
+        expect(html).toMatch(/the same or another admin approves it, and/i);
+        expect(html).toMatch(/proposes (it|the flip in this console),? and the same or another admin approves/);
+        expect(html).not.toMatch(TWO);
+      }
+    }
+    vi.stubEnv('ADMIN_ENVIRONMENT', (environment = 'production'));
+    for (const html of [await list(), await page()]) {
+      expect(html).toMatch(/a second admin approves it/i);
+      expect(html).not.toMatch(/the same or another admin/i);
+    }
+    vi.unstubAllEnvs();
+  });
 });
 
 describe('a flip in staging, from the page to the API', () => {
@@ -315,8 +335,8 @@ describe('the seeded data of a local or preview console', () => {
     const seeded = await getAdminData();
     if (!through) return void (await expect(seeded.proposeFlip(KEY, true, FIRST, now)).rejects.toMatchObject({ code: 'GATES_INCOMPLETE' }));
     await seeded.proposeFlip(KEY, true, FIRST, now);
-    await expect(seeded.approveFlip(KEY, FIRST, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
-    expect(await seeded.approveFlip(KEY, SECOND, now)).toMatchObject({ on: true });
+    // T-2322: here the proposer may approve as well.
+    expect(await seeded.approveFlip(KEY, FIRST, now)).toMatchObject({ on: true });
   });
 
   it('keeps a sign-off as the API does: an admin, one per key, the latest counts, and a change of the flag starts the list again', async () => {

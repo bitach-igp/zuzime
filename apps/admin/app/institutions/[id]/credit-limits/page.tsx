@@ -10,6 +10,7 @@ import { capabilities } from '../../../../src/institutions/kyb.ts';
 import { money$ } from '../../../../src/institutions/view.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 const when = (at: string): string => `${at.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -92,10 +93,11 @@ export default async function CreditLimitsPage({ params, searchParams }: { param
             </dl>
             {closed ? (
               <p className="muted">It cannot be approved while credit is closed.</p>
-            ) : canApprove(p, actor, now) ? (
+            ) : canApprove(p, actor, now, ownApprovalHere()) ? (
               <form method="post" action={action} aria-label="Approve this limit">
                 <input type="hidden" name="action" value="approve" />
                 <input type="hidden" name="requestId" value={p.id} />
+                {p.proposedBy === actor.subject ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
                 <p>{`Approving changes the ${p.limit.currency} limit from ${current ? money$(current.limit) : 'one never set'}${current && !current.setAt ? ' (never set)' : ''} to ${money$(p.limit)}.`}</p>
                 <button type="submit" className="primary">
                   Approve

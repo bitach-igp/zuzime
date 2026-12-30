@@ -340,7 +340,7 @@ function buildServices(o: AppOptions) {
   const entitlements = new EntitlementService(o.db, plans);
   const memberships = new MembershipService(o.db, plans, billingPort);
   const transfers = new TransferService(o.db, o.market);
-  const approvals = new ApprovalService(o.db, roleStanding);
+  const approvals = new ApprovalService(o.db, roleStanding, o.appEnv);
   const audit = new AuditService(o.db);
   const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, o.appEnv, simulatorFlipGuard(o));
   const referral = new ReferralService({ db: o.db, identity, flags });
@@ -448,7 +448,7 @@ function buildServices(o: AppOptions) {
     ...(o.orgIdp?.callbackFloorMs !== undefined ? { floorMs: o.orgIdp.callbackFloorMs } : {}),
   });
   const institutionCredit = new InstitutionCredit(o.db, approvals, audit, kybGate);
-  const payoutAccounts = new PayoutAccounts(o.db, audit, roleStanding);
+  const payoutAccounts = new PayoutAccounts(o.db, audit, roleStanding, o.appEnv);
   const fx = new FxService({ db: o.db, port: o.registry.resolve<FxPort>('fx', o.market), rates, ledger, accounts, transfers, memberships, plans, flags, rate: ceremonyRate });
   const provisioning = new ProvisioningService(o.db, cards, detailsTokenProvisioning(cardIssuing), flags);
   const physical = new PhysicalCardService(o.db, cardIssuing, kyc, cards, flags, o.registry.bindingFor('card-issuing', o.market)?.provider ?? 'simulator');

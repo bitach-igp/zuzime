@@ -18,6 +18,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { staffFor, type TestStaff } from '../test-staff.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 const IBAN = 'IL620108000000099999999';
 const BENEFICIARY = 'Yeshivat Example';
@@ -409,5 +410,14 @@ describe('TST-ADM-002 TST-PO-002: finance proposes, another finance member decid
     expect([done.status, bodyOf(done)['payoutState'], await owns(h.party)]).toEqual([200, 'failed', FUNDS]);
     const q = await propose(second.id, paid(), { api: off });
     expect((await reject(second.id, bodyOf(q)['id'], { api: off })).status).toBe(200);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it ends the payout, and the audit says so', async () => {
+    const h = await held();
+    const p = await proposed(h.id);
+    const own = await approveOwn(app, db, () => approve(h.id, p['id'], { who: finA }));
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { status: 'approved', payoutState: 'settled' } }, audited: ['payout_end.approve'] });
   });
 });

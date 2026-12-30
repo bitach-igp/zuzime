@@ -96,8 +96,8 @@ export const isCompliance = (actor: AdminActor): boolean => actor.roles.includes
 /** A hit is disposed of once, by compliance. */
 export const canDispose = (c: KybCheckView, actor: AdminActor): boolean => isCompliance(actor) && c.result === 'hit' && (c.kind === 'sanctions' || c.kind === 'pep') && !c.disposition;
 
-/** The second reviewer of a high-risk approval is compliance, and never its proposer. */
-export const canApprove = (k: Pick<KybView, 'pendingApproval'>, actor: AdminActor): boolean => isCompliance(actor) && !!k.pendingApproval && !k.pendingApproval.proposedByMe;
+/** The second reviewer of a high-risk approval is compliance, and its proposer only where one person may (`own`, `ui/own-approval.ts`). */
+export const canApprove = (k: Pick<KybView, 'pendingApproval'>, actor: AdminActor, own = false): boolean => isCompliance(actor) && !!k.pendingApproval && (own || !k.pendingApproval.proposedByMe);
 
 /** The most the reasons field takes: a Hebrew letter is six urlencoded bytes, and the public WAF refuses a body over 8 192 (T-1620). */
 export const REASONS_MAX = 1000;

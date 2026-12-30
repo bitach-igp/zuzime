@@ -14,6 +14,7 @@ import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { FX_UNCLEAR_CASE_AFTER_MS, FxService, reserveKey, settleKey, STALE_CONVERSION_MS } from './service.ts';
 import { FxConversionEnds } from './finance-end.ts';
+import { approveOwn, stateDeployment } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -714,5 +715,32 @@ describe('a settlement reversed while the amount is still set aside (T-1970)', (
     expect((await call('POST', `/v1/admin/cases/${first.id}/decisions`, { decision: 'dismissed', note: 'closed by hand' }, 'fin-2')).status).toBe(200);
     await sweepAll();
     expect((await caseRow(c.id, 'settlement_reversed')).status).toBe('open');
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it ends the conversion on one approval, and the audit says so', async () => {
+    const c = await returned();
+    const id = body(await ask(c.id))['id'] as string;
+    const own = await approveOwn(app, db, () => approve(id, 'fin-1'));
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { status: 'approved', ended: { state: 'failed' } } }, audited: ['fx_conversion.approve', 'fx_conversion.end'] });
+    expect(await stateOf(c.key)).toBe('failed');
+  });
+
+  it.each([
+    ['the proposer approved and another finance person\'s repeat ends it', ['fin-1'], 'fin-2', true],
+    ['two others approved and the proposer\'s repeat ends it', ['fin-2', 'fin-3'], 'fin-1', false],
+  ])('%s: the entry says who approved, not who repeated', async (_name, approvers, repeats, own) => {
+    const c = await returned();
+    const id = body(await ask(c.id))['id'] as string;
+    stateDeployment(app, 'staging');
+    try {
+      for (const who of approvers) await app.services.approvals.decide(id, { partyId: staffOf(db, who).staffId, role: 'finance' }, 'approve', now, { expectedKind: 'fx_conversion_end' });
+      expect(body(await approve(id, repeats))).toMatchObject({ ended: { state: 'failed' } });
+    } finally {
+      stateDeployment(app, undefined);
+    }
+    const [entry] = (await app.services.audit.list(`transfer:${c.id}`)).filter((e) => e.action === 'fx_conversion.end');
+    expect([entry!.actorId, entry!.payload?.['approvedOwnProposal']]).toEqual([staffOf(db, repeats).staffId, own ? true : undefined]);
   });
 });

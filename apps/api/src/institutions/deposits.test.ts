@@ -16,7 +16,7 @@ import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import type { BankRail } from '@zuz/ports';
-import { staffFor, stepUpHeaders } from '../test-staff.ts';
+import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { DatabaseUnavailableError } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -26,6 +26,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { normalizeReference, paymentReference, type InstitutionDeposit } from './deposits.ts';
 import { monthlyExport } from './export.ts';
+import { approveOwn, stateDeployment } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -302,5 +303,35 @@ describe('paymentReference (T-0614)', () => {
 
   it('ignores the case of the id', () => {
     expect(paymentReference('0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B')).toBe('ZUZ-XFYC83XZ');
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it posts the deposit once, and the audit says so', async () => {
+    const d = (await record(A, INST, { bankReference: 'T2322-OWN' }, 'dep-own-2322')).body as InstitutionDeposit;
+    const before = await balance();
+    const own = await approveOwn(app, db, () => call(app, A, 'POST', `/v1/admin/deposits/${d.id}/approve`));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { status: 'posted' } }, audited: ['institution.deposit.post'] });
+    expect(await balance()).toBe(before + 2_000_000n);
+  });
+
+  it.each([
+    ['the recorder approved and another finance member\'s repeat posts it', 'staging', A, B, true],
+    ['another finance member approved and the recorder\'s repeat posts it', undefined, B, A, false],
+    ['the same in staging', 'staging', B, A, false],
+  ])('%s: the entry says who approved, not who repeated', async (name, appEnv, approver, repeats, own) => {
+    const d = (await record(A, INST, { bankReference: `T2322-${own}-${appEnv}` }, `dep-repeat-${own}-${appEnv}`)).body as InstitutionDeposit;
+    const approvalId = (await db.query<{ approval_id: string }>('select approval_id from ops.institution_deposit where id = $1', [d.id])).rows[0]!.approval_id;
+    const approverId = staffOf(db, approver.sub).staffId;
+    stateDeployment(app, appEnv);
+    try {
+      await app.services.approvals.decide(approvalId, { partyId: approverId, role: 'finance' }, 'approve', NOW, { expectedKind: 'institution_deposit' });
+      expect((await call(app, repeats, 'POST', `/v1/admin/deposits/${d.id}/approve`)).body, name).toMatchObject({ status: 'posted' });
+    } finally {
+      stateDeployment(app, undefined);
+    }
+    const entry = (await app.services.audit.list(INST, 200)).find((e) => e.action === 'institution.deposit.post' && e.payload?.['depositId'] === d.id)!;
+    expect(entry.actorId).toBe(staffOf(db, repeats.sub).staffId);
+    expect(entry.payload).toEqual({ depositId: d.id, recordedBy: staffOf(db, A.sub).staffId, approvedBy: approverId, ...(own ? { approvedOwnProposal: true } : {}) });
   });
 });

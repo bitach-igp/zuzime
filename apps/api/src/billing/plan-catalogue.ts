@@ -6,6 +6,7 @@
 // T-0305 (REQ-BIL-001): members list what is offered in their market, the same pick, with none of the staff fields.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -220,7 +221,7 @@ export class PlanCatalogue {
       if (decided.status !== 'approved') return decided;
       const done = await tx.query(`update billing.plan_version set state = 'active', decided_at = $3 where plan_code = $1 and version = $2 and state = 'proposed'`, [planCode, version, now]);
       if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This version is no longer proposed');
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'plan_version.activate', subject: `${planCode}:${version}`, reason: current.reason ?? 'approved', before: null, after: { price: current.price, termMonths: current.termMonths, entitlements: current.entitlements, fxMarkupBps: current.fxMarkupBps, effectiveFrom: current.effectiveFrom }, payload: { approvalId: decided.id } }, now, txDb);
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'plan_version.activate', subject: `${planCode}:${version}`, reason: current.reason ?? 'approved', before: null, after: { price: current.price, termMonths: current.termMonths, entitlements: current.entitlements, fxMarkupBps: current.fxMarkupBps, effectiveFrom: current.effectiveFrom }, payload: { approvalId: decided.id, ...ownApprovalNote(decided.requestedBy, by) } }, now, txDb);
       return decided;
     });
     return { version: (await this.get(planCode, version, now))!, approval };

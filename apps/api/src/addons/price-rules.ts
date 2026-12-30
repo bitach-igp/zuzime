@@ -5,6 +5,7 @@
 // a new rule with a lower priority number wins over an old one.
 import { DomainError, money, toWire, uuidv7, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -169,7 +170,7 @@ export class PriceRules {
       if (decided.status !== 'approved') return decided;
       const done = await tx.query('update addons.price_rule set active = true, activated_at = $2 where id = $1 and not active and rejected_at is null', [id, now]);
       if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rule is no longer proposed');
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'price_rule.activate', subject: `${rule.kind}:${rule.provider}`, reason: rule.reason ?? 'approved', before: null, after: { skuPattern: rule.skuPattern, marginBps: rule.marginBps, floor: rule.floor, roundTo99: rule.roundTo99, priority: rule.priority }, payload: { approvalId: decided.id, ruleId: rule.id } }, now, txDb);
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'price_rule.activate', subject: `${rule.kind}:${rule.provider}`, reason: rule.reason ?? 'approved', before: null, after: { skuPattern: rule.skuPattern, marginBps: rule.marginBps, floor: rule.floor, roundTo99: rule.roundTo99, priority: rule.priority }, payload: { approvalId: decided.id, ruleId: rule.id, ...ownApprovalNote(decided.requestedBy, by) } }, now, txDb);
       return decided;
     });
     return { rule: (await this.get(id))!, approval };

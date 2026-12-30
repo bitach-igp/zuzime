@@ -21,6 +21,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { paymentReference } from '../institutions/deposits.ts';
 import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -888,5 +889,21 @@ describe('the lookup of a repeated staff assignment reads an index (TST-ADM-005,
     } finally {
       await db.query('reset enable_seqscan');
     }
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  const inst = uuidv7();
+  const person = uuidv7();
+
+  it('refused where two people are needed; in staging it applies the role, a repeat answers it, and the audit says so', async () => {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Own Approval Yeshiva', 'IL')`, [inst]);
+    await app.services.identity.createUser({ partyId: person, phone: '+972501112322', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    const a = await staffToken('admin-a');
+    const made = await call('POST', `/v1/admin/institutions/${inst}/staff`, { body: { partyId: person, role: 'finance', reason: 'Hired' }, token: a, key: 'own-grant-2322' });
+    const id = (made.body as { grant: { id: string } }).grant.id;
+    const approve = () => call('POST', `/v1/admin/staff-grants/${id}/approve`, { token: a });
+    expect(await approveOwn(app, db, approve)).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { grant: { status: 'approved' }, staff: { role: 'finance' } } }, audited: ['institution.staff.grant'] });
+    expect(await approveOwn(app, db, approve)).toMatchObject({ alone: [409, 409, 409], done: { status: 200 }, audited: [] });
   });
 });

@@ -9,6 +9,7 @@
 // The routes are /admin/closure-refunds (T-2134): any staff member reads a refund, finance proposes and decides.
 import { DomainError, isUuidShape, toWire } from '@zuz/domain';
 import { ibanChecksumOk, type Market } from '@zuz/ports';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { iso } from '../dates.ts';
@@ -202,7 +203,7 @@ export class ClosureRefunds {
     const { req, refund } = await this.named(refundId, proposalId);
     const { outcome } = req.payload as unknown as Stored;
     if (req.status === 'approved') {
-      if (by.role !== 'finance' || by.partyId === req.requestedBy) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (by.role !== 'finance' || (by.partyId === req.requestedBy && !this.approvals.mayApproveOwn(req, by))) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
     } else {
       // An expiry is written on its own, so that the refusal below does not roll it back.
       if (new Date(req.expiresAt).getTime() <= now.getTime()) await this.approvals.expire(req.id, now);
@@ -248,7 +249,7 @@ export class ClosureRefunds {
 
   private async written(what: 'propose' | 'approve' | 'reject', req: ApprovalRequest, by: FinanceActor, reason: string, now: Date, tx: SqlClient): Promise<void> {
     const stored = req.payload as unknown as Stored;
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `closure_refund.${what}`, subject: `transfer:${stored.transferId}`, reason, payload: { approvalId: req.id, ...stored, status: req.status, requestedBy: req.requestedBy } }, now, inTransaction(tx));
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `closure_refund.${what}`, subject: `transfer:${stored.transferId}`, reason, payload: { approvalId: req.id, ...stored, status: req.status, requestedBy: req.requestedBy, ...(what === 'approve' ? ownApprovalNote(req.requestedBy, by) : {}) } }, now, inTransaction(tx));
   }
 
   /** This market's refund of a closure. */

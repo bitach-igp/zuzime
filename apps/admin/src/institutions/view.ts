@@ -35,6 +35,8 @@ export const isFinance = (actor: AdminActor): boolean => actor.roles.includes('f
 
 /** Approve and Reject are for a different finance member, on a deposit still pending. */
 export const canDecide = (d: Deposit, actor: AdminActor): boolean => d.status === 'pending' && !d.recordedByMe && isFinance(actor);
+/** Approve alone, on one's own open proposal, where one person may (`ui/own-approval.ts`). */
+export const canApproveOwn = (d: Deposit, actor: AdminActor, own: boolean): boolean => own && d.status === 'pending' && d.recordedByMe && isFinance(actor);
 
 const PROBLEM_WORDS: Record<FormProblem, string> = {
   amount: 'Enter the amount from the statement, above zero, like 20,000.00.',

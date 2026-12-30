@@ -36,6 +36,7 @@ import type { TransferKind } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { iso } from '../dates.ts';
 import { refundOfLoad } from '../wallet/load-refunds.ts';
+import { ownApprovalNote } from './own-approval.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
 
 const subjectOf = (key: string) => `ledger-correction:${key}`;
@@ -267,7 +268,7 @@ export class LedgerCorrections {
     const req = await this.mine(approvalId);
     if (req.status === 'approved') {
       // Already approved: a retry after a crash between the decision and the reversal finishes the work; nobody decides twice.
-      if (by.role !== 'finance' || by.partyId === req.requestedBy) throw new DomainError('FORBIDDEN', 'Only a finance user other than the proposer can complete this correction');
+      if (by.role !== 'finance' || (by.partyId === req.requestedBy && !this.approvals.mayApproveOwn(req, by))) throw new DomainError('FORBIDDEN', 'Only a finance user other than the proposer can complete this correction');
       await this.execute(req, by, now);
       return this.view(req);
     }
@@ -351,10 +352,11 @@ export class LedgerCorrections {
       for (const rule of rules) await rule.lock(tx);
       for (const rule of rules) await rule.require(tx);
     };
+    const approvedBy = await this.approvals.completedBy(req.id, db);
     const entry = async (tx: SqlClient, reversalJournalId: string): Promise<void> => {
       // Ahead of the audit entry: the audit chain's lock stays the last one taken.
       await count?.(tx, reversalJournalId);
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy } }, now, inTx(tx));
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, { partyId: approvedBy }) } }, now, inTx(tx));
     };
     await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry, walletsMustHold: true, ...(within ? { within } : {}) });
   }

@@ -8,6 +8,7 @@ import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError, type AddonOrderDetail } from '../../../src/data/types.ts';
 import { actionsHref, ADDON_ORDERS_HREF, doneWords, errorWords, listErrorWords, NOTE_MAX, orderModel, type Fact, type FieldName } from '../../../src/addons/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere } from '../../../src/ui/own-approval.ts';
 
 // Written out one by one, each with its own length limit. The activation code is a password field and no field has a value.
 const INPUTS: Record<FieldName, ReactNode> = {
@@ -71,7 +72,7 @@ export default async function AddonOrderPage({ params, searchParams }: { params:
   if (!order && !unread) notFound();
   const error = errorWords(one('error'));
   const done = doneWords(one('done'));
-  const model = order ? orderModel(order, actor, new Date()) : undefined;
+  const model = order ? orderModel(order, actor, new Date(), ownApprovalHere()) : undefined;
   const action = actionsHref(orderId);
   const hidden = (name: 'propose' | 'approve' | 'reject', market: string) => (
     <>
@@ -125,22 +126,22 @@ export default async function AddonOrderPage({ params, searchParams }: { params:
               <h2>Proposal waiting for a second finance member</h2>
               <Facts facts={model.proposal.facts} />
               <p>{model.proposal.waiting}</p>
+              {model.proposal.canApprove ? (
+                <form method="post" action={action} aria-label="Approve this proposal">
+                  {hidden('approve', order.market)}
+                  <input type="hidden" name="proposalId" value={model.proposal.id} />
+                  <button type="submit" className="primary">Approve</button>
+                </form>
+              ) : null}
               {model.proposal.canDecide ? (
-                <>
-                  <form method="post" action={action} aria-label="Approve this proposal">
-                    {hidden('approve', order.market)}
-                    <input type="hidden" name="proposalId" value={model.proposal.id} />
-                    <button type="submit" className="primary">Approve</button>
-                  </form>
-                  <form method="post" action={action} aria-label="Reject this proposal">
-                    {hidden('reject', order.market)}
-                    <input type="hidden" name="proposalId" value={model.proposal.id} />
-                    <label>
-                      Reason <input name="reason" dir="auto" maxLength={NOTE_MAX} required autoComplete="off" />
-                    </label>{' '}
-                    <button type="submit">Reject</button>
-                  </form>
-                </>
+                <form method="post" action={action} aria-label="Reject this proposal">
+                  {hidden('reject', order.market)}
+                  <input type="hidden" name="proposalId" value={model.proposal.id} />
+                  <label>
+                    Reason <input name="reason" dir="auto" maxLength={NOTE_MAX} required autoComplete="off" />
+                  </label>{' '}
+                  <button type="submit">Reject</button>
+                </form>
               ) : null}
             </div>
           ) : null}

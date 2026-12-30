@@ -8,6 +8,7 @@
 // A flip to on needs every gate of the flag signed off, at the proposal and again in the transaction that applies it (T-2295).
 import { DomainError, GATE_OUTCOMES, gatesFor, gateSigned, isMoneyFlag, isUuidShape, uuidv7, type GateOutcome } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import { hashState, type AuditService } from '../audit/service.ts';
 import type { Market, ProviderRegistry } from '@zuz/ports';
@@ -303,7 +304,7 @@ export class FlagService implements FeatureFlags {
     const before = await this.isOn(key, { db: tx });
     if (before !== from || !req.subject.startsWith(await this.fromState(key, to, tx))) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} has changed since this request was made; propose the change again`);
     await this.assertGatesSigned(tx, key, to);
-    const entry = await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'flag.flip', subject: key, reason, before: { value: before }, after: { value: to }, payload: { approvalId: req.id } }, now, txDb);
+    const entry = await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'flag.flip', subject: key, reason, before: { value: before }, after: { value: to }, payload: { approvalId: req.id, ...ownApprovalNote(req.requestedBy, by) } }, now, txDb);
     await tx.query(
       `insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ($1, $2, $3, $4, $5)
        on conflict (key) do update set value = excluded.value, changed_at = excluded.changed_at, approval_id = excluded.approval_id, audit_id = excluded.audit_id`,

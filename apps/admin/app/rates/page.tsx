@@ -7,6 +7,7 @@ import type { FxRates } from '../../src/data/types.ts';
 import { canApprove, canReject, differenceWords, DONE_WORDS, errorWords, isFinance, rateProblemWords, rejectWord } from '../../src/rates/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 import { ReadFailedLine } from '../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../src/ui/own-approval.ts';
 
 const at = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -109,13 +110,14 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
                     <span className="muted"> · {at(r.createdAt)}</span>
                   </td>
                   <td>
-                    {canApprove(r, actor) ? (
+                    {canApprove(r, actor, ownApprovalHere()) ? (
                       <form method="post" action="/rates/actions" className="inline">
                         <input type="hidden" name="action" value="approve" />
                         <input type="hidden" name="rateId" value={r.id} />
                         <button type="submit" className="primary">
                           {`Approve ${r.mid}`}
                         </button>
+                        {r.proposedBy === actor.subject ? <span className="muted"> {OWN_APPROVAL_WORDS} </span> : null}
                       </form>
                     ) : r.status === 'proposed' && r.proposedBy === actor.subject ? (
                       <span className="muted">Yours: a different finance member approves it. </span>

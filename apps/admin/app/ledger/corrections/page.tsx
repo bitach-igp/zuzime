@@ -7,25 +7,26 @@ import { AdminDataError, type AdminActor, type LedgerCorrectionPage, type Ledger
 import { approvalsWords, canApprove, canPost, canReject, correctionDoneWords, correctionErrorWords, CORRECTIONS_ACTION, correctionsHref, FILTERS, isOpen, isProposer, isUnposted, listErrorWords, neededWords, REASON_MAX, stateWords, statusFrom } from '../../../src/ledger/corrections.ts';
 import { at, journalHref } from '../../../src/ledger/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../src/ui/own-approval.ts';
 
 function Actions({ c, actor, now }: { c: LedgerCorrectionRow; actor: AdminActor; now: Date }) {
   const own = isProposer(c, actor);
-  const post = canPost(c, actor);
-  const approve = canApprove(c, actor, now);
+  const post = canPost(c, actor, ownApprovalHere());
+  const approve = canApprove(c, actor, now, ownApprovalHere());
   return (
     <>
       {isUnposted(c) ? (
         <p>
           No reversing journal has been posted. The ledger refuses one, for example, while the journal’s transfer has not ended or while a later journal has to be corrected first. If the journal shows “Reversed by”, another one reversed it and this correction will not post.
-          {own ? ' You proposed it, so another finance person posts it.' : ' Try again to see what the ledger answers now.'}
+          {own && !post ? ' You proposed it, so another finance person posts it.' : ' Try again to see what the ledger answers now.'}
         </p>
       ) : null}
-      {own && isOpen(c, now) ? <p className="muted">You proposed it, so other finance people approve it.</p> : null}
+      {own && isOpen(c, now) ? <p className="muted">{approve ? OWN_APPROVAL_WORDS : 'You proposed it, so other finance people approve it.'}</p> : null}
       {approve || post ? (
         <form method="post" action={CORRECTIONS_ACTION} aria-label={post ? 'Post this correction' : 'Approve this correction'}>
           <input type="hidden" name="action" value="approve" />
           <input type="hidden" name="id" value={c.id} />
-          {approve ? <p>{neededWords(c)}</p> : null}
+          {approve ? <p>{neededWords(c, own)}</p> : null}
           <button type="submit" className="primary">
             {post ? 'Try again to post it' : 'Approve'}
           </button>

@@ -80,6 +80,8 @@ export const isFinance = (actor: AdminActor): boolean => actor.roles.includes('f
 
 /** Approve and Reject are for a different finance member, on a rule still proposed. */
 export const canDecide = (r: PriceRuleRow, actor: AdminActor): boolean => r.state === 'proposed' && r.proposedBy !== actor.subject && isFinance(actor);
+/** Approve alone, on one's own open proposal, where one person may (`ui/own-approval.ts`). */
+export const canApproveOwn = (r: PriceRuleRow, actor: AdminActor, own: boolean): boolean => own && r.state === 'proposed' && r.proposedBy === actor.subject && isFinance(actor);
 
 export const ruleProblem = (v: string | undefined): RuleProblem | undefined => (v && v in PROBLEM_WORDS ? (v as RuleProblem) : undefined);
 

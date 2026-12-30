@@ -18,11 +18,12 @@ export const isOpen = (c: Pick<LedgerCorrectionRow, 'status' | 'expiresAt'>, now
 export const isUnposted = (c: LedgerCorrectionRow): boolean => c.status === 'approved' && !c.reversal;
 
 export const canPropose = (j: Pick<LedgerJournal, 'reversedById'>, actor: AdminActor): boolean => isFinance(actor) && !j.reversedById;
-export const canApprove = (c: LedgerCorrectionRow, actor: AdminActor, now: Date): boolean => isFinance(actor) && isOpen(c, now) && !isProposer(c, actor);
+/** `own`: one person may approve their own here (`ui/own-approval.ts`). */
+export const canApprove = (c: LedgerCorrectionRow, actor: AdminActor, now: Date, own = false): boolean => isFinance(actor) && isOpen(c, now) && (own || !isProposer(c, actor));
 /** The proposer may withdraw their own; an approved correction can no longer be turned down. */
 export const canReject = (c: LedgerCorrectionRow, actor: AdminActor, now: Date): boolean => isFinance(actor) && isOpen(c, now);
 /** Its approvals do not expire, so there is no time limit here. */
-export const canPost = (c: LedgerCorrectionRow, actor: AdminActor): boolean => isFinance(actor) && isUnposted(c) && !isProposer(c, actor);
+export const canPost = (c: LedgerCorrectionRow, actor: AdminActor, own = false): boolean => isFinance(actor) && isUnposted(c) && (own || !isProposer(c, actor));
 
 export function stateWords(c: LedgerCorrectionRow, now: Date): { words: string; tone: string } {
   if (c.reversal) return { words: 'posted', tone: 'green' };
@@ -32,8 +33,9 @@ export function stateWords(c: LedgerCorrectionRow, now: Date): { words: string; 
 }
 export const approvalsWords = (c: LedgerCorrectionRow): string => `${c.approvals} of ${c.required}`;
 /** What this person's approval does, as the list stood when it was read. */
-export function neededWords(c: LedgerCorrectionRow): string {
-  const after = c.required - c.approvals - 1;
+export function neededWords(c: LedgerCorrectionRow, own = false): string {
+  // The proposer's own approval, where one person may give it, is the only one needed.
+  const after = own ? 0 : c.required - c.approvals - 1;
   if (after <= 0) return 'Your approval is the last one needed: it posts the reversing journal.';
   return after === 1 ? 'After yours, 1 more approval is needed.' : `After yours, ${after} more approvals are needed.`;
 }

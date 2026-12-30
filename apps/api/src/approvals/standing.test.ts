@@ -101,7 +101,7 @@ describe('every place that runs the approval service passes the reader (T-2124)'
       .map((file) => ({ file: relative(apps, file), text: readFileSync(file, 'utf8') }))
       .filter(({ text }) => /new\s+ApprovalService\b/.test(text));
     expect(built.map((b) => b.file).sort()).toEqual(expect.arrayContaining(['api/src/app.ts', 'api/src/legal/admin.ts', 'api/src/main.ts', 'demo/src/staff.ts', 'worker/src/main.ts']));
-    const without = built.filter(({ text }) => count(text, /new\s+ApprovalService\b/g) !== count(text, /new\s+ApprovalService\(\s*[\w.]+,\s*roleStanding\s*\)/g));
+    const without = built.filter(({ text }) => count(text, /new\s+ApprovalService\b/g) !== count(text, /new\s+ApprovalService\(\s*[\w.]+,\s*roleStanding\s*(?:,\s*[\w.]+\s*)?\)/g));
     expect(without.map((b) => b.file)).toEqual([]);
   });
 

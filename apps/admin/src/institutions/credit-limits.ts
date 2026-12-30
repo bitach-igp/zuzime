@@ -8,8 +8,8 @@ export const isAdmin = (actor: AdminActor): boolean => actor.roles.includes('adm
 
 export const isOpen = (p: Pick<CreditProposalRow, 'status' | 'expiresAt'>, now: Date): boolean => p.status === 'awaiting_second_approval' && Date.parse(p.expiresAt) > now.getTime();
 
-/** The second approval is an admin's, on an open proposal, and never its proposer's. */
-export const canApprove = (p: CreditProposalRow, actor: AdminActor, now: Date): boolean => isAdmin(actor) && isOpen(p, now) && p.proposedBy !== actor.subject;
+/** The second approval is an admin's, on an open proposal, and its proposer's only where one person may (`own`, `ui/own-approval.ts`). */
+export const canApprove = (p: CreditProposalRow, actor: AdminActor, now: Date, own = false): boolean => isAdmin(actor) && isOpen(p, now) && (own || p.proposedBy !== actor.subject);
 
 export type LimitProblem = 'currency' | 'amount' | 'reason' | 'reason_long';
 

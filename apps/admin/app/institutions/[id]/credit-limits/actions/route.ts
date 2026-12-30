@@ -10,6 +10,7 @@ import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
 import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
+import { ownApprovalHere } from '../../../../../src/ui/own-approval.ts';
 
 function errorCode(action: 'propose' | 'approve', e: AdminDataError): string {
   if (e instanceof CreditLimitOutcomeUnknownError) return action === 'propose' ? 'PROPOSE_UNKNOWN' : 'APPROVE_UNKNOWN';
@@ -63,7 +64,7 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
     return to('error=APPROVE_NOT_SENT');
   }
   if (!proposal || !isOpen(proposal, now)) return to('error=NOT_OPEN');
-  if (proposal.proposedBy === by.subject) return to('error=SAME_APPROVER');
+  if (proposal.proposedBy === by.subject && !ownApprovalHere()) return to('error=SAME_APPROVER');
   try {
     const answered = await data.approveCreditLimit(proposal.id, by, now);
     return to(answered.status === 'approved' && answered.limit ? 'done=approved' : 'error=NOT_APPLIED');

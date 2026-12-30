@@ -4,8 +4,9 @@
 // one supersedes it for new members, and members keep the version they joined on. Support reads and changes nothing.
 import { getAdminData } from '../../src/data/index.ts';
 import { money$ } from '../../src/institutions/view.ts';
-import { byPlan, canDecide, errorWords, isFinance, MARKETS, planProblem, problemWords, stateWords, versionKey, workedMonthly } from '../../src/plans/view.ts';
+import { byPlan, canApproveOwn, canDecide, errorWords, isFinance, MARKETS, planProblem, problemWords, stateWords, versionKey, workedMonthly } from '../../src/plans/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../src/ui/own-approval.ts';
 
 export default async function PlansPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const sp = await searchParams;
@@ -99,6 +100,14 @@ export default async function PlansPage({ searchParams }: { searchParams: Promis
                             <button type="submit">Reject</button>
                           </form>
                         </>
+                      ) : canApproveOwn(v, actor, ownApprovalHere()) ? (
+                        <form method="post" action={action} className="inline">
+                          <input type="hidden" name="decision" value="approve" />
+                          <button type="submit" className="primary">
+                            Approve
+                          </button>{' '}
+                          <span className="muted">{OWN_APPROVAL_WORDS}</span>
+                        </form>
                       ) : v.state === 'proposed' && v.proposedBy === actor.subject ? (
                         <span className="muted">Yours: a different finance member decides it.</span>
                       ) : null}

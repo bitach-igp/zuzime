@@ -8,6 +8,7 @@ import { isOpen, isProposer, openProposal, parseProposeForm, parseRejectReason, 
 import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
+import { ownApprovalHere } from '../../../../../src/ui/own-approval.ts';
 
 const pageOf = (id: string) => `/customers/${encodeURIComponent(id)}/risk-tier`;
 const to = (location: string) => new Response(null, { status: 303, headers: { location } });
@@ -66,7 +67,7 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   }
   if (proposal === 'off') return refused(404, 'FEATURE_OFF');
   if (!proposal) return refused(409, 'NOT_OPEN');
-  if (isProposer(proposal, by)) return refused(422, 'SAME_APPROVER');
+  if (isProposer(proposal, by) && !(action === 'approve' && ownApprovalHere())) return refused(422, 'SAME_APPROVER');
   try {
     if (action === 'reject') {
       const answered = await data.rejectRiskTier(proposal.id, reason, by, now);

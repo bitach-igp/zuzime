@@ -8,6 +8,7 @@
 // Lock order: the transfer's row, then the case's row, then the audit chain. A decision locks its request's row before the audit chain.
 import { DomainError, isUuidShape } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -128,7 +129,7 @@ export class FxConversionEnds {
     const req = await this.mine(approvalId);
     if (req.status === 'approved') {
       // Already approved: a repeat after a stop between the decision and the end finishes the work; nobody decides twice.
-      if (by.role !== 'finance' || by.partyId === req.requestedBy) throw new DomainError('FORBIDDEN', 'Only a finance user other than the proposer can complete this request');
+      if (by.role !== 'finance' || (by.partyId === req.requestedBy && !this.approvals.mayApproveOwn(req, by))) throw new DomainError('FORBIDDEN', 'Only a finance user other than the proposer can complete this request');
       await this.execute(req, by, now);
       return this.view(req);
     }
@@ -157,7 +158,7 @@ export class FxConversionEnds {
 
   private async written(what: 'propose' | 'approve' | 'reject', req: ApprovalRequest, by: EndActor, reason: string, now: Date, tx: SqlClient): Promise<void> {
     const { transferId, vendorFilled, statementReference } = req.payload as unknown as Asked;
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `fx_conversion.${what}`, subject: `transfer:${transferId}`, reason, payload: { approvalId: req.id, transferId, vendorFilled, statementReference, status: req.status, requestedBy: req.requestedBy } }, now, inTransaction(tx));
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `fx_conversion.${what}`, subject: `transfer:${transferId}`, reason, payload: { approvalId: req.id, transferId, vendorFilled, statementReference, status: req.status, requestedBy: req.requestedBy, ...(what === 'approve' ? ownApprovalNote(req.requestedBy, by) : {}) } }, now, inTransaction(tx));
   }
 
   /** The newest 50 requests, of one conversion when named. */
@@ -201,7 +202,7 @@ export class FxConversionEnds {
           where dedupe_key = $1 and status in ('open', 'investigating')`,
         [returnedCaseKey(transferId), by.subject ?? by.partyId, now, note, by.partyId],
       );
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_conversion.end', subject: `transfer:${transferId}`, reason, before: { state: 'submitted' }, after: { state: t.state }, payload: { approvalId: req.id, transferId, state: t.state, vendorFilled, statementReference, requestedBy: req.requestedBy } }, now, inTx);
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_conversion.end', subject: `transfer:${transferId}`, reason, before: { state: 'submitted' }, after: { state: t.state }, payload: { approvalId: req.id, transferId, state: t.state, vendorFilled, statementReference, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, { partyId: await this.approvals.completedBy(req.id, tx) }) } }, now, inTx);
     });
   }
 
