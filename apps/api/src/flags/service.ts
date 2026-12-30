@@ -5,6 +5,7 @@
 // may carry an incident (T-0911): member-facing copy that GET /status shows while the kill switch holds.
 // The sign-offs of a flag's switch-on checklist are rows of ops.flag_gate_signoff (T-2294): the state of a gate is its latest row, and only
 // rows after the flag's last change count. "Latest" and "after" are the order of the audit chain, never a clock.
+// A flip to on needs every gate of the flag signed off, at the proposal and again in the transaction that applies it (T-2295).
 import { DomainError, GATE_OUTCOMES, gatesFor, gateSigned, isMoneyFlag, isUuidShape, uuidv7, type GateOutcome } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
@@ -92,6 +93,9 @@ export async function assertProdSimulatorsSafe(appEnv: string, registry: Provide
   assertAuthNotSimulated((port) => registry.bindingFor(port, market)?.mode, market); // T-1176: auth has no flag
 }
 
+/** The deployments (`APP_ENV`) where the checklist is information only (T-2295). In every other, and where none is stated, it holds. */
+const CHECKLIST_INFORMATIONAL_IN: ReadonlySet<string | undefined> = new Set(['local', 'test', 'preview', 'staging']);
+
 /** One change of a flag at a time, held to the end of the transaction. An advisory lock, as a flag at its registry default has no row to lock. */
 const lockFlag = (tx: SqlClient, key: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('flag-state:' || $1, 0))`, [key]);
 
@@ -101,15 +105,19 @@ export class FlagService implements FeatureFlags {
   private readonly db: Database;
   private readonly approvals: ApprovalService;
   private readonly audit: AuditService;
+  /** The deployment as stated (T-2295), `undefined` where it is not: never a default here or at a caller, so that the checklist then holds. */
+  private readonly appEnv: string | undefined;
   constructor(
     db: Database,
     approvals: ApprovalService,
     audit: AuditService,
+    appEnv: string | undefined,
     canTurnOn?: (key: string) => string | undefined,
   ) {
     this.db = db;
     this.approvals = approvals;
     this.audit = audit;
+    this.appEnv = appEnv;
     this.canTurnOn = canTurnOn;
   }
 
@@ -118,6 +126,17 @@ export class FlagService implements FeatureFlags {
   private assertCanTurnOn(key: string, value: boolean): void {
     const why = value ? this.canTurnOn?.(key) : undefined;
     if (why) throw new DomainError('VALIDATION_FAILED', why);
+  }
+
+  /**
+   * Refuses a flip to on while a gate of the flag has no current sign-off, naming those gates (T-2295). The sign-offs are read on `tx`:
+   * where the flip is applied that is after the flag's lock, so a withdrawal either is seen here or waits for the flip.
+   */
+  private async assertGatesSigned(tx: SqlClient, key: string, value: boolean): Promise<void> {
+    if (!value || CHECKLIST_INFORMATIONAL_IN.has(this.appEnv)) return;
+    const current = (await this.signoffs({ db: tx, key })).get(key) ?? [];
+    const missingGates = gatesFor(key).filter((g) => !current.some((s) => s.gate === g.id && gateSigned(g.id, s.outcome))).map((g) => g.id);
+    if (missingGates.length) throw new DomainError('VALIDATION_FAILED', `Flag ${key} cannot go on: its checklist is not signed off (${missingGates.join(', ')})`, { missingGates });
   }
 
   keys(): readonly string[] {
@@ -149,6 +168,7 @@ export class FlagService implements FeatureFlags {
     return this.db.transaction(async (tx) => {
       const current = await this.isOn(key, { db: tx });
       if (current === value) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} is already ${value}`);
+      await this.assertGatesSigned(tx, key, value);
       const req = (await this.waiting(key, value, now, tx)) ?? (await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now, tx), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now, { tx }));
       if (req.status !== 'pending' && req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `A flip of ${key} from its current state was already ${req.status} today`);
       const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'flag_flip', reason, tx }) : req;
@@ -224,17 +244,18 @@ export class FlagService implements FeatureFlags {
     return signoffOf(r.rows[0]!);
   }
 
-  /** By flag key: the latest row of each gate since the flag's last change. A gate with no such row is absent; a withdrawn one says so. */
-  async signoffs(): Promise<Map<string, GateSignoff[]>> {
-    const r = await this.db.query<SignoffRow>(
+  /** By flag key: the latest row of each gate since the flag's last change. A gate with no such row is absent; a withdrawn one says so. `key`: that flag alone. */
+  async signoffs(o: { db?: SqlClient; key?: string } = {}): Promise<Map<string, GateSignoff[]>> {
+    const r = await (o.db ?? this.db).query<SignoffRow>(
       `select distinct on (s.flag_key, s.gate_id) s.*, a.display_name
          from ops.flag_gate_signoff s
          join audit.entry e on e.id = s.audit_id
          join identity.staff_account a on a.id = s.signed_by
          left join ops.flag_state f on f.key = s.flag_key
          left join audit.entry c on c.id = f.audit_id
-        where f.key is null or e.seq > c.seq
+        where (f.key is null or e.seq > c.seq) and ($1::text is null or s.flag_key = $1)
         order by s.flag_key, s.gate_id, e.seq desc`,
+      [o.key ?? null],
     );
     const by = new Map<string, GateSignoff[]>();
     for (const row of r.rows) by.set(row.flag_key, [...(by.get(row.flag_key) ?? []), signoffOf(row)]);
@@ -281,6 +302,7 @@ export class FlagService implements FeatureFlags {
     // The request holds for the state it was made from: the value, and the last change its subject names.
     const before = await this.isOn(key, { db: tx });
     if (before !== from || !req.subject.startsWith(await this.fromState(key, to, tx))) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} has changed since this request was made; propose the change again`);
+    await this.assertGatesSigned(tx, key, to);
     const entry = await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'flag.flip', subject: key, reason, before: { value: before }, after: { value: to }, payload: { approvalId: req.id } }, now, txDb);
     await tx.query(
       `insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ($1, $2, $3, $4, $5)

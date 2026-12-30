@@ -714,7 +714,7 @@ describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
     });
     const base = { db: fdb, registry, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW };
     app = createApp({ ...base, signingKey: await generateSigningKey(), flags });
-    stored = approvalsAsGiven(createApp({ ...base, signingKey: await generateSigningKey() })); // the stored flags, as a process has them
+    stored = approvalsAsGiven(createApp({ ...base, signingKey: await generateSigningKey(), appEnv: 'test' })); // the stored flags, as a process has them
     await fdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL')`, [inst]);
     await app.services.outbound.createEndpoint({ institutionId: inst, url: 'https://hooks.ohr.example/zuz', eventTypes: ['collection.paid'], createdBy: staff }, NOW);
   }, 60_000);

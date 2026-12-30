@@ -65,7 +65,7 @@ beforeEach(async () => {
   const pair = await generateKeyPair('ES256');
   key = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], pii, clock: () => fixedClock(START.toISOString()).now() });
+  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], appEnv: 'test', pii, clock: () => fixedClock(START.toISOString()).now() });
 }, 60_000);
 afterEach(async () => {
   vi.restoreAllMocks();

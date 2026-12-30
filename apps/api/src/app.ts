@@ -342,7 +342,7 @@ function buildServices(o: AppOptions) {
   const transfers = new TransferService(o.db, o.market);
   const approvals = new ApprovalService(o.db, roleStanding);
   const audit = new AuditService(o.db);
-  const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, simulatorFlipGuard(o));
+  const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, o.appEnv, simulatorFlipGuard(o));
   const referral = new ReferralService({ db: o.db, identity, flags });
   const pii = o.pii ?? createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const ceremonyRate = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.authCeremonyRatePerMinute ?? 30 });
@@ -579,7 +579,7 @@ export function createApp(o: AppOptions): App {
   const s = buildServices(o);
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
-  const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, simulatorFlipGuard(o));
+  const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, o.appEnv, simulatorFlipGuard(o));
   const { staffOf } = s;
   const legalService = new LegalService(o.db);
   // T-1222: the per-diem card binding T-1192 resolves; with none bound the service gets no port and every call is FEATURE_OFF.
