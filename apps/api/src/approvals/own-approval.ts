@@ -39,5 +39,11 @@ export function mayApproveOwn(appEnv: string | undefined, request: { kind: Appro
   return request.kind !== 'staff_grant' || (request.scope === 'platform' && by.role === 'admin');
 }
 
-/** For the audit entry of a completed approval: says so when the person who approved is the one who proposed. */
-export const ownApprovalNote = (proposedBy: string, by: { partyId: string }): { approvedOwnProposal?: true } => (proposedBy === by.partyId ? { approvedOwnProposal: true } : {});
+/** The kinds whose proposal is not itself an approval: two other people approve them where two people are needed. */
+export const proposalIsNoApproval = (kind: ApprovalKind): boolean => kind === 'ledger_correction' || kind === 'fx_conversion_end';
+
+/**
+ * For the audit entry of a completed approval: says so when the person who approved is the one who proposed. `by` is that person, so the
+ * caller's own actor only where the entry is written with the decision; an entry a repeat may write asks `ApprovalService.completedBy`.
+ */
+export const ownApprovalNote = (proposedBy: string, by: { partyId: string | undefined }): { approvedOwnProposal?: true } => (proposedBy === by.partyId ? { approvedOwnProposal: true } : {});

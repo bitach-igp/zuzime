@@ -8,6 +8,7 @@ import { mayApproveOwn } from './own-approval.ts';
 import { roleStanding } from './standing.ts';
 
 const NOW = new Date('2026-12-30T09:00:00Z');
+const LATER = new Date('2026-12-30T09:05:00Z');
 const ALONE_IN = ['local', 'preview', 'test', 'staging'];
 const TWO_IN = ['prod', 'production', 'development', 'Staging', '', undefined];
 /** The kinds Zuz staff decide, and the role each takes. */
@@ -127,5 +128,31 @@ describe('the role is read when the proposer approves (T-2124, T-2322)', () => {
     expect((await approvals.get(r.id))!.status).toBe('awaiting_second_approval');
     await db.query('update identity.staff_role set revoked_at = null where staff_id = $1', [by.partyId]);
     expect((await approvals.decide(r.id, by, 'approve', NOW, { expectedKind: 'flag_flip' })).status).toBe('approved');
+  });
+});
+
+describe('who gave the approval that completed a request (T-2322)', () => {
+  it.each(STAFF_KINDS)('%s: the proposer, or the other person, as recorded; nobody while it is open', async (kind, role) => {
+    const approvals = service('staging');
+    const [by, other] = [who(role), who(role)];
+    const own = await proposed(approvals, kind, by);
+    expect(await approvals.completedBy(own.id)).toBeUndefined();
+    await approvals.decide(own.id, by, 'approve', LATER, { expectedKind: kind });
+    expect(await approvals.completedBy(own.id)).toBe(by.partyId);
+
+    const two = await proposed(approvals, kind, by);
+    if (NO_FIRST.includes(kind)) await approvals.decide(two.id, who(role), 'approve', NOW, { expectedKind: kind });
+    await approvals.decide(two.id, other, 'approve', LATER, { expectedKind: kind });
+    expect(await approvals.completedBy(two.id)).toBe(other.partyId);
+  });
+
+  it('another person approved without the role, and the proposer then completed it: the proposer', async () => {
+    const [by, gone] = [who('admin'), who('admin')];
+    // Only the proposer holds the role, so the other approval is recorded and does not count.
+    const approvals = new ApprovalService(db, async (_tx, _r, given) => given.filter((a) => a.partyId === by.partyId), 'staging');
+    const r = await proposed(approvals, 'price_rule', { ...by, role: 'finance' });
+    expect((await approvals.decide(r.id, { ...gone, role: 'finance' }, 'approve', NOW, { expectedKind: 'price_rule' })).status).toBe('awaiting_second_approval');
+    expect((await approvals.decide(r.id, { ...by, role: 'finance' }, 'approve', LATER, { expectedKind: 'price_rule' })).status).toBe('approved');
+    expect(await approvals.completedBy(r.id)).toBe(by.partyId);
   });
 });

@@ -6,15 +6,17 @@ import { providerRows } from '../../src/providers/bindings.ts';
 import { FLAG_AUDIT_EMPTY_COPY, FLAG_AUDIT_RESTRICTED_COPY, FLAG_AUDIT_UNAVAILABLE_COPY, loadFlagAudit } from '../../src/providers/audit-view.ts';
 import { CHECKLIST_INFO_COPY, checklistEnforced } from '../../src/providers/release-gates.ts';
 import { currentActor } from '../../src/ui/actor.ts';
+import { ownApprovalHere } from '../../src/ui/own-approval.ts';
 
 export default async function ProvidersPage() {
   const data = await getAdminData();
   const rows = providerRows(await data.listBindings(), await data.listFlags());
   const audit = await loadFlagAudit(data, await currentActor());
+  const own = ownApprovalHere();
   return (
     <>
       <h1>Providers and flags</h1>
-      <p className="muted">{checklistEnforced(getConfig().ADMIN_ENVIRONMENT) ? 'A flag goes to 100% only when every gate of its checklist is signed off and two admins approve.' : `A flag goes to 100% when two admins approve. ${CHECKLIST_INFO_COPY}`} The kill switch proposes turning a flag off: a second admin approves it, and it never waits for the checklist.</p>
+      <p className="muted">{checklistEnforced(getConfig().ADMIN_ENVIRONMENT) ? `A flag goes to 100% only when every gate of its checklist is signed off and ${own ? 'an approval follows the proposal' : 'two admins approve'}.` : `A flag goes to 100% when ${own ? 'an admin proposes it and the same or another admin approves it' : 'two admins approve'}. ${CHECKLIST_INFO_COPY}`} The kill switch proposes turning a flag off: {own ? 'the same or another admin approves it' : 'a second admin approves it'}, and it never waits for the checklist.</p>
       {audit.kind === 'ok' && audit.restricted ? <p className="muted">{FLAG_AUDIT_RESTRICTED_COPY}</p> : null}
       <table>
         <thead>

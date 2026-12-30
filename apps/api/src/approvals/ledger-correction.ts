@@ -352,10 +352,11 @@ export class LedgerCorrections {
       for (const rule of rules) await rule.lock(tx);
       for (const rule of rules) await rule.require(tx);
     };
+    const approvedBy = await this.approvals.completedBy(req.id, db);
     const entry = async (tx: SqlClient, reversalJournalId: string): Promise<void> => {
       // Ahead of the audit entry: the audit chain's lock stays the last one taken.
       await count?.(tx, reversalJournalId);
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, by) } }, now, inTx(tx));
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, { partyId: approvedBy }) } }, now, inTx(tx));
     };
     await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry, walletsMustHold: true, ...(within ? { within } : {}) });
   }

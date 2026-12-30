@@ -140,7 +140,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
         </div>
         <div className="card">
           <h2>Kill switch</h2>
-          <p className="muted">Proposes turning the flag off. A second admin approves it, and the flag goes off then. It never waits for the checklist. Audited. Use it for RUN-01 provider outages and RUN-06 agent abuse.</p>
+          <p className="muted">Proposes turning the flag off. {ownApproval ? 'The same or another admin approves it' : 'A second admin approves it'}, and the flag goes off then. It never waits for the checklist. Audited. Use it for RUN-01 provider outages and RUN-06 agent abuse.</p>
           <form method="post" action={`${base}/kill`}>
             <button className="danger" type="submit" disabled={!flag.on}>
               Propose turning off now

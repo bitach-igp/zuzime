@@ -18,7 +18,7 @@ import type { TransferKind } from '../transfers/service.ts';
 import type { TransferEvent } from '../transfers/state-machine.ts';
 import { closedRefundKey, refundKey } from '../wallet/load-refunds.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
-import { approveOwn } from '../test-approvals.ts';
+import { approveOwn, stateDeployment } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -925,5 +925,24 @@ describe('one person approves their own proposal outside production (T-2322)', (
     const again = await approveOwn(app, db, approve);
     expect(again).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { reversal: (own.done.body as { reversal: object }).reversal } }, audited: [] });
     expect((await db.query('select 1 from ledger.journal where reverses_id = $1', [jid])).rowCount).toBe(1);
+  });
+
+  // An approval that stands without its reversal: the approval is committed, the posting comes with a later repeat (T-2150).
+  it.each([
+    ['the proposer approved and another finance person\'s repeat posts it', ['fin-1'], 'fin-2', true],
+    ['two others approved and the proposer\'s repeat posts it', ['fin-2', 'fin-3'], 'fin-1', false],
+    ['another person approved, then the proposer, and a third person\'s repeat posts it', ['fin-2', 'fin-1'], 'fin-3', true],
+  ])('%s: the entry says who approved, not who repeated', async (name, approvers, repeats, own) => {
+    const jid = await journal(`orig-repeat-${name}`);
+    const id = body(await propose(jid, `key-repeat-${approvers.join('-')}`))['id'] as string;
+    stateDeployment(app, 'staging');
+    try {
+      for (const who of approvers) await app.services.approvals.decide(id, { partyId: staffOf(db, who).staffId, role: 'finance' }, 'approve', NOW, { expectedKind: 'ledger_correction' });
+      expect((await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, repeats)).status).toBe(200);
+    } finally {
+      stateDeployment(app, undefined);
+    }
+    const [entry] = (await app.services.audit.list(`journal:${jid}`)).filter((e) => e.action === 'ledger_correction.execute');
+    expect([entry!.actorId, entry!.payload?.['approvedOwnProposal']]).toEqual([staffOf(db, repeats).staffId, own ? true : undefined]);
   });
 });

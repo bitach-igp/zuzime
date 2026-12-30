@@ -403,7 +403,9 @@ export class InstitutionDeposits {
       await this.onPosted?.({ id: r.id, institutionId: r.institution_id, amountMinor: amount.minor, currency: r.currency }, now).catch(() => undefined);
     }
     if (updated.rowCount > 0) {
-      await this.d.audit.record({ actorId: approver.partyId, actorRole: approver.role, action: 'institution.deposit.post', subject: r.institution_id, reason: `Deposit ${r.rail} ${r.bank_reference} approved`, after: { amount: toWire(amount), journalId: journal.id }, payload: { depositId: r.id, recordedBy: r.recorded_by, approvedBy: approver.partyId, ...ownApprovalNote(r.recorded_by, approver) } }, now);
+      // This may be a repeat after a stop: who approved is what was recorded, not who is calling.
+      const approvedBy = (r.approval_id && (await this.d.approvals.completedBy(r.approval_id))) || undefined;
+      await this.d.audit.record({ actorId: approver.partyId, actorRole: approver.role, action: 'institution.deposit.post', subject: r.institution_id, reason: `Deposit ${r.rail} ${r.bank_reference} approved`, after: { amount: toWire(amount), journalId: journal.id }, payload: { depositId: r.id, recordedBy: r.recorded_by, approvedBy, ...ownApprovalNote(r.recorded_by, { partyId: approvedBy }) } }, now);
     }
     // The suspense case it was recorded from (T-0631) closes, naming the deposit; keyed by status, so a repeat closes nothing.
     const resolution = `Recorded as deposit ${r.id}`;

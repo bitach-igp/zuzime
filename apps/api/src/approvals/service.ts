@@ -5,7 +5,7 @@
 // A requester takes a request back only through `withdraw` (T-2178). Outside production a Zuz person may approve their own proposal (T-2322, `own-approval.ts`).
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
-import { mayApproveOwn } from './own-approval.ts';
+import { mayApproveOwn, proposalIsNoApproval } from './own-approval.ts';
 import type { Standing } from './standing.ts';
 
 
@@ -188,7 +188,7 @@ export class ApprovalService {
       let mine = 1;
       // T-2322: the proposer's approval of their own request is enough. For the two kinds whose proposal is no approval that is their first
       // decision; for the others it comes after the one their proposal recorded, which stays their only row.
-      const alone = own && (r.kind === 'ledger_correction' || r.kind === 'fx_conversion_end' || (await tx.query('select 1 from ops.approval_decision where request_id = $1 and decided_by = $2', [requestId, by.partyId])).rows.length > 0);
+      const alone = own && (proposalIsNoApproval(r.kind) || (await tx.query('select 1 from ops.approval_decision where request_id = $1 and decided_by = $2', [requestId, by.partyId])).rows.length > 0);
       if (alone) {
         if (this.standing && (await this.standing(tx, toRequest(r), [by])).length === 0) throw new DomainError('FORBIDDEN', 'The role this approval needs is no longer held');
         earlier = Math.max(earlier, r.required - 1);
@@ -254,6 +254,26 @@ export class ApprovalService {
   async get(id: string, client: SqlClient = this.db): Promise<ApprovalRequest | undefined> {
     const r = await client.query<Row>(`select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve') as approvals from ops.approval_request r where id = $1`, [id]);
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
+  }
+
+  /**
+   * Who gave the approval that completed this request, from the recorded decisions; nothing while it is not approved. What an approval does may
+   * be carried out later by somebody else's repeat, so its audit entry asks this and not who is calling (T-2322). The completing decision is
+   * dated as the request's end. The proposer's own approval after their proposal adds no row, so with no other person's at that time it is theirs.
+   */
+  async completedBy(requestId: string, client: SqlClient = this.db): Promise<string | undefined> {
+    const r = await client.query<{ kind: ApprovalKind; requested_by: string; own: boolean; other: string | null }>(
+      `select r.kind, r.requested_by,
+              exists (select 1 from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve' and d.decided_by = r.requested_by) as own,
+              (select d.decided_by from ops.approval_decision d where d.request_id = r.id and d.decision = 'approve' and d.decided_by <> r.requested_by and d.at = r.decided_at
+                order by d.id desc limit 1) as other
+         from ops.approval_request r where r.id = $1 and r.status = 'approved'`,
+      [requestId],
+    );
+    const x = r.rows[0];
+    if (!x) return undefined;
+    // Of these kinds the proposer's decision is always the last one: it completes the request.
+    return proposalIsNoApproval(x.kind) && x.own ? x.requested_by : (x.other ?? x.requested_by);
   }
 
   /** True only when the request exists and is approved (the gate every money action checks before executing). */

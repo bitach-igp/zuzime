@@ -202,7 +202,7 @@ export class FxConversionEnds {
           where dedupe_key = $1 and status in ('open', 'investigating')`,
         [returnedCaseKey(transferId), by.subject ?? by.partyId, now, note, by.partyId],
       );
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_conversion.end', subject: `transfer:${transferId}`, reason, before: { state: 'submitted' }, after: { state: t.state }, payload: { approvalId: req.id, transferId, state: t.state, vendorFilled, statementReference, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, by) } }, now, inTx);
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_conversion.end', subject: `transfer:${transferId}`, reason, before: { state: 'submitted' }, after: { state: t.state }, payload: { approvalId: req.id, transferId, state: t.state, vendorFilled, statementReference, requestedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, { partyId: await this.approvals.completedBy(req.id, tx) }) } }, now, inTx);
     });
   }
 
