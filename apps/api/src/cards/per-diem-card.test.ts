@@ -268,9 +268,9 @@ describe('PerDiemCardService (T-1221)', () => {
     expect(notify.sent.every((s) => s.to === PHONE)).toBe(true);
   });
 
-  it('TST-CRD-005: the surface is exactly card, freeze and unfreeze (no limit, merchant or category block)', () => {
+  it('TST-CRD-005: the surface is exactly card, detailsToken, freeze and unfreeze (no limit, merchant or category block)', () => {
     const names = Object.getOwnPropertyNames(PerDiemCardService.prototype).filter((n) => n !== 'constructor');
-    expect([...names].sort()).toEqual(['card', 'freeze', 'unfreeze']);
+    expect([...names].sort()).toEqual(['card', 'detailsToken', 'freeze', 'unfreeze']);
     expect(names.some((n) => /limit|merchant|categor|block/i.test(n))).toBe(false);
   });
 });

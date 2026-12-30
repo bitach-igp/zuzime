@@ -2,6 +2,7 @@
 // unfreezes it, over PerDiemCardService (T-1221), behind `wallet.perDiem`. Freeze needs no step-up; unfreeze needs one younger than 5 minutes
 // (REQ-AUTH-006) and is refused in a recovery hold (T-2122). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
 // before a missing step-up. Answers carry no vendor id, no card ref and no balance.
+// T-2280: `perDiemCardDetailsToken` always needs a step-up and is refused in a recovery hold: with the number and code a card can be spent.
 // T-1960: the refusal of the list says whether the member sent from a per-diem lately, so that switching per-diem off makes no repeat silent.
 // T-2048: the list names the other enrolments the member sent from lately, so that the sends of one that has ended are still read.
 import { DomainError } from '@zuz/domain';
@@ -74,6 +75,13 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
       const p = requirePrincipal(req);
       await requireOn();
       return ok(await d.service.card(p.partyId, req.params['id'] ?? ''));
+    }),
+    perDiemCardDetailsToken: route(async (req) => {
+      const p = requirePrincipal(req);
+      await requireOn();
+      await requireStepUp(d.stepUp, req);
+      assertNotRestricted(p, 'card_details', req.now);
+      return ok(await d.service.detailsToken(p.partyId, req.params['id'] ?? '', req.now));
     }),
     setPerDiemCardStatus: route(async (req) => {
       const p = requirePrincipal(req);

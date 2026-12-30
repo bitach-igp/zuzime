@@ -14,7 +14,7 @@
 //   acted between our read and our POST) is answered by a second READ: the target is success, another end is `ILLEGAL_TRANSITION`, anything else is
 //   `PROVIDER_UNAVAILABLE`. A 404 is `UNKNOWN_CARD`. A 401, 403, 429, 5xx, a transport error, an unreadable body and a status we do not model (`Inactive`,
 //   `SuspectedFraud`, a word we do not know) are `PROVIDER_UNAVAILABLE` with FIXED text and bind no key: Crowded's own message can echo what we sent.
-// - Only `cardId`, `depositProduct` and `status` of an answer are read. `last4Digits`, `expirationDate`, `contactName` and every other field are never read,
+// - Only `cardId`, `depositProduct` and `status` of an answer are read (and `contactId`, for `detailsToken` alone). `last4Digits`, `expirationDate`, `contactName` and every other field are never read,
 //   returned, stored or put in an error; the result is `{ status }`.
 // - Keys: the KeyLedger holds `card:key:<key>` bound to an HMAC-SHA256 of `(action, ref)` under a secret `hmacKey` (32+ characters, no default) and the status
 //   the key answered; nothing else. The same key and input replays with NO request; another action or card under the key is `IDEMPOTENCY_CONFLICT` with none.
@@ -29,6 +29,11 @@
 //   before the first row is yielded: a status we do not know, an amount that is not whole non-negative cents, an id that is not `[A-Za-z0-9_-]{1,64}`, a row
 //   of another card or a timestamp that is not a date fails the read whole (`PROVIDER_UNAVAILABLE`, fixed text). Only `id`, `cardId`, `amount`, `status`,
 //   `recurring`, `createdAt` and `merchant.mcc` are read; the merchant's name and location and the decline reason are never read. The ref is `a:<chapter>:<card>:<id>`.
+// - `detailsToken` (T-2280) reads the card, as above, and for an Active or Frozen one sends `POST /chapters/{c}/contacts/{contactId}/embedded-token` (no body;
+//   api-inventory 4.13) for the `contactId` that read named: never a contact from a caller. Only `accessToken` and `expiresIn` (seconds) of the answer are
+//   read; the expiry is counted from before the call. An answer that is not a token in the bearer alphabet with a positive whole number of seconds is
+//   `PROVIDER_UNAVAILABLE`, and so is every failure of that call, a 404 included (the card was just read). Checked against the fake only: that the vendor's
+//   component takes this token is README question 69. The token is returned once and is in no ledger, log or error.
 import {
   authorizationWindow,
   cardTransition,
@@ -38,6 +43,8 @@ import {
   type MemberCardAuthorization,
   type MemberCardAuthorizationStatus,
   type MemberCardAuthorizationWindow,
+  type MemberCardDetailsPort,
+  type MemberCardDetailsToken,
   type MemberCardErrorCode,
   type MemberCardPort,
   type MemberCardResult,
@@ -53,6 +60,8 @@ export interface CrowdedMemberCardsOptions {
   hmacKey: string;
   /** Remembers key bindings. In memory by default; production wires one that persists (as for the other Crowded adapters). */
   ledger?: KeyLedger;
+  /** The clock a details token's expiry is counted on. */
+  now?: () => Date;
 }
 
 const KEY = { min: 8, max: 128 };
@@ -67,6 +76,8 @@ const STATUS: Record<string, MemberCardStatus> = { active: 'active', frozen: 'fr
 const PATH: Record<MemberCardAction, string> = { freeze: 'freeze', unfreeze: 'unfreeze', close: 'close', lost: 'report-lost', stolen: 'report-stolen' };
 const STATUSES = new Set<string>(Object.values(STATUS));
 const AUTH_STATUS: Record<string, MemberCardAuthorizationStatus> = { authorized: 'authorized', completed: 'completed', canceled: 'canceled', declined: 'declined' };
+/** The characters of a bearer token (RFC 6750); a JWT is made of them. */
+const TOKEN = /^[A-Za-z0-9._~+/=-]{1,8192}$/;
 const VENDOR_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 interface Target {
@@ -74,16 +85,18 @@ interface Target {
   id: string;
 }
 
-export class CrowdedMemberCards implements MemberCardPort {
+export class CrowdedMemberCards implements MemberCardPort, MemberCardDetailsPort {
   private readonly c: CrowdedClient;
   private readonly key: string;
   private readonly ledger: KeyLedger;
+  private readonly now: () => Date;
   private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(opts: CrowdedMemberCardsOptions) {
     if (typeof opts.hmacKey !== 'string' || opts.hmacKey.length < 32) throw new Error('CrowdedMemberCards needs an hmacKey of at least 32 characters');
     this.c = opts.client;
     this.key = opts.hmacKey;
+    this.now = opts.now ?? (() => new Date());
     this.ledger = guardLedger(opts.ledger ?? new InMemoryKeyLedger(), () => fail('PROVIDER_UNAVAILABLE', UNAVAILABLE));
   }
 
@@ -105,6 +118,26 @@ export class CrowdedMemberCards implements MemberCardPort {
 
   async cardStatus(cardRef: string): Promise<MemberCardResult> {
     return { status: await this.read(this.target(cardRef)) };
+  }
+
+  async detailsToken(cardRef: string): Promise<MemberCardDetailsToken> {
+    const t = this.target(cardRef);
+    const { status, contactId } = await this.card(t);
+    if (status !== 'active' && status !== 'frozen') return fail('ILLEGAL_TRANSITION', 'The card has ended');
+    if (typeof contactId !== 'string' || !VENDOR_ID.test(contactId)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+    const asked = this.now().getTime();
+    try {
+      const d = (await this.c.post(`/chapters/${t.chapterId}/contacts/${contactId}/embedded-token`)).data;
+      const token = isRecord(d) ? d['accessToken'] : undefined;
+      const seconds = isRecord(d) ? d['expiresIn'] : undefined;
+      if (typeof token === 'string' && TOKEN.test(token) && typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0) {
+        // A date out of range throws here, and is refused below.
+        return { token, expiresAt: new Date(asked + seconds * 1000).toISOString() };
+      }
+    } catch {
+      // The same fixed answer whatever failed.
+    }
+    return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
   }
 
   async *authorizations(input: MemberCardAuthorizationWindow): AsyncGenerator<MemberCardAuthorization> {
@@ -168,12 +201,18 @@ export class CrowdedMemberCards implements MemberCardPort {
 
   /** The card's status, from `GET`. A card that is not a per-diem card of this chapter is unknown; a status we do not model is not guessed. */
   private async read(t: Target): Promise<MemberCardStatus> {
+    return (await this.card(t)).status;
+  }
+
+  /** `read`, with the contact the card belongs to as the vendor sent it (used only by `detailsToken`; never returned to a caller). */
+  private async card(t: Target): Promise<{ status: MemberCardStatus; contactId: unknown }> {
     try {
       const r = await this.c.get(`/chapters/${t.chapterId}/cards/${t.id}`);
       const card = r.data;
       if (!isRecord(card) || String(card['cardId']) !== t.id) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       if (low(card['depositProduct']) !== 'perdiem') return fail('UNKNOWN_CARD', 'Unknown card');
-      return STATUS[low(card['status'])] ?? fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      const status = STATUS[low(card['status'])] ?? fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      return { status, contactId: card['contactId'] };
     } catch (e) {
       throw this.failure(e);
     }

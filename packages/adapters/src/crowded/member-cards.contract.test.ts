@@ -15,7 +15,7 @@ import {
   type MemberCardPort,
   type MemberCardStatus,
 } from '@zuz/ports';
-import { memberCardContract } from '@zuz/ports/contracts';
+import { memberCardContract, memberCardDetailsContract } from '@zuz/ports/contracts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
 import { InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
@@ -85,6 +85,12 @@ memberCardContract('crowded member cards (fake)', make, {
     cancel: (p, ref) => w(p).fake.setAuthorizationStatus(ref.split(':')[3]!, 'Canceled'),
     complete: (p, ref) => w(p).fake.setAuthorizationStatus(ref.split(':')[3]!, 'Completed'),
   },
+});
+
+memberCardDetailsContract('crowded member cards (fake)', make, {
+  addCard: (p, status = 'active') => w(p).card(VENDOR[status]).ref,
+  setStatus: (p, ref, status) => w(p).fake.setCardStatus(idOf(ref), VENDOR[status]),
+  applied: (p, ref) => w(p).fake.cardApplied(idOf(ref)),
 });
 
 // ---- the adapter's own cases ------------------------------------------------------------------------------------
@@ -560,5 +566,87 @@ describe('CrowdedMemberCards authorizations (T-1445, TST-CRD-005)', () => {
     expect((await sandbox(`/${a}/cancel`, {})).body.data?.status).toBe('Canceled');
     expect([(await sandbox(`/${a}/cancel`, {})).status, (await sandbox(`/${a}/increase`, { amount: usd(1n), recurring: false })).status]).toEqual([409, 409]);
     expect((await sandbox('/999999/cancel', {})).status).toBe(404);
+  });
+});
+
+describe('CrowdedMemberCards: the details token (T-2280, TST-CRD-002, REQ-CRD-002)', () => {
+  const EMBED = /\/contacts\/[^/]+\/embedded-token$/;
+  const NOW = new Date('2026-12-30T09:00:00.000Z');
+  const withClock = (over: Over = {}) => {
+    const h = harness(over);
+    return { ...h, adapter: new CrowdedMemberCards({ client: h.client, hmacKey: MAC_KEY, ledger: h.ledger, now: () => NOW }) };
+  };
+  const answer = (data: unknown) => rewrite('POST', EMBED, () => json(200, { data }));
+
+  it('reads the card, then asks once for a token for that card\'s own contact, and dates the expiry from before the call', async () => {
+    const h = withClock({ wrap: answer({ accessToken: 'aaa.bbb.ccc', tokenId: 'tid-1', expiresIn: 90 }) });
+    const { id, ref } = h.card();
+    expect(await h.adapter.detailsToken(ref)).toEqual({ token: 'aaa.bbb.ccc', expiresAt: '2026-12-30T09:01:30.000Z' });
+    expect(h.fake.calls.map((c) => [c.method, c.path])).toEqual([
+      ['GET', `/chapters/${h.chapter}/cards/${id}`],
+      ['POST', `/chapters/${h.chapter}/contacts/0190a0a0-0000-7000-8000-00000000c0de/embedded-token`],
+    ]);
+  });
+
+  it('keeps the token out of the key ledger, and nothing of the card, the contact or the token id comes out', async () => {
+    const ledger = new InMemoryKeyLedger();
+    const put = vi.spyOn(ledger, 'put');
+    const claim = vi.spyOn(ledger, 'putIfAbsent');
+    const h = withClock({ ledger });
+    const { ref } = h.card();
+    const text = JSON.stringify(await h.adapter.detailsToken(ref));
+    for (const leak of [...LEAKS, 'tokenId']) expect(text).not.toContain(leak);
+    expect(put).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it('asks for no token for a wallet or checking card, one that has ended, or one in a status the port does not model', async () => {
+    const h = withClock();
+    for (const [status, product, code] of [
+      ['Active', 'wallet', 'UNKNOWN_CARD'],
+      ['Active', 'checking', 'UNKNOWN_CARD'],
+      ['ClosedByCustomer', 'perdiem', 'ILLEGAL_TRANSITION'],
+      ['Lost', 'perdiem', 'ILLEGAL_TRANSITION'],
+      ['Stolen', 'perdiem', 'ILLEGAL_TRANSITION'],
+      ['Inactive', 'perdiem', 'PROVIDER_UNAVAILABLE'],
+      ['SuspectedFraud', 'perdiem', 'PROVIDER_UNAVAILABLE'],
+    ] as const) await expect(h.adapter.detailsToken(h.card(status, product).ref), `${status} ${product}`).rejects.toMatchObject({ code });
+    expect(h.posts()).toEqual([]);
+  });
+
+  it.each([undefined, null, '', '../x', 'a b', 'x'.repeat(65), 7.5, {}])('asks for no token when the card names no usable contact (%j)', async (contactId) => {
+    const h = withClock({
+      wrap: rewrite('GET', /\/cards\/\d+$/, async (real) => {
+        const body = (await real.json()) as { data: Record<string, unknown> };
+        return json(200, { data: { ...body.data, contactId } });
+      }),
+    });
+    await expect(h.adapter.detailsToken(h.card().ref)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(h.posts()).toEqual([]);
+  });
+
+  it.each([
+    ['no token', { expiresIn: 60 }],
+    ['an empty token', { accessToken: '', expiresIn: 60 }],
+    ['a token with markup', { accessToken: 'a"><b', expiresIn: 60 }],
+    ['a token of another type', { accessToken: 7, expiresIn: 60 }],
+    ['no expiry', { accessToken: 'aaa.bbb.ccc' }],
+    ['a past expiry', { accessToken: 'aaa.bbb.ccc', expiresIn: -1 }],
+    ['an expiry of zero', { accessToken: 'aaa.bbb.ccc', expiresIn: 0 }],
+    ['an expiry in text', { accessToken: 'aaa.bbb.ccc', expiresIn: '60' }],
+    ['an expiry no date holds', { accessToken: 'aaa.bbb.ccc', expiresIn: Number.MAX_SAFE_INTEGER }],
+    ['not an object', ['aaa.bbb.ccc']],
+  ])('does not believe an answer with %s: PROVIDER_UNAVAILABLE with fixed text', async (_what, data) => {
+    const h = withClock({ wrap: answer(data) });
+    const e = await attempt(h.adapter.detailsToken(h.card().ref));
+    expect(e).toBeInstanceOf(MemberCardError);
+    expect(e).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: UNAVAILABLE });
+  });
+
+  it.each([400, 401, 403, 404, 429, 500])('answers PROVIDER_UNAVAILABLE when the token call answers %i, once, with none of the vendor\'s words', async (status) => {
+    const h = withClock({ wrap: rewrite('POST', EMBED, () => json(status, { message: 'contact 0190a0a0 refused' })) });
+    const e = await attempt(h.adapter.detailsToken(h.card().ref));
+    expect(e).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: UNAVAILABLE });
+    expect(h.posts()).toHaveLength(1);
   });
 });

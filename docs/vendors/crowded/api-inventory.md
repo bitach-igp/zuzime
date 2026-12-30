@@ -258,6 +258,8 @@ Stated by the vendor 2026-12-22, not yet observed: a transaction row for a payme
 
 ### 4.13 Embedded tokens (1)
 
+Built from it: `CrowdedMemberCards.detailsToken` (T-2280), checked against the fake only. The page that would hold `<crowded-card>` is not built (4.16, README question 69).
+
 | Method | Path | Purpose | Key request fields | Key response fields |
 |---|---|---|---|---|
 | POST | /api/v1/chapters/{chapterId}/contacts/{contactId}/embedded-token | Create a short-lived JWT scoped to one contact, for embedded Crowded UI. Generating a new token invalidates the previous one. Server-side only | none (uses `partner_jwt`) | `accessToken`, `tokenId`, `expiresIn` (seconds) |

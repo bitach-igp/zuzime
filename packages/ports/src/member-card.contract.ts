@@ -3,7 +3,7 @@
 // changed through `controls` (the vendor's side), never through the port, and the table of legal moves is written out here on its
 // own, not read back from `cardTransition`, so a wrong table fails here.
 import { describe, expect, it, vi } from 'vitest';
-import { MemberCardError, type MemberCardAction, type MemberCardAuthorization, type MemberCardPort, type MemberCardResult, type MemberCardStatus } from './member-card.ts';
+import { isIsoInstant, isMemberCardDetailsPort, MemberCardError, type MemberCardAction, type MemberCardAuthorization, type MemberCardPort, type MemberCardResult, type MemberCardStatus } from './member-card.ts';
 
 export interface MemberCardContractOptions {
   controls: {
@@ -40,6 +40,63 @@ const TABLE: Record<MemberCardStatus, Record<MemberCardAction, MemberCardStatus 
   lost: { freeze: X, unfreeze: X, close: X, lost: 'lost', stolen: X },
   stolen: { freeze: X, unfreeze: X, close: X, lost: X, stolen: 'stolen' },
 };
+
+/** The details token (T-2280, TST-CRD-002). Its own suite: `MemberCardDetailsPort` is a sibling of `MemberCardPort`, held by the same object. */
+export function memberCardDetailsContract(name: string, make: () => MemberCardPort, controls: Pick<MemberCardContractOptions['controls'], 'addCard' | 'setStatus' | 'applied'>): void {
+  describe(`MemberCardDetailsPort contract: ${name}`, () => {
+    const c = controls;
+    const both = () => {
+      const port = make();
+      if (!isMemberCardDetailsPort(port)) throw new Error('the port has no detailsToken');
+      return { port, details: port };
+    };
+    const attempt = (p: Promise<unknown>) => p.then((v) => v, (e: unknown) => e);
+
+    it('gives an active and a frozen card a token and the instant it expires, and nothing else; the card is not changed', async () => {
+      const { port, details } = both();
+      for (const status of ['active', 'frozen'] as const) {
+        const card = c.addCard(port, status);
+        const t = await details.detailsToken(card);
+        expect(Object.keys(t).sort(), status).toEqual(['expiresAt', 'token']);
+        expect(t.token.length, status).toBeGreaterThan(0);
+        expect(t.token, status).not.toContain(card);
+        expect(isIsoInstant(t.expiresAt), status).toBe(true);
+        expect(await port.cardStatus(card), status).toEqual({ status });
+        expect(c.applied(port, card), status).toBe(0);
+      }
+    });
+
+    it('gives a new token each time, never the last one again', async () => {
+      const { port, details } = both();
+      const card = c.addCard(port);
+      expect((await details.detailsToken(card)).token).not.toBe((await details.detailsToken(card)).token);
+    });
+
+    it('gives none for a card that has ended, wherever it was ended: ILLEGAL_TRANSITION', async () => {
+      const { port, details } = both();
+      for (const status of ['closed', 'lost', 'stolen'] as const) {
+        const card = c.addCard(port);
+        await details.detailsToken(card);
+        c.setStatus(port, card, status);
+        const e = await attempt(details.detailsToken(card));
+        expect(e, status).toBeInstanceOf(MemberCardError);
+        expect(e, status).toMatchObject({ code: 'ILLEGAL_TRANSITION' });
+        expect((e as Error).message, status).not.toContain(card);
+      }
+    });
+
+    it('answers UNKNOWN_CARD for a malformed, cross-chapter or unknown ref', async () => {
+      const { port, details } = both();
+      const card = c.addCard(port);
+      const [, chapter, id] = card.split(':');
+      for (const ref of ['', 'k:', `${card}:x`, ` ${card}`, `k:no-such-chapter:${id}`, `k:${chapter}:no-such-id`, `k:${chapter}:../x`, `d:${chapter}:${id}`, undefined, null, 7] as unknown as string[]) {
+        const e = await attempt(details.detailsToken(ref));
+        expect(e, String(ref)).toBeInstanceOf(MemberCardError);
+        expect(e, String(ref)).toMatchObject({ code: 'UNKNOWN_CARD' });
+      }
+    });
+  });
+}
 
 export function memberCardContract(name: string, make: () => MemberCardPort, opts: MemberCardContractOptions): void {
   describe(`MemberCardPort contract: ${name}`, () => {

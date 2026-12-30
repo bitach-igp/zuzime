@@ -835,6 +835,11 @@ export class FakeCrowded {
       const rows = this.contacts.filter((c) => c.chapterId === ch.id && (!s || [c.firstName, c.lastName, c.email, c.mobile].some((f) => f.toLowerCase().includes(s))));
       return this.page(rows.map((c) => this.contactJson(c)), q);
     }
+    if ((m = rest.match(/^contacts\/([^/]+)\/embedded-token$/)) && method === 'POST') {
+      // T-2280 (inventory 4.13): the contact must belong to the chapter; a new token each time. The lifetime is the fake's own: the docs give none.
+      if (!this.contacts.some((x) => x.chapterId === ch.id && String(x.id) === m![1]) && !this.cards.some((x) => x.chapterId === ch.id && this.cardJson(x)['contactId'] === m![1])) return err(404, 'Contact not found', undefined, 'NotExistError');
+      return ok({ accessToken: `fake.${this.id('embed')}.token`, tokenId: this.id('tid'), expiresIn: 300 });
+    }
     if ((m = rest.match(/^contacts\/([^/]+)$/)) && method === 'GET') {
       const c = this.contacts.find((x) => x.chapterId === ch.id && String(x.id) === m![1]);
       return c ? ok(this.contactJson(c)) : err(404, 'Contact not found', undefined, 'NotExistError');

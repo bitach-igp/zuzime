@@ -39,6 +39,10 @@
 // (a list that cannot promise that fails whole, never half). A malformed, foreign or non-per-diem card ref is `UNKNOWN_CARD` and a window that is
 // not two ISO-8601 instants with `from <= to` is `VALIDATION_FAILED`, both before any vendor call, and both when the list is first read (it is an
 // async iterable). An amount of zero is allowed (a $0 card-verification authorization exists). Nothing calls it until T-1446 (dormant).
+//
+// `detailsToken` (T-2280, REQ-CRD-002) is a SEPARATE port, `MemberCardDetailsPort`, held by the same object and found by its own guard, so a card
+// binding without it still freezes and reads. It answers a short-lived token for the bank partner's own card component and the instant it expires.
+// The token is a secret: a caller hands it to the card's owner and never stores or logs it. No card data comes with it.
 import type { ErrorCode, Money } from '@zuz/domain';
 
 /** Crowded's Active, Frozen, ClosedByCustomer, Lost and Stolen. Only `active` can spend; `closed`, `lost` and `stolen` are final. */
@@ -90,6 +94,20 @@ export interface MemberCardPort {
   cardStatus(cardRef: string): Promise<MemberCardResult>;
   /** The card's authorizations with `from <= createdAt < to`, oldest first, each once. Takes no key. Errors surface when the iterable is read. */
   authorizations(input: MemberCardAuthorizationWindow): AsyncIterable<MemberCardAuthorization>;
+}
+
+/** A short-lived token for the vendor's card component, and when it expires (ISO-8601 UTC). Never stored, never logged. */
+export interface MemberCardDetailsToken {
+  token: string;
+  expiresAt: string;
+}
+
+export interface MemberCardDetailsPort {
+  /**
+   * A new token for an active or a frozen card; it ends the one given before. A closed, lost or stolen card is `ILLEGAL_TRANSITION`, a ref that is not
+   * a card of this port `UNKNOWN_CARD`. Takes no key: each call is a new token.
+   */
+  detailsToken(cardRef: string): Promise<MemberCardDetailsToken>;
 }
 
 export type MemberCardErrorCode = 'VALIDATION_FAILED' | 'UNKNOWN_CARD' | 'ILLEGAL_TRANSITION' | 'IDEMPOTENCY_CONFLICT' | 'PROVIDER_UNAVAILABLE';
@@ -163,4 +181,9 @@ export function isMemberCardPort(port: unknown): port is MemberCardPort {
     typeof p.reportStolen === 'function' &&
     typeof p.cardStatus === 'function'
   );
+}
+
+/** True when a card binding can also give a details token (T-2280). */
+export function isMemberCardDetailsPort(port: unknown): port is MemberCardDetailsPort {
+  return typeof (port as Partial<Record<keyof MemberCardDetailsPort, unknown>> | null | undefined)?.detailsToken === 'function';
 }
