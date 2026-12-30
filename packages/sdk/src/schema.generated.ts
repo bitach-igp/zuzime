@@ -988,6 +988,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/flags/{key}/gates": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Sign off one gate of a flag's switch-on checklist, or withdraw its sign-off
+         * @description REQ-ADM-002, REQ-AUTH-006 (T-2294). Stores the sign-off with its audit entry, in one transaction. The state of a gate is its latest sign-off, and a sign-off counts for one switch-on: after the flag changes, its checklist starts again. A gate that is not one of this flag's is VALIDATION_FAILED; `not_applicable` is taken for `staff7`, `pilot14` and `analytics` alone. A repeat of the Idempotency-Key answers the first sign-off. Staff token with the admin role only. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["signFlagGate"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/fx/conversion-ends": {
         readonly parameters: {
             readonly query?: never;
@@ -6519,6 +6539,8 @@ export interface components {
             readonly money: boolean;
             readonly owner: string;
             readonly pendingFlip?: components["schemas"]["ApprovalRequest"];
+            /** @description The latest sign-off of each gate since the flag last changed; a gate with none is absent. This API always sends the list. */
+            readonly signoffs?: readonly components["schemas"]["FlagGateSignoff"][];
             readonly value: boolean;
         };
         readonly AdminHeldPayout: {
@@ -7268,6 +7290,18 @@ export interface components {
             readonly receipt?: components["schemas"]["Receipt"];
             /** @enum {string} */
             readonly status: "due" | "paid" | "waived";
+        };
+        /** @enum {string} */
+        readonly FlagGateOutcome: "met" | "not_applicable" | "withdrawn";
+        readonly FlagGateSignoff: {
+            /** Format: date-time */
+            readonly at: string;
+            /** @description The name of the person who signed */
+            readonly by: string;
+            readonly gate: string;
+            /** @description Staff text: show it as text */
+            readonly note: string;
+            readonly outcome: components["schemas"]["FlagGateOutcome"];
         };
         readonly FunderCard: {
             readonly controls: {
@@ -11257,6 +11291,45 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly signFlagGate: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly key: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description One of the gates of this flag */
+                    readonly gate: string;
+                    /** @description Where the evidence is. Plain text. */
+                    readonly note: string;
+                    readonly outcome: components["schemas"]["FlagGateOutcome"];
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The sign-off */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FlagGateSignoff"];
                 };
             };
             readonly 401: components["responses"]["Problem"];

@@ -1,5 +1,6 @@
-h1:ckVInGMgnDeaagXaHTTyZLMb+ZhCZ77nGfw2SfSZ40c=
+h1:d7/XKZ12Me8s7D3BMq6zatRjTlE0HLzqdnZPQ0gpGJM=
 0001_init.sql h1:TRhxtdbjNpF1v4CT2LPKAlH3njSYGBj31RRNTltrnGA=
 0002_club_jit_grants.sql h1:UYHBBu4Tr0qBh9PuiKhxEUuJ7M4gxzOYxMRlXbby+oc=
 0003_drift_resume_index.sql h1:RVg7Iefg+UxNHzmcmGAPLgMMZKy+pAMxaB9++Ya6gPQ=
 0004_assign_key_index.sql h1:k+dllfcw4YuDYOX9rWmIBR9MZ0vl5Hzn9McSPuFtP3s=
+0005_flag_gate_signoff.sql h1:RYVB3oiZ29cpN5jciD4oWX6DAwqNN2BxaCaMqgovRBM=
