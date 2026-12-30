@@ -1661,17 +1661,18 @@ describe('US_BANKING_SANDBOX_LINK (T-2257, REQ-INS-022)', () => {
 
 // T-1825: the events port's keys.
 describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
-  const inHouse = { ...env, PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' };
+  const KEY = 'arn:aws:kms:il-central-1:111111111111:key/00000000-0000-0000-0000-000000000000';
+  const inHouse = { ...env, PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', EVENTS_SECRET_KMS_KEY_ID: KEY, AWS_REGION: 'il-central-1' };
   const loaders = [['api', loadApiConfig], ['worker', loadWorkerConfig]] as const;
 
-  it.each(loaders)('%s: sim is the default and needs nothing; in-house takes the prefix and the region', (_name, load) => {
+  it.each(loaders)('%s: sim is the default and needs nothing; in-house takes the prefix, the key and the region', (_name, load) => {
     expect(load(env).PROVIDER_EVENTS).toBe('sim');
     expect(load({ ...env, PROVIDER_EVENTS: 'sim' }).EVENTS_SECRET_PREFIX).toBeUndefined();
-    expect(load(inHouse)).toMatchObject({ PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', AWS_REGION: 'il-central-1' });
+    expect(load(inHouse)).toMatchObject({ PROVIDER_EVENTS: 'in-house', EVENTS_SECRET_PREFIX: 'zuz/webhooks-do-not-print', EVENTS_SECRET_KMS_KEY_ID: KEY, AWS_REGION: 'il-central-1' });
   });
 
   it.each(loaders)('%s: in-house without a key is refused by its name', (_name, load) => {
-    for (const key of ['EVENTS_SECRET_PREFIX', 'AWS_REGION'] as const) {
+    for (const key of ['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID', 'AWS_REGION'] as const) {
       const err = thrown(() => load({ ...inHouse, [key]: undefined }));
       expect([...err.missing, ...err.invalid].join(' ')).toContain(key);
       expect(err.message).not.toContain('do-not-print');
@@ -1686,6 +1687,15 @@ describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
       expect(err.invalid.join(' '), bad).toContain('EVENTS_SECRET_PREFIX');
       expect(err.message, bad).not.toContain('do-not-print');
       expect(err.message, bad).not.toContain('do not print');
+    }
+  });
+
+  it.each(loaders)('%s: the key is one KMS key by its ARN or id, never an alias, and is never quoted (T-2186)', (_name, load) => {
+    for (const ok of [KEY, '00000000-0000-0000-0000-000000000000', `mrk-${'0'.repeat(32)}`]) expect(load({ ...inHouse, EVENTS_SECRET_KMS_KEY_ID: ok }).EVENTS_SECRET_KMS_KEY_ID).toBe(ok);
+    for (const bad of ['alias/aws/secretsmanager', 'alias/do-not-print', 'arn:aws:kms:il-central-1:111111111111:alias/do-not-print', 'do-not-print', `${KEY}/do-not-print`]) {
+      const err = thrown(() => load({ ...inHouse, EVENTS_SECRET_KMS_KEY_ID: bad }));
+      expect(err.invalid.join(' '), bad).toContain('EVENTS_SECRET_KMS_KEY_ID');
+      expect(err.message, bad).not.toContain('do-not-print');
     }
   });
 
