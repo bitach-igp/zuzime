@@ -14,6 +14,8 @@ describe('release gates (T-0902)', () => {
     expect(gatesFor('esim.airalo').map((g) => g.id)).toEqual(['tests', 'contract7', 'security', 'disclosures', 'runbook', 'analytics', 'staff7', 'pilot14']);
     expect(gatesFor('wallet.enabled').map((g) => g.id)).toContain('pentest');
     expect(gatesFor('p2p.enabled').map((g) => g.id)).toContain('bankDisclosures');
+    // T-2305: funding beneficiaries' per-diems is a money flag of its own.
+    expect(gatesFor('institutions.perDiemFunding').map((g) => g.id)).toEqual(gatesFor('institutions.money').map((g) => g.id));
   });
 
   it('a flip to on is ready only with every gate ticked and two distinct approvers; off never waits on gates', () => {

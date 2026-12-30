@@ -2,7 +2,7 @@
 // the institution's own finance staff. With institutions.money off it answers FEATURE_OFF; over ₪5,000 the
 // run waits until a second finance member asks for the same run (REQ-INS-004); each payment is an allowance
 // transfer keyed by the run and the member; a rerun pays nobody twice.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -15,6 +15,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { workflowId } from './allowance/workflow.ts';
 import { nextRunDate } from './allowance-runs.ts';
 import { signedUp } from '../test-accounts.ts';
@@ -346,6 +347,7 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
   let pdStepUp = '';
   let pdN = 0;
   let pdFinanceParty = '';
+  let pdFlags: StaticFlags;
 
   const runPd = (institution: string, body: unknown, stepUp = pdStepUp) =>
     dispatch(pd, { method: 'POST', url: `/v1/institutions/${institution}/allowance-runs`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `run-${uuidv7()}`, 'x-step-up': stepUp }, rawBody: JSON.stringify(body), now: NOW });
@@ -393,7 +395,7 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     pdHost.registry.register('member-account', 'simulator', () => sim);
     pdHost.registry.bind({ capability: 'member-account', market: 'IL', provider: 'simulator', mode: 'sandbox' });
     const signingKey = await generateSigningKey();
-    pd = createApp({ db, registry: pdHost.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'wallet.perDiem': true, 'institutions.usBanking': true }) });
+    pd = createApp({ db, registry: pdHost.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: (pdFlags = new StaticFlags(undefined, { 'institutions.money': true, 'wallet.perDiem': true, 'institutions.usBanking': true })) });
     const one = await signUp(pd, '+972501230091');
     pdFinanceParty = one.partyId;
     await pd.services.identity.setUserRoles(pdFinanceParty, ['member', 'org_finance']);
@@ -491,6 +493,148 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect(done.body).toMatchObject({ status: 'completed', failures: 0 });
     expect(done.body).not.toHaveProperty('pending');
     expect((await read(app, tokens.finance1, `/institutions/${INST}/allowance-runs`)).body).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ workflowId: workflowId(s.id, '2026-11-25'), pending: 0 })]) });
+  });
+
+  // T-2305: `institutions.perDiemFunding` opens the five allowance operations for an institution on the per-diem rail, and nothing else.
+  describe('a flag of its own for funding per-diems (T-2305, TST-INS-029)', () => {
+    const on = { money: false, funding: false };
+    const read1 = vi.fn<(key: string) => void>();
+    beforeAll(() => {
+      const real = pdFlags.isOn.bind(pdFlags);
+      vi.spyOn(pdFlags, 'isOn').mockImplementation((key) => {
+        read1(key);
+        return key === 'institutions.money' ? on.money : key === 'institutions.perDiemFunding' ? on.funding : real(key);
+      });
+    });
+    afterEach(() => void Object.assign(on, { money: false, funding: false }));
+    afterAll(() => vi.mocked(pdFlags.isOn).mockRestore());
+
+    const postPd = (institution: string, path: string, body: unknown) =>
+      dispatch(pd, { method: 'POST', url: `/v1/institutions/${institution}/${path}`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `t2305-${uuidv7()}`, 'x-step-up': pdStepUp }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+    const journalsOf = async (institution: string) => (await db.query(`select 1 from ledger.journal where kind = 'allowance' and metadata->>'institutionId' = $1`, [institution])).rowCount;
+    const fund = async (institution: string, minor: bigint) =>
+      app.services.ledger.post({ idempotencyKey: `fund-${institution}:settle`, kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await app.services.accounts.systemAccount('partner_settlement', 'USD'), currency: 'USD', amountMinor: minor }, { accountId: await app.services.accounts.institutionAccount(institution, 'USD'), currency: 'USD', amountMinor: -minor }], metadata: { institutionId: institution } });
+    const runRow = async (wf: string) => (await db.query<{ status: string }>('select status from org.allowance_run where workflow_id = $1', [wf])).rows[0]?.status;
+    const OFF = { status: 404, body: { code: 'FEATURE_OFF' } };
+
+    for (const own of [true, false]) {
+      for (const [money_, funding] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+        const answers = money_ || (funding && own);
+        it(`${own ? 'per-diem' : 'ledger'} rail, institutions.money ${money_ ? 'on' : 'off'}, institutions.perDiemFunding ${funding ? 'on' : 'off'}: the five operations ${answers ? 'answer' : 'are off'}`, async () => {
+          const inst = await institution(own);
+          const s = await pdSchedule(inst, 'USD', [own]);
+          if (!own) await fund(inst.id, 5_000n);
+          Object.assign(on, { money: money_, funding });
+          const schedules = await read(pd, pdFinance, `/institutions/${inst.id}/allowance-schedules`);
+          const made = await postPd(inst.id, 'allowance-schedules', { name: 'Made', amount: { minor: '100', currency: 'ILS' }, cadence: 'once', cohort: { kind: 'all' } });
+          const dry = await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: true });
+          const ran = await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false });
+          const runs = await read(pd, pdFinance, `/institutions/${inst.id}/allowance-runs`);
+          const stopped = await postPd(inst.id, `allowance-schedules/${s.id}/stop`, undefined);
+          if (!answers) {
+            for (const r of [schedules, made, dry, ran, runs, stopped]) expect(r).toMatchObject(OFF);
+            expect((await db.query('select 1 from org.allowance_run where schedule_id = $1', [s.id])).rowCount).toBe(0);
+            expect((await db.query('select active from org.allowance_schedule where institution_id = $1', [inst.id])).rows).toEqual([{ active: true }]);
+          } else {
+            const rail = own ? 'per_diem' : 'ledger';
+            expect([schedules.status, made.status, dry.status, ran.status, runs.status, stopped.status]).toEqual([200, 201, 200, 200, 200, 200]);
+            expect(dry.body).toMatchObject({ status: 'preview', rail });
+            expect(ran.body).toMatchObject({ status: 'completed', rail, failures: 0, total: { minor: '2500', currency: 'USD' } });
+            expect(await journalsOf(inst.id)).toBe(own ? 0 : 1);
+          }
+        });
+      }
+    }
+
+    it('the role and institution answers come before the flag, with the new flag alone', async () => {
+      const mine = await institution(true);
+      const s = await pdSchedule(mine, 'USD', [true]);
+      on.funding = true;
+      expect(await runPd(INST, { scheduleId: s.id, date: PD_DATE, dryRun: true })).toMatchObject({ status: 403 });
+      for (const r of [await read(pd, pdFinance, `/institutions/${INST}/allowance-schedules`), await postPd(INST, `allowance-schedules/${s.id}/stop`, undefined), await postPd(INST, 'allowance-schedules', {})]) expect(r).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    });
+
+    // The bank link ends after the handler has let the request in and before the run starts: here, as the run asks for its approval.
+    const unlinkBeforeStart = (institution: string, meanwhile: () => void) => {
+      const real = pd.services.approvals.request.bind(pd.services.approvals);
+      return vi.spyOn(pd.services.approvals, 'request').mockImplementationOnce(async (...args) => {
+        const ref = (await pd.services.usBanking.account(institution))!.ref!;
+        await pd.services.usBanking.onProviderApplication(ref, 'rejected', NOW);
+        meanwhile();
+        return real(...args);
+      });
+    };
+    it('an account unlinked between the request and the start: with the new flag alone the run is refused and no journal is made, though the ledger account could pay it', async () => {
+      for (const [money_, funding, after] of [[false, true, true], [false, true, false], [true, true, true]] as const) {
+        const inst = await institution(true);
+        const s = await pdSchedule(inst, 'USD', [true]);
+        await fund(inst.id, 5_000n);
+        Object.assign(on, { money: money_, funding });
+        const spy = unlinkBeforeStart(inst.id, () => (on.funding = after)); // the new flag may go off meanwhile, too
+        const r = await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false });
+        expect(spy).toHaveBeenCalledOnce();
+        spy.mockRestore();
+        const wf = workflowId(s.id, PD_DATE);
+        if (money_) {
+          // The control: the same run is the ledger's to pay while institution money is on.
+          expect(r).toMatchObject({ status: 200, body: { status: 'completed' } });
+          expect(await journalsOf(inst.id)).toBe(1);
+          continue;
+        }
+        expect(r).toMatchObject(OFF);
+        expect([await journalsOf(inst.id), await runRow(wf)]).toEqual([0, 'preview']);
+        expect((await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount).toBe(0);
+        expect((await db.query(`select 1 from ops.transfer where idempotency_key like $1`, [`${wf}:%`])).rowCount).toBe(0);
+        expect((await db.query('select 1 from ops.workflow_marker where subject_id = $1', [s.id])).rowCount).toBe(0);
+      }
+    });
+
+    it('a date whose run is stored on the ledger rail is refused with the new flag alone, though the institution is on the per-diem rail now', async () => {
+      const inst = await institution(true);
+      const s = await pdSchedule(inst, 'USD', [true]);
+      await fund(inst.id, 5_000n);
+      await putMarker(db, { kind: 'allowance_rail', subjectId: s.id, seq: Date.parse(`${PD_DATE}T00:00:00Z`) / 86_400_000, value: 'ledger' });
+      on.funding = true;
+      const asked = vi.spyOn(pd.services.approvals, 'request');
+      for (const dryRun of [true, false]) expect(await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun })).toMatchObject(OFF);
+      expect(asked).not.toHaveBeenCalled();
+      asked.mockRestore();
+      expect(await journalsOf(inst.id)).toBe(0);
+      expect(await runPd(inst.id, { scheduleId: s.id, date: '2026-12-17', dryRun: false })).toMatchObject({ status: 200, body: { rail: 'per_diem', status: 'completed' } });
+    });
+
+    it('a run that has started ends on its rail when both flags go off while it pays', async () => {
+      const inst = await institution(true);
+      const s = await pdSchedule(inst, 'USD', [true, true]);
+      on.funding = true;
+      const real = sim.move.bind(sim);
+      const spy = vi.spyOn(sim, 'move').mockImplementation(async (...args) => {
+        on.funding = false;
+        return real(...args);
+      });
+      const r = await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false });
+      expect(spy).toHaveBeenCalledTimes(2);
+      spy.mockRestore();
+      expect(on.funding).toBe(false);
+      expect(r).toMatchObject({ status: 200, body: { status: 'completed', rail: 'per_diem', failures: 0, total: { minor: '5000' } } });
+      expect(await journalsOf(inst.id)).toBe(0);
+    });
+
+    it('collections, fees, deposits, payouts and credit answer off with the new flag alone, and none of them reads it', async () => {
+      const inst = await institution(true);
+      const party = uuidv7(NOW);
+      const fee = uuidv7();
+      on.funding = true;
+      read1.mockClear();
+      expect(await postPd(inst.id, 'fee-items', {})).toMatchObject(OFF);
+      await expect(pd.services.collections.pay(party, fee, NOW)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+      await expect(pd.services.payouts.requireOn()).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+      await expect(pd.services.deposits.list(inst.id, party)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+      await expect(pd.services.institutionCredit.requireHeadroom(inst.id, money(100n, 'USD'), 'allowance:none:2026-12-10')).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      expect(read1).toHaveBeenCalledWith('institutions.money');
+      expect(read1).toHaveBeenCalledWith('payouts.nium');
+      expect(read1).not.toHaveBeenCalledWith('institutions.perDiemFunding');
+    });
   });
 });
 

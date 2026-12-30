@@ -1594,7 +1594,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2302](T-2302.md) | AUTH | BLOCKED: the first sign-in of a person an institution approved has its own path (after T-2280) | REQ-AUTH-003, REQ-AUTH-001, REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2303](T-2303.md) | APP | The app welcomes a person whose institution already made their account (after T-2302) | REQ-AUTH-003, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2304](T-2304.md) | INS | A per-diem run pays a verified beneficiary whose account is open | REQ-INS-029, REQ-INS-003 | phase 1 · P0 · CODED 2026-12-30 |
-| [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 |
 | [T-2306](T-2306.md) | INS | The member page and the roster say whether a per-diem account and its card are open (after T-2279) | REQ-INS-019, REQ-WAL-002 | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2307](T-2307.md) | INS | Finance funds one beneficiary from their page (after T-2304, T-2305, T-2306) | REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · CODED 2026-12-30 (#1730) |

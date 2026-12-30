@@ -33,6 +33,10 @@ export const paymentConflictKey = (key: string): string => `allowance-payment:${
 /** The rail a run pays on, chosen once when it starts (T-1287, REQ-INS-029). */
 export type AllowanceRail = 'per_diem' | 'ledger';
 const PER_DIEM_FLAG = 'wallet.perDiem';
+/** Institution money on Zuz's ledger, allowances included. */
+export const INSTITUTIONS_MONEY_FLAG = 'institutions.money';
+/** Allowances on the per-diem rail alone, for an institution that is on it (T-2305, REQ-INS-029). */
+export const PER_DIEM_FUNDING_FLAG = 'institutions.perDiemFunding';
 export const RAIL_KIND = 'allowance_rail';
 export const STARTED_KIND = (runDate: string): string => `allowance_started:${runDate}`;
 /** The members a per-diem run started with (T-2304), a JSON list of party ids written once by its first start: every later attempt pays these. */
@@ -182,6 +186,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
   private readonly credit: InstitutionCredit;
   private readonly clock: () => Date;
   private readonly rails: AllowanceRailOptions | undefined;
+  /** Set by `forRun` alone. */
+  private readonly perDiemOnly: boolean = false;
   constructor(
     db: Database,
     ledger: PostgresLedger,
@@ -224,6 +230,11 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return payableMembers(this.db, institutionId, parties, await this.chooseRail(institutionId, this.db), this.rails?.provider);
   }
 
+  /** The rail the institution is on now; nothing is written. */
+  async currentRail(institutionId: string): Promise<AllowanceRail> {
+    return this.chooseRail(institutionId, this.db);
+  }
+
   /** The rail the institution is on now, and how many members each of these cohorts pays today on it, in order. */
   async payableCounts(institutionId: string, filters: readonly (readonly string[])[]): Promise<{ rail: AllowanceRail; counts: number[] }> {
     const rail = await this.chooseRail(institutionId, this.db);
@@ -234,12 +245,13 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
 
   /**
    * These activities for one schedule and date (T-2304): the members are listed on the run's own rail, and a per-diem run that started lists the
-   * members it started with, so nobody who becomes payable later joins it.
+   * members it started with, so nobody who becomes payable later joins it. `perDiemOnly` is a request let in by `institutions.perDiemFunding`
+   * alone (T-2305): its start is refused on the ledger rail, whatever the flags have become.
    */
-  forRun(scheduleId: string, runDate: string): PostgresAllowanceActivities {
+  forRun(scheduleId: string, runDate: string, perDiemOnly = false): PostgresAllowanceActivities {
     const listMembers = async (institutionId: string, filter: readonly string[]) =>
       this.runMembers(this.db, { scheduleId, runDate }, await this.railFor({ scheduleId, runDate }), institutionId, filter);
-    return Object.create(this, { listMembers: { value: listMembers } }) as PostgresAllowanceActivities;
+    return Object.create(this, { listMembers: { value: listMembers }, perDiemOnly: { value: perDiemOnly } }) as PostgresAllowanceActivities;
   }
 
   /**
@@ -325,8 +337,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
 
   /**
    * Starts the run: one transaction under the institution lock, then the run lock (always in that order). It chooses the rail once
-   * (a stored `allowance_rail` marker is never re-chosen; the marker is written before the checks and rolls back with them), refuses a non-USD schedule on the per-diem rail, checks the headroom on the
-   * ledger rail only, refuses a schedule stopped since the preview (T-1811), writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
+   * (a stored `allowance_rail` marker is never re-chosen; the marker is written before the checks and rolls back with them), refuses a non-USD schedule on the per-diem rail, refuses the ledger rail
+   * to a request or a moment with `institutions.perDiemFunding` alone (T-2305) and checks the headroom on it only, refuses a schedule stopped since the preview (T-1811), writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
    */
   async startRun(p: Preview): Promise<number> {
     const institutionId = await this.institutionOf(p.workflowId);
@@ -349,6 +361,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
         if (c.rows[0]?.currency !== 'USD') throw new DomainError('VALIDATION_FAILED', 'per-diem allowances are in USD');
         await this.keepMembers(tx, institutionId, p);
       } else {
+        // The request may have come in for the per-diem rail and the account been unlinked since: the new flag alone never pays on the ledger (T-2305).
+        if (this.perDiemOnly || (await this.fundingAlone(tx))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
         await this.refuseVerified(tx, institutionId, p);
         // A rerun owes only the members it has not paid yet.
         await this.credit.requireHeadroom(institutionId, await owedByRun(tx, p), p.workflowId, tx);
@@ -371,6 +385,12 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     const named = p.members.map((m) => m.memberPartyId).sort();
     if (named.length !== now.length || named.some((x, i) => x !== now[i])) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The members of this run changed; try again');
     await putMarker(tx, { kind: MEMBERS_KIND(p.runDate), subjectId: p.scheduleId, value: JSON.stringify(now) });
+  }
+
+  /** Whether `institutions.perDiemFunding` is on and `institutions.money` off, as the start's transaction reads them (T-2305). */
+  private async fundingAlone(tx: SqlClient): Promise<boolean> {
+    const flags = this.rails?.flags;
+    return flags !== undefined && (await flags.isOn(PER_DIEM_FUNDING_FLAG, { db: tx })) && !(await flags.isOn(INSTITUTIONS_MONEY_FLAG, { db: tx }));
   }
 
   /** A list made for the per-diem rail is not paid on the ledger (T-2304): the rail turned between the preview and this start. */
