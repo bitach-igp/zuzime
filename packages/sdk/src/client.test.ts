@@ -199,6 +199,20 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(operationHeaders).not.toHaveProperty('get /admin/assistant-clients');
   });
 
+  it('signing a gate of a flag sends the step-up and a key, the caller\'s own when it gives one (T-2294)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 201, body: { gate: 'security', outcome: 'met', note: 'CI run 1', by: 'Ada', at: '2026-12-30T09:00:00.000Z' } }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    const body = { gate: 'security', outcome: 'met', note: 'CI run 1' } as const;
+    const r = await api.post('/admin/flags/{key}/gates', { path: { key: 'wallet.enabled' }, body });
+    await api.post('/admin/flags/{key}/gates', { path: { key: 'wallet.enabled' }, body, idempotencyKey: 'attempt-1' });
+    expect(r.by).toBe('Ada');
+    expect(calls[0]!.url).toBe('https://api.zuz.example/v1/admin/flags/wallet.enabled/gates');
+    expect(calls.map((c) => headersOf(c)['x-step-up'])).toEqual(['su-secret-1', 'su-secret-1']);
+    expect(calls.map((c) => headersOf(c)['idempotency-key'])).toEqual(['generated-key', 'attempt-1']);
+    expect(JSON.parse(calls[0]!.init.body as string)).toEqual(body);
+    expect(operationHeaders['post /admin/flags/{key}/gates']).toEqual({ idempotency: true, stepUp: true });
+  });
+
   it('revoking one member\'s assistant grant sends the step-up and a key, with both ids in the path (T-1874)', async () => {
     const { fetch, calls } = fakeFetch(() => ({ status: 200, body: { id: 'g-1', revokedAt: '2026-12-24T09:00:00.000Z' } }));
     const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });

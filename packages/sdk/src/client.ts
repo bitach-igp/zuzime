@@ -203,6 +203,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /admin/legal/documents': { idempotency: false, stepUp: true },
   'post /admin/legal/documents/{requestId}/approve': { idempotency: false, stepUp: true },
   'post /admin/flags/{key}/flips': { idempotency: false, stepUp: true },
+  'post /admin/flags/{key}/gates': { idempotency: true, stepUp: true },
   'post /admin/flag-flips/{id}/approve': { idempotency: false, stepUp: true },
   'post /admin/deposits/{id}/approve': { idempotency: false, stepUp: true },
   'post /admin/deposits/{id}/reject': { idempotency: false, stepUp: true },

@@ -2,7 +2,7 @@
 // approval, the flag is unchanged.
 import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { MONEY_FLAG as DOMAIN_MONEY_FLAG, uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
 import { createApp } from '../app.ts';
@@ -405,5 +405,51 @@ describe('a waiting flag change (T-2182, TST-ADM-002)', () => {
       for (const value of [true, false]) expect(await flags.pendingFlip(key, value, when)).toBeUndefined();
     }
     expect(await requestsFor(key)).toBe(3);
+  });
+});
+
+describe('the sign-offs of a switch-on checklist (T-2294, TST-ADM-002)', () => {
+  const at = new Date('2026-11-07T10:00:00Z');
+  const FLAG = 'monitoring.rules';
+  const MET = { gate: 'security', outcome: 'met', note: 'CI run 4711' };
+  const staff = async (name: string) => {
+    const id = uuidv7();
+    await db.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, $2, '\\x00', $3, 'active', 'founding', $4, $4)`, [id, name, Buffer.from(id), at]);
+    return { partyId: id, role: 'admin' };
+  };
+  const rows = async () => (await db.query('select * from ops.flag_gate_signoff where flag_key = $1', [FLAG])).rows.length;
+
+  it('reads the list of money flags from @zuz/domain', () => {
+    expect(MONEY_FLAG).toBe(DOMAIN_MONEY_FLAG);
+  });
+
+  it('is for admins, whoever calls the service', async () => {
+    const ada = await staff('Ada');
+    await expect(flags.signGate(FLAG, MET, { ...ada, role: 'finance' }, 'key-t2294-0', at)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await rows()).toBe(0);
+  });
+
+  it('a sign-off and its audit entry are one transaction: a failed write of either leaves neither, and the key is free again', async () => {
+    const ada = await staff('Ada');
+    const audited = async () => (await audit.list(FLAG)).length;
+    for (const table of ['ops.flag_gate_signoff', 'audit.entry']) {
+      await db.query(`create or replace function public.t2294_fail() returns trigger language plpgsql as $$ begin raise exception 't2294 injected'; end $$`);
+      await db.query(`create trigger t2294_fail before insert on ${table} for each row execute function public.t2294_fail()`);
+      try {
+        await expect(flags.signGate(FLAG, MET, ada, 'key-t2294-1', at)).rejects.toThrow(/t2294 injected/);
+      } finally {
+        await db.query(`drop trigger t2294_fail on ${table}`);
+      }
+      expect([await rows(), await audited()]).toEqual([0, 0]);
+    }
+    expect(await flags.signGate(FLAG, MET, ada, 'key-t2294-1', at)).toEqual({ ...MET, by: 'Ada', at: at.toISOString() });
+    expect([await rows(), await audited()]).toEqual([1, 1]);
+  });
+
+  it('the latest row is the one written last, also when a clock reads earlier', async () => {
+    const ada = await staff('Ada');
+    await flags.signGate(FLAG, MET, ada, 'key-t2294-2', at);
+    await flags.signGate(FLAG, { ...MET, outcome: 'withdrawn' }, ada, 'key-t2294-3', new Date(at.getTime() - 60_000));
+    expect((await flags.signoffs()).get(FLAG)).toEqual([{ ...MET, outcome: 'withdrawn', by: 'Ada', at: '2026-11-07T09:59:00.000Z' }]);
   });
 });

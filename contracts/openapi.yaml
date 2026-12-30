@@ -6522,6 +6522,43 @@ paths:
               schema: { $ref: "#/components/schemas/ApprovalRequest" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/flags/{key}/gates:
+    post:
+      operationId: signFlagGate
+      tags: [admin]
+      summary: Sign off one gate of a flag's switch-on checklist, or withdraw its sign-off
+      description: >-
+        REQ-ADM-002, REQ-AUTH-006 (T-2294). Stores the sign-off with its audit entry, in one transaction. The state of a gate is its latest
+        sign-off, and a sign-off counts for one switch-on: after the flag changes, its checklist starts again. A gate that is not one of this
+        flag's is VALIDATION_FAILED; `not_applicable` is taken for `staff7`, `pilot14` and `analytics` alone. A repeat of the
+        Idempotency-Key answers the first sign-off. Staff token with the admin role only. Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - name: key
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z][a-zA-Z0-9.]{2,60}$" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gate, outcome, note]
+              properties:
+                gate: { type: string, minLength: 1, maxLength: 40, description: One of the gates of this flag }
+                outcome: { $ref: "#/components/schemas/FlagGateOutcome" }
+                note: { type: string, minLength: 1, maxLength: 500, description: Where the evidence is. Plain text. }
+      responses:
+        "201":
+          description: The sign-off
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FlagGateSignoff" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/flag-flips/{id}/approve:
     post:
       operationId: approveFlagFlip
@@ -8178,6 +8215,16 @@ components:
         status: { type: string, enum: [none, pending, approved, rejected, review] }
         approvedTier: { type: string, enum: [T1, T2] }
         current: { $ref: "#/components/schemas/KycSession" }
+    FlagGateOutcome: { type: string, enum: [met, not_applicable, withdrawn] }
+    FlagGateSignoff:
+      type: object
+      required: [gate, outcome, note, by, at]
+      properties:
+        gate: { type: string }
+        outcome: { $ref: "#/components/schemas/FlagGateOutcome" }
+        note: { type: string, description: "Staff text: show it as text" }
+        by: { type: string, description: The name of the person who signed }
+        at: { type: string, format: date-time }
     AdminFlag:
       type: object
       required: [key, value, default, owner, gates, money]
@@ -8189,6 +8236,10 @@ components:
         gates: { type: string }
         money: { type: boolean }
         changedAt: { type: string, format: date-time }
+        signoffs:
+          type: array
+          description: The latest sign-off of each gate since the flag last changed; a gate with none is absent. This API always sends the list.
+          items: { $ref: "#/components/schemas/FlagGateSignoff" }
         pendingFlip: { $ref: "#/components/schemas/ApprovalRequest" }
     PriceRuleRequest:
       type: object

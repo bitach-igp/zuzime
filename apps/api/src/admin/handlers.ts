@@ -6,7 +6,7 @@ import { DomainError } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { FlagService } from '../flags/service.ts';
-import { ok, route, type Handler } from '../http.ts';
+import { ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
 import type { AlertService, Disposition } from './alerts.ts';
 import type { ComplaintChannel, ComplaintService } from './complaints.ts';
 import type { CustomerReadModel } from './customers.ts';
@@ -39,12 +39,12 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
   return {
     listAdminFlags: route(async (req) => {
       requireStaff(req);
-      const items = await d.flags.list();
+      const [items, signoffs] = await Promise.all([d.flags.list(), d.flags.signoffs()]);
       const pending = await Promise.all(items.map(async (f) => {
         const open = await d.flags.pendingFlip(f.key, !f.value, req.now);
         return open ? approvalBody(open) : undefined;
       }));
-      return ok({ items: items.map((f, i) => ({ ...f, ...(pending[i] ? { pendingFlip: pending[i] } : {}) })) });
+      return ok({ items: items.map((f, i) => ({ ...f, signoffs: signoffs.get(f.key) ?? [], ...(pending[i] ? { pendingFlip: pending[i] } : {}) })) });
     }),
 
     proposeFlagFlip: route(async (req) => {
@@ -61,6 +61,12 @@ export function adminHandlers(d: AdminDeps): Record<string, Handler> {
       const p = requireStaff(req, 'admin');
       const r = await d.flags.approve(req.params['id'] ?? '', staffActor(p), req.now);
       return ok(approvalBody(r));
+    }),
+
+    signFlagGate: route(async (req) => {
+      const p = requireStaff(req, 'admin');
+      const b = (req.body ?? {}) as { gate?: unknown; outcome?: unknown; note?: unknown };
+      return { status: 201, body: await d.flags.signGate(req.params['key'] ?? '', b, staffActor(p), requireIdempotencyKey(req), req.now) };
     }),
 
     listAdminBindings: route(async (req) => {

@@ -259,6 +259,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/admin/team-changes/{id}/reject', operationId: 'rejectAdminTeamChange' },
   { method: 'GET', path: '/admin/flags', operationId: 'listAdminFlags' },
   { method: 'POST', path: '/admin/flags/{key}/flips', operationId: 'proposeFlagFlip' },
+  { method: 'POST', path: '/admin/flags/{key}/gates', operationId: 'signFlagGate' },
   { method: 'POST', path: '/admin/flag-flips/{id}/approve', operationId: 'approveFlagFlip' },
   { method: 'GET', path: '/admin/institutions', operationId: 'listAdminInstitutions' },
   { method: 'POST', path: '/admin/institutions', operationId: 'createAdminInstitution' },
