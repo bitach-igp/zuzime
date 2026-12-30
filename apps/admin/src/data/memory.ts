@@ -614,10 +614,11 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
         return;
       }
       addedPeople.set(key, asked);
-      // As the API answers it: a linked entry takes the place of the unlinked ones with its name and roles.
-      if (input.partyId) for (const p of kyb.people) if (!p.linked && p.fullName === fullName && p.roles.length === roles.length && roles.every((r) => p.roles.includes(r))) p.replaced = true;
+      // As the API answers it: a linked entry takes the place of the earliest unlinked one with its name and roles that still holds it.
+      const place = input.partyId ? kyb.people.find((p) => !p.linked && !p.replaced && p.fullName === fullName && p.roles.length === roles.length && roles.every((r) => p.roles.includes(r))) : undefined;
+      if (place) place.replaced = true;
       const id = `kyb-p-${kyb.people.length + 1}`;
-      kyb.people.push({ id, fullName, roles, linked: !!input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
+      kyb.people.push({ id, fullName, roles, linked: !!input.partyId, partyId: input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
     },
     async recordKybCheck(institutionId, input, by, now) {

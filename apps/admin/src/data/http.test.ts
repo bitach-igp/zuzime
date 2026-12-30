@@ -730,7 +730,7 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await data.addKybPerson(INST, person, 'form-key-2', WHO, NOW);
     expect(bodies).toEqual([{ ...person, partyId: ACCOUNT }, person]);
     await expect(data.addKybPerson(INST, { ...person, partyId: ACCOUNT }, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
-    expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.kycTier, p.replaced])).toEqual([['p-1', false, undefined, true], ['p-2', true, 'T2', undefined]]);
+    expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.partyId, p.kycTier, p.replaced])).toEqual([['p-1', false, undefined, undefined, true], ['p-2', true, ACCOUNT, 'T2', undefined]]);
   });
 
   it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {

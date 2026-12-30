@@ -246,8 +246,8 @@ export interface KybCheckView {
 /** An institution's KYB record as compliance reviews it (T-0926). */
 export interface KybView {
   decision: { status: KybStatus; risk?: Risk | undefined; reasons: string[]; decidedAt?: string | undefined };
-  /** Staff-entered names, shown as text, in the order they were added. `linked`: tied to a Zuz account; `replaced`: the API says a later, linked entry took its place (T-2310). */
-  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined }[];
+  /** Staff-entered names, shown as text, in the order they were added. `linked`: tied to a Zuz account, `partyId`; `replaced`: the API says a later, linked entry took its place (T-2310). */
+  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined }[];
   checks: KybCheckView[];
   /** The API's codes for what an approval would be refused for today; the screen puts them in words. */
   blocking: string[];

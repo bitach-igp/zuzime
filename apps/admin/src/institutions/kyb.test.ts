@@ -453,6 +453,8 @@ describe('a person linked to their Zuz account (T-2310, TST-INS-011)', () => {
     expect(await add([['partyId', NOA]], 'form-key-2')).toEqual(back('done=person_added'));
     const html = await render();
     expect(peopleList(html)).toContain('Dov Example · control · <span class="tag green">linked</span> <span class="tag green">T2</span>');
+    expect(peopleList(html).match(new RegExp(`<a href="/customers/${NOA}">their account</a>`, 'g'))).toHaveLength(1);
+    expect(unlinked).not.toContain('href="/customers/');
     expect(peopleList(html).match(/replaced by the linked entry/g)).toHaveLength(1);
     expect(html).not.toContain('is a control person not linked');
     expect(html).toContain('Dov Example has not been screened against the sanctions lists.');
@@ -460,8 +462,19 @@ describe('a person linked to their Zuz account (T-2310, TST-INS-011)', () => {
     session.actor = SAM;
     const support = await render();
     expect(support).toContain('replaced by the linked entry');
+    expect(support).toContain(`<a href="/customers/${NOA}">their account</a>`);
     expect(support).not.toContain('Their Zuz account');
     for (const page of [before, unlinked, html, support]) for (const phone of FULL_PHONES) expect(page).not.toContain(phone);
+  });
+
+  it('the memory binding: one linked entry takes one place', async () => {
+    const replaced = async () => (await data.getKyb(YESHIVA_ID, CLEO))!.people.filter((p) => p.replaced).map((p) => p.id);
+    await add([], 'form-key-1');
+    await add([], 'form-key-2');
+    await add([['partyId', NOA]], 'form-key-3');
+    expect(await replaced()).toEqual(['kyb-p-3']);
+    await add([['partyId', DANA]], 'form-key-4');
+    expect(await replaced()).toEqual(['kyb-p-3', 'kyb-p-4']);
   });
 
   it('a hit on the replaced entry keeps blocking', async () => {

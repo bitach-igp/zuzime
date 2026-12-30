@@ -12,7 +12,7 @@
 // - the institution and each person are screened, with every hit disposed of and none a true sanctions match;
 //   a hit counts however many checks follow it (T-1888, `countingHits`);
 // - there is a control person, and each one has passed T2 KYC.
-// A later, linked entry that compliance adds for the same person stands in for an unlinked one, whose own hits still count (T-2310, `isReplaced`).
+// A later, linked entry that compliance adds for the same person stands in for one unlinked entry, whose own hits still count (T-2310, `replacedIds`).
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
 // A person's decision made after a proposal ends it (T-2115), and an idempotency key is bound to the whole request.
 // Nothing here stores a document or an image, only a reference to where the evidence is kept.
@@ -210,8 +210,8 @@ export class InstitutionKyb {
       }
       const id = uuidv7(now);
       const done = await tx.query('insert into org.kyb_person (id, institution_id, idempotency_key, full_name, roles, party_id, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (idempotency_key) do nothing', [id, institutionId, key, fullName, roles, partyId ?? null, actor.partyId, now]);
-      // The entry names the person by id only.
-      if (done.rowCount) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.person_add', subject: institutionId, reason: 'Person added to the KYB record', payload: { personId: id, roles } }, now, onTx(tx));
+      // The entry names the person and their account by id only.
+      if (done.rowCount) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.person_add', subject: institutionId, reason: 'Person added to the KYB record', payload: { personId: id, roles, ...(partyId ? { partyId } : {}) } }, now, onTx(tx));
     });
     const r = await this.db.query<PersonRow>('select id, institution_id, full_name, roles, party_id from org.kyb_person where idempotency_key = $1', [key]);
     const row = r.rows[0]!;
@@ -446,7 +446,8 @@ export class InstitutionKyb {
          from org.kyb_person p where p.institution_id = $1 order by p.created_at, p.id`,
       [institutionId],
     );
-    return r.rows.map((row, i) => ({ ...toPerson(row), ...(isReplaced(r.rows, i) ? { replaced: true as const } : {}) }));
+    const replaced = replacedIds(r.rows);
+    return r.rows.map((row) => ({ ...toPerson(row), ...(replaced.has(row.id) ? { replaced: true as const } : {}) }));
   }
 
   /** The latest check per (kind, person), with its disposition; or one check by id. */
@@ -489,12 +490,18 @@ export class InstitutionKyb {
 }
 
 /**
- * Whether a later entry took the place of `rows[i]`, rows in the order they were added: one with a linked account, added by staff, with
- * the same name and the same roles, for an unlinked one (T-2310). People are insert-only, so this is how an account is linked later.
+ * The ids of the entries whose place a later one took, rows in the order they were added (T-2310): each entry with a linked account,
+ * added by staff, takes the place of the earliest unlinked one before it with the same name and the same roles that still holds its
+ * place, and of no other. People are insert-only, so this is how an account is linked later.
  */
-function isReplaced(rows: readonly PersonRow[], i: number): boolean {
-  const p = rows[i]!;
-  return !p.party_id && rows.slice(i + 1).some((q) => q.party_id && q.by_staff && q.full_name === p.full_name && q.roles.length === p.roles.length && p.roles.every((r) => q.roles.includes(r)));
+function replacedIds(rows: readonly PersonRow[]): Set<string> {
+  const replaced = new Set<string>();
+  rows.forEach((q, i) => {
+    if (!q.party_id || !q.by_staff) return;
+    const p = rows.slice(0, i).find((x) => !x.party_id && !replaced.has(x.id) && x.full_name === q.full_name && x.roles.length === q.roles.length && x.roles.every((r) => q.roles.includes(r)));
+    if (p) replaced.add(p.id);
+  });
+  return replaced;
 }
 
 function refuseAnother(made: Asked, asked: Asked): void {

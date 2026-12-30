@@ -8414,7 +8414,7 @@ components:
         roles: { type: array, items: { type: string, enum: [board, control, signatory] } }
         partyId: { type: string, format: uuid }
         kycTier: { type: string, enum: [T1, T2], description: The highest KYC tier the linked member has passed (T-0926); absent before one is linked or approved }
-        replaced: { type: boolean, description: "True when a later entry that compliance added, with the same name and roles and a linked account, took this unlinked one's place (T-2310): an approval reads that entry, and a hit on this one still counts. Absent otherwise" }
+        replaced: { type: boolean, description: "True when a later entry that compliance added, with the same name and roles and a linked account, took this unlinked one's place (T-2310; each such entry takes one place): an approval reads that entry, and a hit on this one still counts. Absent otherwise" }
     KybCheck:
       type: object
       required: [id, kind, result, provider, detail, checkedAt]

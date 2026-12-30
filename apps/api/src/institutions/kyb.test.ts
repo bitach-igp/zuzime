@@ -762,6 +762,35 @@ describe('a later, linked entry takes the place of an unlinked one (T-2310, TST-
     expect(await post('staff', ['compliance'])).toMatchObject({ status: 201, body: { partyId: body.partyId } });
   });
 
+  it('one linked entry takes one place: two people who share a name and roles each need their own, with its own check', async () => {
+    const { inst, dov } = await unlinked();
+    const namesake = await add(inst, DOV, 2);
+    await screen(inst, namesake);
+    const replaced = async () => (await kyb.record(inst)).people.filter((p) => p.replaced).map((p) => p.id);
+    await screen(inst, await add(inst, { ...DOV, partyId: await member('T2') }, 3));
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${namesake}`]);
+    expect(await replaced()).toEqual([dov]);
+    const second = await add(inst, { ...DOV, partyId: await member('T1') }, 4);
+    await screen(inst, second);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${second}`]);
+    expect(await replaced()).toEqual([dov, namesake]);
+    // An entry with no place left to take leaves a later unlinked one as it is.
+    await add(inst, { ...DOV, partyId: await member('T2') }, 5);
+    const later = await add(inst, DOV, 6);
+    expect(await replaced()).toEqual([dov, namesake]);
+    expect((await kyb.record(inst)).blocking).toContain(`control_person_not_t2:${later}`);
+  });
+
+  it('the audit entry of a linked person names the account by its id, and that of an unlinked one names none', async () => {
+    const inst = await institution('Yeshivat Example');
+    const partyId = await member('T2');
+    const linked = await add(inst, { ...DOV, partyId }, 1);
+    const plain = await add(inst, DOV, 2);
+    const payloads = (await audit.list(inst, 10)).map((e) => e.payload);
+    expect(payloads).toEqual(expect.arrayContaining([{ personId: linked, roles: DOV.roles, partyId }, { personId: plain, roles: DOV.roles }]));
+    expect(payloads).toHaveLength(2);
+  });
+
   it('only an entry compliance added takes the place of another: one the applicant added replaces nothing', async () => {
     const { inst, dov } = await unlinked();
     const applicant = await member('T2');

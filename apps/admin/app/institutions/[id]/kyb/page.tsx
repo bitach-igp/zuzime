@@ -87,6 +87,12 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                 <li key={p.id}>
                   {p.fullName} · {p.roles.join(', ')} · <span className={`tag ${p.linked ? 'green' : 'amber'}`}>{p.linked ? 'linked' : 'not linked'}</span>{' '}
                   <span className={`tag ${p.kycTier === 'T2' ? 'green' : 'amber'}`}>{p.kycTier ?? 'no KYC'}</span>
+                  {p.partyId ? (
+                    <>
+                      {' · '}
+                      <a href={`/customers/${encodeURIComponent(p.partyId)}`}>their account</a>
+                    </>
+                  ) : null}
                   {p.replaced ? <span className="muted"> · replaced by the linked entry added later; a hit on this one still counts</span> : null}
                 </li>
               ))}
@@ -123,7 +129,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                 ))}
               </datalist>
               <p className="muted">
-                Choose one of the institution’s active staff, or paste the party id from the person’s customer page. To link someone already on the record, add them again with the same name and roles. A link cannot be changed afterwards.
+                Choose one of the institution’s active staff, or paste the party id from the person’s customer page. To link someone already on the record, add them again with the same name and roles: each linked entry takes the place of one earlier entry. A link cannot be changed afterwards.
               </p>
               {personProblems.length ? (
                 <ul role="alert">
