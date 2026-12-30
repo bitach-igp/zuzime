@@ -224,6 +224,11 @@ locals {
   }
   # T-1142: the one pilot mailbox for staff alerts (not a secret). Unset (null) passes no key, which the config reads as none.
   staff_alert_env = var.staff_alert_email == null ? tomap({}) : tomap({ STAFF_ALERT_EMAIL = var.staff_alert_email })
+  # T-2187: the member app's web origin, for the api and worker only. The join, invite and assistant consent links use it.
+  member_app_env = tomap({ MEMBER_APP_URL = var.member_app_url })
+  # T-2187: the console's https origin, on the host its service answers on, for the api and worker only. The staff invite links and the
+  # staff sign-in return use it.
+  console_origin_env = tomap({ CONSOLE_WEB_ORIGIN = "https://${local.hosts.console}" })
   # T-1152: the AWS notification adapters (SES, End User Messaging SMS) sign with the task IAM role, so their sets are plain values, not
   # secrets, and pass as environment. A set is passed only for the chosen adapter; a null value is dropped, so a missing one reaches the
   # config as absent and the process refuses to boot naming the key. The configuration sets are optional and pass whenever set. The
@@ -785,7 +790,7 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
@@ -910,7 +915,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true

@@ -74,6 +74,7 @@ variables {
   account_id              = "111111111111"
   shared_account_id       = "222222222222"
   hosted_zone_id          = "Z0000000000000000000"
+  member_app_url          = "https://app.zuz.example"
   ecr_registry            = "222222222222.dkr.ecr.eu-west-1.amazonaws.com"
   preview_ecr_registry    = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
   image_tag               = "abc1234"

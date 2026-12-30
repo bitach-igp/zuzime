@@ -1570,4 +1570,10 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2272](T-2272.md) | CRD | The later-months allowance test has time for the release it runs (after T-2261) | none | later · CODED 2026-12-29 (PR #1716); the review is owed. |
 | [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR #1714); the review is owed. |
 | [T-2186](T-2186.md) | NOT | An environment can run the in-house events adapter: its settings and its rights to the signing secrets (infra; reviewer-money) | REQ-NOT-002 | CODED 2026-12-29 (#1719, draft until plan read). |
+| [T-2187](T-2187.md) | PLT | The API and the worker get the addresses their links open (infra; reviewer-money) | REQ-INS-002, REQ-AGT-001 | BUILT 2026-12-30 (#1718, plan read). |
 | [T-2273](T-2273.md) | ADM | The flag page's switch-on checklist is informational outside production (after T-1642; reviewer-money) | REQ-ADM-002 | phase 1 · CODED 2026-12-29 (PR #1717); the review is owed. |
+| [T-2274](T-2274.md) | ADM | The web site has its support address and its join link (after T-0048, T-1109) | — | phase 1 · CODED 2026-12-29; the review is owed. |
+| [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
+| [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
+| [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
+| [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |

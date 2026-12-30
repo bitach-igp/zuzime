@@ -121,6 +121,7 @@ variables {
   account_id              = "111111111111"
   shared_account_id       = "222222222222"
   hosted_zone_id          = "Z0000000000000000000"
+  member_app_url          = "https://app.zuz.example"
   ecr_registry            = "222222222222.dkr.ecr.eu-west-1.amazonaws.com"
   preview_ecr_registry    = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
   image_tag               = "abc1234"
@@ -1983,7 +1984,8 @@ run "staging_passes_no_member_app_url_by_default" {
   }
 
   variables {
-    markets = ["il", "us"]
+    markets        = ["il", "us"]
+    member_app_url = "" # staging's default (pinned in infra-contract.test.ts); this file's own value is for envs/prod
   }
 
   assert {
@@ -2066,6 +2068,96 @@ run "staging_refuses_a_member_app_url_with_a_wildcard" {
 
   variables {
     member_app_url = "https://*.staging.zuz.example"
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+# T-2187: the origins the links in a message open on. The console's is the host the console service answers on.
+run "staging_passes_the_console_origin_to_api_and_worker" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets = ["il", "us"]
+    domain  = "staging.zuz.example"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : toset(keys(svc)) == toset(["il", "us"]) && alltrue([for k, m in svc : m.environment["CONSOLE_WEB_ORIGIN"] == "https://console.staging.zuz.example"])])
+    error_message = "T-2187: every staging api and worker container gets the console's origin"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : !contains(keys(m.environment), "CONSOLE_WEB_ORIGIN")])
+    error_message = "T-2187: the card decision service is not given the key"
+  }
+}
+
+run "prod_passes_both_link_origins_to_api_and_worker" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets        = ["il", "us"]
+    domain         = "zuz.example"
+    member_app_url = "https://members.zuz.example"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : toset(keys(svc)) == toset(["il", "us"]) && alltrue([for k, m in svc : m.environment["MEMBER_APP_URL"] == "https://members.zuz.example" && m.environment["CONSOLE_WEB_ORIGIN"] == "https://console.zuz.example"])])
+    error_message = "T-2187: every prod api and worker container gets both origins"
+  }
+
+  assert {
+    condition     = alltrue([for k, m in module.jit : length(setintersection(keys(m.environment), ["MEMBER_APP_URL", "CONSOLE_WEB_ORIGIN"])) == 0])
+    error_message = "T-2187: the card decision service is given neither key"
+  }
+}
+
+run "prod_refuses_an_empty_member_app_url" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    member_app_url = ""
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+run "prod_refuses_a_member_app_url_over_http" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    member_app_url = "http://app.zuz.example"
+  }
+
+  expect_failures = [var.member_app_url]
+}
+
+run "prod_refuses_a_member_app_url_with_a_path" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    member_app_url = "https://app.zuz.example/welcome"
   }
 
   expect_failures = [var.member_app_url]

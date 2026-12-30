@@ -176,3 +176,14 @@ variable "provider_events" {
     error_message = "provider_events must be sim or in-house."
   }
 }
+
+# T-2187: required, so a plan asks for it. The rule is staging's (T-2093): one bare https origin, exactly as a browser sends it.
+variable "member_app_url" {
+  description = "The https origin the member app's web site is served on, lower case, with nothing after the host. The api and worker build the join page's link, the app's invite links and the assistants' consent address on it. Not a secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", var.member_app_url))
+    error_message = "member_app_url must be one bare https origin: https://, a lower-case host name, and no port, path, trailing slash or wildcard."
+  }
+}

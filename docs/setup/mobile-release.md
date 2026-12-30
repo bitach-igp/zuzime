@@ -57,7 +57,7 @@ the tests that pin today's values must then be updated honestly), and publish wi
 
 ### Publishing only the Android file to staging (T-1903)
 
-The staging site cannot be built yet (Apple Team ID, support address and join link are placeholders, and the legal pages come from the
+The staging site cannot be built yet (the Apple Team ID is a placeholder, and the legal pages come from the
 API). `assetlinks.json` can go out alone. A person with the right to dispatch runs, after the change is on `main`:
 
 ```
@@ -221,7 +221,7 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
 1. Create a Play Console **organization** account for ZuZ LLC and complete identity verification. A new account may have to run a
    closed test with a minimum number of testers for a minimum number of days before production access (**verify** the current
    numbers). Two people get access.
-2. Create the app: name Zuz, package `com.zuzime.app` (entered at the first upload; the package cannot be changed afterwards).
+2. Create the app (done, see Store records below): name ZuZ, package `com.zuzime.app` (entered at the first upload; the package cannot be changed afterwards).
 3. Turn on **Play App Signing** at the first upload and read the **App signing key certificate** SHA-256 (section 2). Put it into
    `apps/web/src/app-ids.ts`.
 4. Create a **service account** for EAS to upload (Setup, API access) with release permissions, and keep its JSON key out of the
@@ -229,6 +229,24 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
 5. Fill the forms: Data safety (section 7), content rating, target audience (adults), financial features declaration (**verify**;
    rollout plan 3.6), privacy policy URL (T-0048 page on `zuzime.com`), ads (none), app access (section 8).
 6. Internal testing track first; then closed testing with the cohort.
+
+### Store records (2026-12-29)
+
+The Play app exists: name **ZuZ**, package `com.zuzime.app`, **Free**, app id 4974148571697859463.
+
+Content rating answers given on 2026-12-29:
+
+| Question | Answer |
+|---|---|
+| User content sharing | Yes (the member-written note on payment requests) |
+| Interactions limited to invited people | Yes |
+| Block, report or moderation | No |
+| Online content | Yes (eSIM and insurance offers) |
+| Digital goods | No |
+| Cash rewards | No (referrals are counted only; submit the questionnaire again if T-1111 adds ambassador pay) |
+| Advertising ID | Not used |
+
+A change in the app that changes an answer means a new questionnaire before that build is released.
 
 ## 6. Expo and GitHub: H items, and how to produce signed artifacts
 

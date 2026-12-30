@@ -18,7 +18,7 @@ const LIMITS = {
   fullDescription: 4000, // Play
 };
 const LOCALE_KEYS = ['name', 'subtitle', 'promotionalText', 'description', 'keywords', 'shortDescription', 'fullDescription'];
-const SHARED_KEYS = ['supportUrl', 'privacyUrl', 'marketingUrl', 'category', 'accountDeletion'];
+const SHARED_KEYS = ['supportUrl', 'privacyUrl', 'marketingUrl', 'category', 'accountDeletion', 'contact'];
 const URL_RE = /^https:\/\/zuzime\.com(\/[a-z0-9][a-z0-9\-/]*)?$/;
 
 const listing = JSON.parse(readFileSync(fileURLToPath(new URL('../apps/mobile/store/listing.json', import.meta.url)), 'utf8'));
@@ -145,4 +145,8 @@ test('the ban list catches pasted copy and lets the disclaimer through', () => {
     assert.notDeepEqual(violations(bad), [], `"${bad}" must fail`);
   for (const good of ['Features that move money are not in this release.', 'יכולות שמעבירות כסף אינן כלולות בגרסה הזו.'])
     assert.deepEqual(violations(good), [], `"${good}" must pass`);
+});
+
+test('contact: the company e-mail, website and phone the store consoles ask for (T-2275)', () => {
+  assert.deepEqual(listing.contact, { email: 'support@zuzime.com', website: 'https://zuzime.com', phone: '+1 786-871-6711' });
 });
