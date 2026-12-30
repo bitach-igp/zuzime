@@ -1206,7 +1206,9 @@ paths:
         REQ-WAL-002 (T-0738). Bearer only; it moves no money and needs no KYC. Send either the owner contact (`firstName`, `lastName`,
         `email`, optional `dateOfBirth`) or `inviteEmail` alone, never both. Names are NFC-normalised, trimmed, 1 to 80 characters with no
         control characters; the email is at most 254 characters; `dateOfBirth` is a real date from 1900 to today. Anything else answers
-        VALIDATION_FAILED with `field` and never echoes the value. A second call replaces the first.
+        VALIDATION_FAILED with `field` and never echoes the value. A second call replaces the first, except the date of birth, which is set
+        once (T-2290): a call without it, or with `inviteEmail` alone, keeps it, and another date is VALIDATION_FAILED with
+        `field: dateOfBirth` and `reason: already_set`.
       security: [{ bearer: [] }]
       requestBody:
         required: true
@@ -3546,7 +3548,8 @@ paths:
       description: >-
         REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row
         has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency
-        and plan. A row never carries merchant-level spend (REQ-INS-005).
+        and plan. A row never carries merchant-level spend (REQ-INS-005). Finance staff and admins also get `perDiem` (T-2306) while
+        wallet.perDiem is on.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: status, in: query, required: false, schema: { type: string, enum: [invited, verified, active, declined, removed] } }
@@ -3592,8 +3595,10 @@ paths:
         home, or when the account is frozen or closed). Finance staff and admins of this institution only; anyone else, and a member of
         another roster, get 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). `memberId` is the
         roster row. No body: the student's stored owner details go to the bank through the port and are never returned. 422
-        VALIDATION_FAILED with `detailsRequired: true` when the student has not stored them, or with `eligibilityRequired: true` while no
-        eligibility rule is in force (minors, open question I4). The same call again answers `created: false` and opens nothing twice.
+        VALIDATION_FAILED with `detailsRequired: true` when the student has not stored them, and with `field: dateOfBirth` too when only the
+        date of birth is missing. 422 with `eligibilityRequired: true` when the account cannot be opened for this student, with a `reason`
+        when the date of birth decides (T-2290): `under_minimum_age` (under 14 on the UTC date) or `guardian_consent_required` (14 to 17
+        with no guardian's consent recorded). The date and the age are never returned. The same call again answers `created: false` and opens nothing twice.
         `owner_rejected` means the bank refused the owner: a case is opened for operations.
       parameters:
         - { $ref: "#/components/parameters/Id" }
@@ -4388,7 +4393,8 @@ paths:
       description: >-
         REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is
         today for a schedule that has not run, one week or one month after its last run otherwise (never before
-        today), and absent for a one-off that has run.
+        today), and absent for a one-off that has run. Behind `institutions.money`, or `institutions.perDiemFunding` for an
+        institution on the per-diem rail (404 FEATURE_OFF otherwise).
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -4410,7 +4416,8 @@ paths:
         cohort names active members by their roster member id (on the per-diem rail also verified members who hold a
         per-diem account), and naming anyone else answers 422. A retry with
         the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409.
-        Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
+        Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`,
+        or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4437,7 +4444,8 @@ paths:
         and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs;
         its runs and payments stay in the history, and a run that waits for its second approver is refused from then on.
         While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`.
-        Behind `institutions.money`.
+        Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF
+        otherwise).
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: scheduleId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -4456,6 +4464,8 @@ paths:
       description: >-
         REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is
         the sum of the run's settled journals; staff appear by display name only, never by party id or phone.
+        Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF
+        otherwise).
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -4476,7 +4486,11 @@ paths:
         allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes
         (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that
         the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`,
-        `reserved` and `needed` (REQ-INS-008).
+        `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or
+        `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on
+        the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has
+        paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with
+        `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4940,8 +4954,8 @@ paths:
       description: >-
         REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by
         its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person
-        under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page
-        session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account
+        under 14 on the UTC date (T-2291) is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: under_minimum_age`, nothing
+        given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account
         is made before staff approve.
         A link that is malformed, unknown, expired, replaced or used
         answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
@@ -6475,7 +6489,11 @@ paths:
       operationId: proposeFlagFlip
       tags: [admin]
       summary: Propose a flag flip; the proposer counts as the first approver
-      description: REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. Staff token only.
+      description: >-
+        REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. In production a flip
+        to on also needs a current sign-off of every gate of the flag (signFlagGate): without them it is VALIDATION_FAILED with
+        `missingGates` (T-2295). In a local, test, preview or staging deployment the checklist is information only. A flip to off never
+        needs it. Staff token only.
       security: [{ staff: [] }]
       parameters:
         - { $ref: "#/components/parameters/StepUp" }
@@ -6508,12 +6526,51 @@ paths:
               schema: { $ref: "#/components/schemas/ApprovalRequest" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/flags/{key}/gates:
+    post:
+      operationId: signFlagGate
+      tags: [admin]
+      summary: Sign off one gate of a flag's switch-on checklist, or withdraw its sign-off
+      description: >-
+        REQ-ADM-002, REQ-AUTH-006 (T-2294). Stores the sign-off with its audit entry, in one transaction. The state of a gate is its latest
+        sign-off, and a sign-off counts for one switch-on: after the flag changes, its checklist starts again. A gate that is not one of this
+        flag's is VALIDATION_FAILED; `not_applicable` is taken for `staff7`, `pilot14` and `analytics` alone. A repeat of the
+        Idempotency-Key answers the first sign-off. Staff token with the admin role only. Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - name: key
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z][a-zA-Z0-9.]{2,60}$" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gate, outcome, note]
+              properties:
+                gate: { type: string, minLength: 1, maxLength: 40, description: One of the gates of this flag }
+                outcome: { $ref: "#/components/schemas/FlagGateOutcome" }
+                note: { type: string, minLength: 1, maxLength: 500, description: Where the evidence is. Plain text. }
+      responses:
+        "201":
+          description: The sign-off
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FlagGateSignoff" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/flag-flips/{id}/approve:
     post:
       operationId: approveFlagFlip
       tags: [admin]
       summary: Second approval of a flag flip
-      description: REQ-ADM-002. Must come from a different admin than the proposer. Staff token only.
+      description: >-
+        REQ-ADM-002. Must come from a different admin than the proposer. The checklist of a flip to on is read again here, as
+        proposeFlagFlip says: a refusal is VALIDATION_FAILED with `missingGates`, and the request stays open. Staff token only.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
       responses:
@@ -8164,6 +8221,16 @@ components:
         status: { type: string, enum: [none, pending, approved, rejected, review] }
         approvedTier: { type: string, enum: [T1, T2] }
         current: { $ref: "#/components/schemas/KycSession" }
+    FlagGateOutcome: { type: string, enum: [met, not_applicable, withdrawn] }
+    FlagGateSignoff:
+      type: object
+      required: [gate, outcome, note, by, at]
+      properties:
+        gate: { type: string }
+        outcome: { $ref: "#/components/schemas/FlagGateOutcome" }
+        note: { type: string, description: "Staff text: show it as text" }
+        by: { type: string, description: The name of the person who signed }
+        at: { type: string, format: date-time }
     AdminFlag:
       type: object
       required: [key, value, default, owner, gates, money]
@@ -8175,6 +8242,10 @@ components:
         gates: { type: string }
         money: { type: boolean }
         changedAt: { type: string, format: date-time }
+        signoffs:
+          type: array
+          description: The latest sign-off of each gate since the flag last changed; a gate with none is absent. This API always sends the list.
+          items: { $ref: "#/components/schemas/FlagGateSignoff" }
         pendingFlip: { $ref: "#/components/schemas/ApprovalRequest" }
     PriceRuleRequest:
       type: object
@@ -8927,6 +8998,7 @@ components:
         blockedBy: { type: array, items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }, description: "IDEMPOTENCY_CONFLICT on a risk level change: what stops it" }
         quoteSpent: { type: boolean, description: "QUOTE_EXPIRED on createLoad: true when this server has spent or voided the quote, and nothing exists or will be made under this Idempotency-Key from it. Absent: not known" }
         recentPerDiemSends: { type: boolean, description: "FEATURE_OFF on listMyPerDiems: true when a per-diem send of the caller, in any state, was created in the last 24 hours. Absent: not known (REQ-PAY-005)" }
+        missingGates: { type: array, items: { type: string }, description: "VALIDATION_FAILED on a flip of a flag to on: the ids of the gates of its checklist with no current sign-off, in the order of the checklist (REQ-ADM-002)" }
         documents:
           type: array
           description: "CONSENT_REQUIRED: the legal documents the member must accept first (title and reason only, never the document text)"
@@ -9608,6 +9680,16 @@ components:
         card: { type: string, enum: [none, inactive, active, frozen] }
         balances: { type: array, items: { $ref: "#/components/schemas/Money" }, description: Wallet balances per currency; empty before the member joined }
         planCode: { type: string }
+        perDiem:
+          type: object
+          description: >-
+            Whether the per-diem account and its card are open, as Zuz has recorded it (T-2306). Absent while wallet.perDiem is off and for the
+            role staff. `opening` means the bank's answer is not known yet; `refused` means the bank refused the account owner.
+          required: [account, card]
+          additionalProperties: false
+          properties:
+            account: { type: string, enum: [none, opening, open, refused] }
+            card: { type: string, enum: [none, issued] }
     UsFundingQuote:
       type: object
       required: [quoteId, amount, fee, expiresAt, holder]

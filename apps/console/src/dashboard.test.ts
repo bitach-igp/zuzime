@@ -1,9 +1,17 @@
 // T-0635 I02 dashboard (TST-INS-017 at the screen): the funnel's three numbers and their whole-percent shares, which
 // always add up to 100; balances formatted per locale from bigint, the market's currency first and the other only
 // when it holds money; an empty roster reads as a sentence; the next runs and fees due as lines.
-import { describe, expect, it } from 'vitest';
-import { balances, feeLines, funnel, isEmpty, runLines, runText, TILES, type Dashboard } from './dashboard.ts';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ landing: '' }));
+vi.mock('next/headers', () => ({ headers: async () => ({ get: (n: string) => (n === 'x-zuz-console-landing' ? state.landing : n === 'x-zuz-console-access' ? 'access-tok' : null) }) }));
+vi.mock('@zuz/tokens/css', () => ({}));
+
+import RootLayout from '../app/layout.tsx';
+import { balances, feeLines, flagLinks, funnel, isEmpty, runLines, runText, TILES, type Dashboard } from './dashboard.ts';
 import { COPY } from './i18n.ts';
+import { encodeLanding } from './session.ts';
 
 const OHR: Dashboard = {
   roster: { invited: 3, verified: 2, active: 5 },
@@ -45,7 +53,8 @@ describe('T-0635 I02 dashboard', () => {
     expect(isEmpty(empty)).toBe(true);
     expect(funnel(empty).percent).toEqual({ invited: 0, verified: 0, active: 0 });
     for (const locale of ['en', 'he'] as const) expect(COPY[locale]['dash.empty']).toMatch(/\.$/);
-    expect(TILES.map((x) => x.href)).toEqual(['/allowances', '/collections', '/payouts']);
+    // Collections and payouts are in the navigation, which shows them only while they are on (T-2305).
+    expect(TILES.map((x) => x.href)).toEqual(['/allowances']);
   });
 });
 
@@ -59,5 +68,58 @@ describe('who the next runs pay, in words (T-2304, TST-INS-029, REQ-INS-029)', (
       expect(line('en', rail)).toBe('2026-11-06 · Weekly ₪200 · ₪200.00 to 5 students');
       expect(line('he', rail)).toMatch(/5 תלמידים/);
     }
+  });
+});
+
+describe('the links that follow a flag (T-2305, TST-INS-029)', () => {
+  const linksFor = async (features: Record<string, boolean>) => (await flagLinks(async () => ({ features }))).map((x) => x.href);
+
+  it('Allowances for either flag; cohorts and collections for institutions.money; payouts for payouts.nium', async () => {
+    expect(await linksFor({ 'institutions.perDiemFunding': true })).toEqual(['/allowances']);
+    expect(await linksFor({ 'institutions.money': true })).toEqual(['/cohorts', '/allowances', '/collections']);
+    expect(await linksFor({ 'payouts.nium': true })).toEqual(['/payouts']);
+    expect(await linksFor({ 'institutions.money': true, 'institutions.perDiemFunding': true, 'payouts.nium': true })).toEqual(['/cohorts', '/allowances', '/collections', '/payouts']);
+    expect(await linksFor({ 'institutions.money': false, 'institutions.usBanking': true, 'wallet.perDiem': true })).toEqual([]);
+  });
+
+  it('an answer that fails, or that does not come, shows none of them and ends the call', async () => {
+    expect(await flagLinks(async () => Promise.reject(new Error('down')))).toEqual([]);
+    let signal: AbortSignal | undefined;
+    expect(await flagLinks((s) => ((signal = s), new Promise(() => {})), 5)).toEqual([]);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  describe('in the navigation', () => {
+    let features: Record<string, boolean> = {};
+    let asked: string[] = [];
+    const nav = async () => [...renderToStaticMarkup(await RootLayout({ children: null })).matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]);
+    beforeEach(() => {
+      asked = [];
+      state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'staff', paymentReference: 'ZUZ-7M4QX2HD' });
+      vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+      vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
+      vi.stubGlobal('fetch', async (url: unknown) => {
+        asked.push(new URL(String(url instanceof Request ? url.url : url)).pathname);
+        return new Response(JSON.stringify(asked.at(-1)!.endsWith('/capabilities') ? { features, entitlements: {}, membership: null } : { theme: 'system' }), { status: 200 });
+      });
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    });
+
+    it('with the new flag alone: Allowances, and no link to collections, payouts or cohorts', async () => {
+      features = { 'institutions.perDiemFunding': true };
+      expect(await nav()).toEqual(['/', '/roster', '/allowances', '/webhooks', '/team', '/appearance']);
+    });
+
+    it('with everything on the links stand in the order of before; signed out there is no navigation and no call', async () => {
+      features = { 'institutions.money': true, 'payouts.nium': true };
+      expect(await nav()).toEqual(['/', '/roster', '/cohorts', '/allowances', '/collections', '/payouts', '/webhooks', '/team', '/appearance']);
+      state.landing = '';
+      asked = [];
+      expect(await nav()).toEqual([]);
+      expect(asked.filter((p) => p.endsWith('/capabilities'))).toEqual([]);
+    });
   });
 });

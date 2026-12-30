@@ -14,7 +14,7 @@ export default async function ProvidersPage() {
   return (
     <>
       <h1>Providers and flags</h1>
-      <p className="muted">{checklistEnforced(getConfig().ADMIN_ENVIRONMENT) ? 'A flag goes to 100% only when every release gate is ticked and two admins approve.' : `A flag goes to 100% when two admins approve. ${CHECKLIST_INFO_COPY}`} The kill switch turns a flag off at once, by one admin, audited.</p>
+      <p className="muted">{checklistEnforced(getConfig().ADMIN_ENVIRONMENT) ? 'A flag goes to 100% only when every gate of its checklist is signed off and two admins approve.' : `A flag goes to 100% when two admins approve. ${CHECKLIST_INFO_COPY}`} The kill switch proposes turning a flag off: a second admin approves it, and it never waits for the checklist.</p>
       {audit.kind === 'ok' && audit.restricted ? <p className="muted">{FLAG_AUDIT_RESTRICTED_COPY}</p> : null}
       <table>
         <thead>

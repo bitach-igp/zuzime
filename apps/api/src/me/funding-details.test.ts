@@ -49,7 +49,7 @@ describe('TST-WAL-002: the funding details', () => {
     expect(await call('sarah', 'GET')).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
   });
 
-  it('stores the four values sealed, answers them back to the caller only, and a second PATCH replaces', async () => {
+  it('stores the four values sealed, answers them back to the caller only, and a second PATCH replaces all but the date of birth', async () => {
     const set = await call('sarah', 'PATCH', { firstName: ' Sarah ', lastName: 'Cohen', email: 'sarah.cohen@example.test', dateOfBirth: '1991-04-17' });
     expect(set).toMatchObject({ status: 200, body: { ...OWNER, updatedAt: NOW.toISOString() } });
     expect((await call('sarah', 'GET')).body).toEqual(set.body);
@@ -57,14 +57,77 @@ describe('TST-WAL-002: the funding details', () => {
     for (const v of ['Sarah', 'Cohen', 'example.test', '1991']) expect(raw).not.toContain(v);
     expect((await call('dana', 'GET')).status).toBe(404);
 
-    expect((await call('sarah', 'PATCH', { firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test' })).body).toEqual({ firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test', updatedAt: NOW.toISOString() });
+    expect((await call('sarah', 'PATCH', { firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test' })).body).toEqual({ firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test', dateOfBirth: '1991-04-17', updatedAt: NOW.toISOString() });
     expect((await db.query('select 1 from identity.member_funding_details where party_id = $1', [sarah])).rowCount).toBe(1);
-    expect(await app.services.fundingDetails.read(sarah)).toEqual({ owner: { firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test', mobile: MOBILE } });
+    expect(await app.services.fundingDetails.read(sarah)).toEqual({ owner: { firstName: 'Sara', lastName: 'Levi', email: 'sara.levi@example.test', mobile: MOBILE, dateOfBirth: '1991-04-17' } });
   });
 
-  it('does not need T1 KYC, and the member can restore the date of birth', async () => {
+  it('does not need T1 KYC, and takes the same date of birth again', async () => {
     expect((await call('sarah', 'PATCH', OWNER)).status).toBe(200);
     expect(await app.services.fundingDetails.read(sarah)).toEqual({ owner: { ...OWNER, mobile: MOBILE } });
+  });
+
+  describe('the date of birth is set once (T-2290)', () => {
+    const NAME = { firstName: 'Noa', lastName: 'Example', email: 'noa@example.test' };
+    const other = { status: 422, body: { code: 'VALIDATION_FAILED', field: 'dateOfBirth', reason: 'already_set' } };
+    const auditCount = async () => (await db.query('select 1 from audit.entry')).rowCount;
+    /** A new member with a session, by the name `call` takes. */
+    const member = async () => {
+      const partyId = uuidv7(NOW);
+      await app.services.identity.createUser({ partyId, phone: `+1415556${String(1000 + Object.keys(tokens).length)}`, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+      tokens[partyId] = (await app.services.tokens.issue({ partyId, deviceId: 'phone', roles: ['member'] })).accessToken;
+      return partyId;
+    };
+    const onFile = async (id: string) => (await app.services.fundingDetails.read(id))?.owner?.dateOfBirth;
+
+    it('the first date is stored, the same date is taken again, and the other fields stay editable', async () => {
+      const m = await member();
+      expect((await call(m, 'PATCH', NAME)).status).toBe(200);
+      expect(await onFile(m)).toBeUndefined();
+      expect((await call(m, 'PATCH', { ...NAME, dateOfBirth: '2012-02-29' })).body).toMatchObject({ dateOfBirth: '2012-02-29' });
+      expect((await call(m, 'PATCH', { ...NAME, lastName: 'Second', dateOfBirth: '2012-02-29' })).body).toMatchObject({ lastName: 'Second', dateOfBirth: '2012-02-29' });
+      expect((await call(m, 'PATCH', NAME)).body).toMatchObject({ lastName: 'Example', dateOfBirth: '2012-02-29' });
+      expect(await onFile(m)).toBe('2012-02-29');
+    });
+
+    it('another date is 422 already_set, with nothing written, no audit entry and neither date in the answer', async () => {
+      const m = await member();
+      await call(m, 'PATCH', { ...NAME, dateOfBirth: '2012-02-29' });
+      const [row, entries] = [await stored(m), await auditCount()];
+      const r = await call(m, 'PATCH', { ...NAME, firstName: 'Changed', dateOfBirth: '1991-04-17' }, TRACEPARENT);
+      expect(r).toMatchObject(other);
+      const { traceId: _traceId, ...said } = r.body as { traceId?: string };
+      expect(JSON.stringify(said)).not.toMatch(/1991|2012|Changed/);
+      expect(await stored(m)).toEqual(row);
+      expect(await auditCount()).toBe(entries);
+    });
+
+    it('an invitation email alone keeps the date, which is not answered with it, and the owner details that follow cannot change it', async () => {
+      const m = await member();
+      await call(m, 'PATCH', { ...NAME, dateOfBirth: '2012-02-29' });
+      const invited = await call(m, 'PATCH', { inviteEmail: 'noa.parent@example.test' });
+      expect(invited).toMatchObject({ status: 200, body: { inviteEmail: 'noa.parent@example.test' } });
+      expect(Object.keys(invited.body as object).sort()).toEqual(['inviteEmail', 'updatedAt']);
+      expect((await call(m, 'GET')).body).toEqual(invited.body);
+      expect(await app.services.fundingDetails.read(m)).toEqual({ inviteEmail: 'noa.parent@example.test' });
+      expect(await call(m, 'PATCH', { ...NAME, dateOfBirth: '1991-04-17' })).toMatchObject(other);
+      expect((await call(m, 'PATCH', NAME)).body).toMatchObject({ dateOfBirth: '2012-02-29' });
+    });
+
+    it('two first dates at once: one is stored and the other refused', async () => {
+      const m = await member();
+      const dates = ['1991-04-17', '2012-02-29'];
+      const rs = await Promise.all(dates.map((dateOfBirth) => call(m, 'PATCH', { ...NAME, dateOfBirth })));
+      expect(rs.map((r) => r.status).sort()).toEqual([200, 422]);
+      expect(await onFile(m)).toBe(dates[rs.findIndex((r) => r.status === 200)]);
+    });
+
+    it('a date that an approved join request stored is not changed either', async () => {
+      const m = await member();
+      await db.transaction((tx) => app.services.fundingDetails.write(tx, m, parseFundingDetails({ ...NAME, dateOfBirth: '2012-02-29' }, NOW), NOW));
+      expect(await call(m, 'PATCH', { ...NAME, dateOfBirth: '1991-04-17' })).toMatchObject(other);
+      expect(await onFile(m)).toBe('2012-02-29');
+    });
   });
 
   it('reads `undefined` when nothing is stored, and an invitation email alone as `{ inviteEmail }`', async () => {
@@ -208,8 +271,8 @@ describe('TST-WAL-002: the funding details', () => {
       await expect(insert({ last: true })).rejects.toThrow(/member_funding_details_shape/);
     });
 
-    it('rejects a date of birth without an owner', async () => {
-      await expect(insert({ dob: true })).rejects.toThrow(/member_funding_details_shape/);
+    it('accepts a date of birth beside an email alone: the date stays when an invitation replaces the names (T-2290)', async () => {
+      await expect(insert({ dob: true })).resolves.toBeDefined();
     });
 
     it('accepts an email alone', async () => {

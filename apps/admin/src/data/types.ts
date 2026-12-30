@@ -2,7 +2,7 @@
 // store (src/data/memory.ts); the API-backed binding lands with the admin endpoints (ADR pending).
 // Everything that came from members, merchants or partners is text: rendered, never interpreted.
 import type { Market } from '@zuz/ports';
-import type { Money } from '@zuz/domain';
+import type { GateOutcome, Money } from '@zuz/domain';
 
 export interface CustomerSummary {
   partyId: string;
@@ -106,11 +106,23 @@ export interface ProviderBinding {
   contractGreenNights: number;
 }
 
+/** A sign-off of one gate of a flag's switch-on checklist (T-2296). `by` is the person's name; the note is staff text, shown as text. */
+export interface GateSignoff {
+  gate: string;
+  outcome: GateOutcome;
+  note: string;
+  by: string;
+  at: string;
+}
+export type GateSignoffInput = Pick<GateSignoff, 'gate' | 'outcome' | 'note'>;
+
 export interface FlagState {
   key: string;
   on: boolean;
-  /** Gate ids ticked (src/providers/release-gates.ts). */
+  /** Ids of the gates that are signed off, by the rule of `@zuz/domain`; a flag that is on has them all. */
   gatesTicked: string[];
+  /** The latest sign-off of each gate since the flag last changed; a withdrawn one says so. */
+  signoffs: GateSignoff[];
   pendingFlip?: { requestId: string; to: boolean; requestedBy: string; approvals: string[]; requestedAt: string } | undefined;
   lastChangedAt?: string | undefined;
   lastChangedBy?: string | undefined;
@@ -527,6 +539,9 @@ export interface AdminData {
   listBindings(): Promise<ProviderBinding[]>;
   listFlags(): Promise<FlagState[]>;
   getFlag(key: string): Promise<FlagState | undefined>;
+  /** Signs a gate off, or withdraws its sign-off; the same key with the same words answers the first one (T-2296). */
+  signFlagGate(key: string, input: GateSignoffInput, idempotencyKey: string, by: AdminActor, now: Date): Promise<GateSignoff>;
+  /** Marks a gate of the seeded data without a sign-off, for tests that need a flag on. No page calls it, and the API has no such operation. */
   tickGate(key: string, gateId: string, ticked: boolean, by: AdminActor, now: Date): Promise<FlagState>;
   /** First admin proposes; second approves; the flip applies on the second approval (two-person rule). */
   proposeFlip(key: string, to: boolean, by: AdminActor, now: Date): Promise<FlagState>;

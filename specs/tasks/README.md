@@ -1304,7 +1304,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1935](T-1935.md) | FIX | The code field has focus, keeps the order typed, and the sign-in steps start in their first field | — | phase 1 |
 | [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · CODED 2026-12-22 (#1334); the review is owed. |
 | [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
-| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · CODED 2026-12-30 (#1737); the review is owed. Was: READY 2026-12-22 (build-ready). |
 | [T-1930](T-1930.md) | FIX | The phone build has a source of random ids, and the models beside the screens are not routes (reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1931](T-1931.md) | FIX | A link reaches the app through its allowlist, and a phone's language chooses the app's (after T-1930, T-1256; reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1936](T-1936.md) | FIX | "Your name" keeps the letter of the last name when it is saved again (after T-0532; reviewer) | REQ-PAY-008 | phase 1 · CODED 2026-12-23; not yet merged. |
@@ -1579,13 +1579,13 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
 | [T-2279](T-2279.md) | WAL | A per-diem is opened with its digital card, and the member's card read finds it (after T-1161, T-1162, T-1221; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (PR #1727); the review is owed. |
 | [T-2280](T-2280.md) | CRD | A member can get the short-lived token that shows their per-diem card in the bank partner's own component (after T-1169, T-1222; reviewer-money) | REQ-CRD-002, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · CODED 2026-12-30 (#1726); the review is owed. |
-| [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for an adult, or for a holder of 14 to 17 with a guardian's consent (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for an adult, or for a holder of 14 to 17 with a guardian's consent (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · CODED 2026-12-30 (PR #1734); the review is owed. |
+| [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · CODED 2026-12-30 (PR #1738); the review is owed. |
 | [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2290, T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2293](T-2293.md) | DOCS | The store records and the privacy table say that a holder can be 14 (after T-2291) | — | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2295](T-2295.md) | ADM | The switch-on checklist holds at the proposal and at the approval of a flip (after T-2294) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1743); the review is owed. |
+| [T-2295](T-2295.md) | ADM | The switch-on checklist holds at the proposal and at the approval of a flip (after T-2294) | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1744); the review is owed. |
+| [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1745); the review is owed. |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · CODED 2026-12-30 (#1732); the review is owed. |
 | [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
@@ -1594,9 +1594,9 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2302](T-2302.md) | AUTH | BLOCKED: the first sign-in of a person an institution approved has its own path (after T-2280) | REQ-AUTH-003, REQ-AUTH-001, REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2303](T-2303.md) | APP | The app welcomes a person whose institution already made their account (after T-2302) | REQ-AUTH-003, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2304](T-2304.md) | INS | A per-diem run pays a verified beneficiary whose account is open | REQ-INS-029, REQ-INS-003 | phase 1 · P0 · CODED 2026-12-30 |
-| [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2306](T-2306.md) | INS | The member page and the roster say whether a per-diem account and its card are open (after T-2279) | REQ-INS-019, REQ-WAL-002 | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2307](T-2307.md) | INS | Finance funds one beneficiary from their page (after T-2304, T-2305, T-2306) | REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 |
+| [T-2306](T-2306.md) | INS | The member page and the roster say whether a per-diem account and its card are open (after T-2279) | REQ-INS-019, REQ-WAL-002 | phase 1 · P1 · CODED 2026-12-30 (#1740); the review is owed. |
+| [T-2307](T-2307.md) | INS | Finance funds one beneficiary from their page (after T-2304, T-2305, T-2306) | REQ-INS-029 | phase 1 · P1 · CODED 2026-12-30; the review is owed. |
 | [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · CODED 2026-12-30 (#1730) |
 | [T-2309](T-2309.md) | INS | BLOCKED: a non-profit's finance staff reach the deposit details of its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · CODED 2026-12-30 (#1728) |
@@ -1610,3 +1610,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
 | [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · SLICED 2026-12-30 |
 | [T-2320](T-2320.md) | INS | The nightly US reconciliation matches a per-diem credit to its transfer (after T-2298; reviewer-money) | REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1733) |
+| [T-2321](T-2321.md) | INS | A one-time allowance schedule pays on one date (after T-1811, T-2112, T-2304; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1742); the review is owed. |

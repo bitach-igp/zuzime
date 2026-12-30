@@ -148,7 +148,7 @@ import { walletHandlers } from './wallet/handlers.ts';
 import { memberAccountHandlers } from './wallet/member-account-handlers.ts';
 import { funderLinkHandlers, InstitutionFunderLink } from './institutions/funder-link.ts';
 import { MemberAccountService } from './wallet/member-accounts.ts';
-import { perDiemTestRule, type PerDiemTestRuleOptions } from './wallet/per-diem-test-enrolments.ts';
+import { perDiemEligibility, type PerDiemEligibilityOptions } from './wallet/per-diem-eligibility.ts';
 import type { OwnerDetailsReader } from './wallet/sub-accounts.ts';
 import { perDiemPayer } from './wallet/load-payer.ts';
 import { perDiemHome } from './wallet/per-diem-home.ts';
@@ -220,10 +220,8 @@ export interface AppOptions {
   issuer: string;
   identity?: IdentityRepository;
   clock?: () => Date;
-  /** T-1902: enrolments named in configuration for per-diem testing, with the bank binding mode. The rule answers no in production and with a live binding. */
-  perDiemTest?: Pick<PerDiemTestRuleOptions, 'enrolments' | 'crowdedBinding'>;
-  /** Test seam (T-1290): the per-diem eligibility rule, in place of `perDiemTest`. Never set in production, where the service keeps its default refusal. */
-  memberAccountEligible?: (enrolmentId: string) => Promise<boolean>;
+  /** T-2290: the bank binding the deployment states, and the enrolments it names for testing (T-1902). Without a binding that agrees with `appEnv` no per-diem is opened. */
+  perDiem?: Pick<PerDiemEligibilityOptions, 'enrolments' | 'crowdedBinding'>;
   /** Test seam (T-1290): the owner-details reader. The real one reads through its own connection, which a single-connection PGlite cannot serve inside the service's locked transaction. */
   memberAccountOwners?: OwnerDetailsReader;
   /** Public JWKS of the admin console's staff-token key (ADR-013). Without it every /admin/* call is 401. */
@@ -344,7 +342,7 @@ function buildServices(o: AppOptions) {
   const transfers = new TransferService(o.db, o.market);
   const approvals = new ApprovalService(o.db, roleStanding);
   const audit = new AuditService(o.db);
-  const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, simulatorFlipGuard(o));
+  const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, o.appEnv, simulatorFlipGuard(o));
   const referral = new ReferralService({ db: o.db, identity, flags });
   const pii = o.pii ?? createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
   const ceremonyRate = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.authCeremonyRatePerMinute ?? 30 });
@@ -581,7 +579,7 @@ export function createApp(o: AppOptions): App {
   const s = buildServices(o);
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
-  const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, simulatorFlipGuard(o));
+  const flagStore = s.flags instanceof FlagService ? s.flags : new FlagService(o.db, s.approvals, s.audit, o.appEnv, simulatorFlipGuard(o));
   const { staffOf } = s;
   const legalService = new LegalService(o.db);
   // T-1222: the per-diem card binding T-1192 resolves; with none bound the service gets no port and every call is FEATURE_OFF.
@@ -592,12 +590,12 @@ export function createApp(o: AppOptions): App {
   // T-1227: the per-diem account binding; with none bound the service gets no port and every call is FEATURE_OFF.
   const accountBinding = o.registry.bindingFor('member-account', o.market);
   const perDiemReport = new PerDiemReportService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', displayNames: s.displayNames, ...(o.clock ? { now: o.clock } : {}) });
-  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). The only `eligible` rule wired is T-1902's, for
-  // enrolments named in configuration outside production; otherwise the default refusal stands (422 eligibilityRequired). Tests inject a rule through `memberAccountEligible`.
+  // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). Who it opens for is `perDiemEligibility` (T-2290), with
+  // `appEnv` as stated, never defaulted; no source of a guardian's consent is wired.
   const perDiemHomeOf = perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: accountBinding?.provider ?? 'none' });
   // One set of allowance activities: the dashboard counts who a schedule pays with the runs' own query (T-2304).
   const allowanceActivities = new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate });
-  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
+  const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...perDiemEligibility({ ...o.perDiem, appEnv: o.appEnv }), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
     ...socialHandlers(s.social, s.ceremonyRate),
@@ -708,8 +706,8 @@ export function createApp(o: AppOptions): App {
     ...applicationHandlers(s.applications),
     ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf, payable: allowanceActivities })),
     ...cohortHandlers(new Cohorts(o.db), staffOf),
-    ...rosterListHandlers(new RosterList(o.db), staffOf),
-    ...studentHandlers(new StudentDetail(o.db, new RosterList(o.db)), staffOf),
+    ...rosterListHandlers(new RosterList(o.db, { flags: s.flags, provider: accountBinding?.provider }), staffOf),
+    ...studentHandlers(new StudentDetail(o.db, new RosterList(o.db, { flags: s.flags, provider: accountBinding?.provider })), staffOf),
     ...statementHandlers(o.db, s.accounts, staffOf),
     ...teamHandlers(s.team, s.stepUp, staffOf),
     ...staffSsoHandlers(s.staffSso, s.stepUp, new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: SSO_STARTS_PER_WINDOW, windowMs: SSO_RATE_WINDOW_MS })),

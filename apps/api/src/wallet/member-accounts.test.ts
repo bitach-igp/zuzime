@@ -16,6 +16,7 @@ import { getMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { MemberAccountService, newestOpenAttemptWithoutOutcomeAt, perDiemAccountOf, perDiemKey, perDiemOpenUnconfirmedKey, PERDIEM_OPEN_BANK_ANSWERED, unresolvedOpenAttempts } from './member-accounts.ts';
+import { perDiemEligibility, type PerDiemEligibility } from './per-diem-eligibility.ts';
 import { perDiemHome } from './per-diem-home.ts';
 import type { OwnerDetailsReader, SubAccountOwnerDetails } from './sub-accounts.ts';
 
@@ -61,7 +62,7 @@ let mobiles = 0;
 /** An owner with a mobile of its own: the vendor keeps one mobile per home. */
 const owner = (email = OWNER.email) => ({ ...OWNER, email, mobile: `+1415555${String(1000 + ++mobiles)}` });
 
-function build(o: { flag?: boolean; home?: string | undefined | ((institutionId: string) => string | undefined); details?: SubAccountOwnerDetails | undefined; eligible?: boolean | 'omit'; port?: unknown; homeOf?: (institutionId: string, client?: SqlClient) => Promise<string | undefined> } = {}) {
+function build(o: { flag?: boolean; home?: string | undefined | ((institutionId: string) => string | undefined); details?: SubAccountOwnerDetails | undefined; eligible?: boolean | 'omit'; ownerEligible?: PerDiemEligibility['ownerEligible']; port?: unknown; homeOf?: (institutionId: string, client?: SqlClient) => Promise<string | undefined> } = {}) {
   const sim = shared;
   sim.calls = [];
   sim.idemKeys = [];
@@ -89,6 +90,7 @@ function build(o: { flag?: boolean; home?: string | undefined | ((institutionId:
       }),
     owners,
     ...(o.eligible === 'omit' ? {} : { eligible: async () => o.eligible !== false }),
+    ...(o.ownerEligible ? { ownerEligible: o.ownerEligible } : {}),
   });
   return { sim, service, reads, homes };
 }
@@ -225,6 +227,58 @@ describe('MemberAccountService (T-1162)', () => {
       expect(reads).toHaveLength(0);
       expect(sim.calls).toHaveLength(0);
     }
+  });
+
+  // T-2290: the rule itself is per-diem-eligibility.test.ts; here, what the service does with its answer.
+  const rule = perDiemEligibility({ appEnv: 'staging', crowdedBinding: 'sandbox' }).ownerEligible;
+  it.each([
+    ['no date on file', undefined, { detailsRequired: true, field: 'dateOfBirth' }],
+    ['13', '2012-12-08', { eligibilityRequired: true, reason: 'under_minimum_age' }],
+    ['14', '2012-12-07', { eligibilityRequired: true, reason: 'guardian_consent_required' }],
+    ['17', '2008-12-08', { eligibilityRequired: true, reason: 'guardian_consent_required' }],
+  ])('a holder of %s is refused with its reason, no marker, no bank call and no date in the error', async (_name, dateOfBirth, extra) => {
+    const e = await enrolment(await institution());
+    const { sim, service } = build({ details: { owner: { ...owner(), ...(dateOfBirth ? { dateOfBirth } : {}) } }, ownerEligible: rule });
+    const err = await code(service.open({ enrolmentId: e }, NOW));
+    expect([err.code, err.extra]).toEqual(['VALIDATION_FAILED', extra]);
+    if (dateOfBirth) expect(JSON.stringify([err.message, err.extra])).not.toContain(dateOfBirth);
+    expect(err.message).not.toMatch(/\d/);
+    expect(sim.calls).toHaveLength(0);
+    expect((await db.query('select 1 from ops.workflow_marker where subject_id = $1', [e])).rows).toHaveLength(0);
+    expect((await refs(e)).rows).toHaveLength(0);
+  });
+
+  it('a holder who is 18 on the day opens (T-2290)', async () => {
+    const e = await enrolment(await institution());
+    const { sim, service } = build({ details: { owner: { ...owner(), dateOfBirth: '2008-12-07' } }, ownerEligible: rule });
+    expect(await service.open({ enrolmentId: e }, NOW)).toMatchObject({ status: 'open', created: true });
+    expect(sim.calls).toHaveLength(1);
+  });
+
+  it('only "admitted" admits: any other answer refuses, and an error of the rule leaves no attempt (T-2290)', async () => {
+    const e = await enrolment(await institution());
+    for (const answer of ['not_open', undefined, true, 'yes']) {
+      const { sim, service } = build({ ownerEligible: async () => answer as never });
+      expect((await code(service.open({ enrolmentId: e }, NOW))).extra).toEqual({ eligibilityRequired: true });
+      expect(sim.calls).toHaveLength(0);
+    }
+    const { sim, service } = build({ ownerEligible: async () => { throw new TypeError('rule'); } });
+    await expect(service.open({ enrolmentId: e }, NOW)).rejects.toThrow(TypeError);
+    expect(sim.calls).toHaveLength(0);
+    expect(await unresolvedOpenAttempts(db, e)).toEqual([]);
+  });
+
+  it('a replay of an unresolved attempt is not asked again (T-2290)', async () => {
+    const e = await enrolment(await institution());
+    const details = { owner: { ...owner(), dateOfBirth: '1990-05-05' } };
+    const first = build({ details, ownerEligible: rule });
+    first.sim.failWith = new MemberAccountError('PROVIDER_UNAVAILABLE', 'no answer');
+    expect((await code(first.service.open({ enrolmentId: e }, NOW))).code).toBe('PROVIDER_UNAVAILABLE');
+    let asked = 0;
+    const again = build({ details, eligible: false, ownerEligible: async () => ((asked += 1), 'not_open') });
+    expect(await again.service.open({ enrolmentId: e }, NOW)).toMatchObject({ status: 'open', created: true });
+    expect(asked).toBe(0);
+    expect(again.sim.calls).toHaveLength(1);
   });
 
   it('an owner the vendor rejects writes the owner ref only, opens ONE case, and a later open answers the same without a call', async () => {

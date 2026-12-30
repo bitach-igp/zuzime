@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { codeOf, institutionApi } from '../../src/api.ts';
-import { canApprove, cohortText, fmt, stoppedWhileWaiting, type RunSummary, type Schedule } from '../../src/allowances.ts';
+import { canApprove, cohortText, fmt, oncePaid, stoppedWhileWaiting, type RunSummary, type Schedule } from '../../src/allowances.ts';
 import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
 import { requestContext } from '../../src/request.ts';
@@ -26,6 +26,9 @@ export default async function AllowancesPage() {
       </>
     );
   }
+  // The one-time schedules that have had their run: no other date of theirs is offered.
+  const spent = new Set(schedules.filter((s) => oncePaid(s, runs)).map((s) => s.id));
+  const waitsInVain = (r: RunSummary): boolean => r.status === 'awaiting_second_approval' && spent.has(r.scheduleId);
   return (
     <>
       <h1>{t('allowances.title', locale)}</h1>
@@ -41,7 +44,7 @@ export default async function AllowancesPage() {
           <strong>{s.name}</strong> · {fmt(s.amount, locale)} · {t(`allowances.cadence.${s.cadence}`, locale)} · {cohortText(s, locale)}
           {s.nextDate ? <span className="muted"> · {t('allowances.next', locale, { date: s.nextDate })}</span> : null}
           <div>
-            <Link href={`/allowances/${s.id}`}>{t('allowances.open', locale)}</Link>
+            <Link href={`/allowances/${s.id}`}>{t(spent.has(s.id) ? 'allowances.open.once' : 'allowances.open', locale)}</Link>
           </div>
         </div>
       ))}
@@ -54,7 +57,8 @@ export default async function AllowancesPage() {
           {r.requestedBy ? <div className="muted">{t('allowances.requestedBy', locale, { name: r.requestedBy.displayName })}</div> : null}
           {r.approvedBy.length ? <div className="muted">{t('allowances.approvedBy', locale, { names: r.approvedBy.map((a) => a.displayName).join(', ') })}</div> : null}
           {stoppedWhileWaiting(r, schedules) ? <div className="muted" data-testid="run-stopped">{t('allowances.run.stopped', locale)}</div> : null}
-          {canApprove(r, landing.role, schedules) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} locale={locale} /> : null}
+          {waitsInVain(r) ? <div className="muted" data-testid="run-once">{t('allowances.run.once.waiting', locale)}</div> : null}
+          {canApprove(r, landing.role, schedules) && !waitsInVain(r) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} locale={locale} /> : null}
         </div>
       ))}
     </>

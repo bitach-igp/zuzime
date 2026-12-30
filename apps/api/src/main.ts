@@ -60,7 +60,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
     // T-1118: the adapter's `orgs` and the app's `orgIdp` come from one record and must agree, or this throws before anything listens.
     const sso = wireOrgSso(config, overridesFromConfig(config, db, (message) => logger('warning', { message })));
     // T-1195: `fx.secondProvider` is read once, here, before the registry exists; turning it on or off takes effect at the next boot.
-    const bootFlags = new FlagService(db, new ApprovalService(db, roleStanding), new AuditService(db));
+    const bootFlags = new FlagService(db, new ApprovalService(db, roleStanding), new AuditService(db), config.APP_ENV);
     const fxSecondProvider = sso.overrides.fxProviders !== undefined && (await bootFlags.isOn('fx.secondProvider')); // no list: the flag changes nothing, so no new query at boot
     const { registry, providers, staffAuthPort } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
     // T-1506: the staff passkey is its own guard, checked first so a simulated staff binding names its own key.
@@ -100,7 +100,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       ...(socialConfigured(config) ? { social: { callbackUrl: config.SOCIAL_CALLBACK_URL ?? new URL('/auth/social/callback', config.TOKEN_ISSUER).href } } : {}),
       ...(config.REQUEST_LINK_WEB_ORIGIN ? { requestLinkWebOrigin: config.REQUEST_LINK_WEB_ORIGIN } : {}),
       ...(config.PAYMENT_RETURN_ORIGIN ? { paymentReturnOrigin: config.PAYMENT_RETURN_ORIGIN } : {}),
-      ...(config.PERDIEM_TEST_ENROLMENTS ? { perDiemTest: { enrolments: config.PERDIEM_TEST_ENROLMENTS, crowdedBinding: config.CROWDED_BINDING } } : {}),
+      perDiem: { crowdedBinding: config.CROWDED_BINDING, ...(config.PERDIEM_TEST_ENROLMENTS ? { enrolments: config.PERDIEM_TEST_ENROLMENTS } : {}) },
       ...(config.US_BANKING_SANDBOX_LINK ? { usBankingSandboxLink: config.US_BANKING_SANDBOX_LINK } : {}),
       ...(config.IMAGE_TAG ? { imageTag: config.IMAGE_TAG } : {}),
       ...(config.MEMBER_APP_URL ? { oauth: { consentUrl: `${config.MEMBER_APP_URL.replace(/\/$/, '')}/connect` } } : {}),

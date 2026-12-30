@@ -960,8 +960,15 @@ describe('simulators in production (T-0043)', () => {
 
   // T-1520: the recon-only flag reads institution-banking, so a simulator there is refused in prod while it alone is on.
   it('R8: institutions.usBankingRecon is gated on the institution-banking port, in the order written', () => {
-    expect(PORT_FLAGS['institution-banking']).toEqual(['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money']);
+    expect(PORT_FLAGS['institution-banking']).toEqual(['institutions.usBanking', 'institutions.usBankingRecon', 'institutions.deposits', 'institutions.money', 'institutions.perDiemFunding']);
     expect(simulatorFlagViolations((cap) => (cap === 'institution-banking' ? 'sim' : 'sandbox'), (k) => k === 'institutions.usBankingRecon')).toEqual([{ port: 'institution-banking', flag: 'institutions.usBankingRecon' }]);
+  });
+
+  // T-2305: funding per-diems is money at the institution's bank, so production refuses it on a simulator.
+  it('TST-INS-029: institutions.perDiemFunding is gated on the institution-banking port', () => {
+    const found = (mode: string) => simulatorFlagViolations((cap) => (cap === 'institution-banking' ? mode : 'sandbox'), (k) => k === 'institutions.perDiemFunding');
+    expect(found('sim')).toEqual([{ port: 'institution-banking', flag: 'institutions.perDiemFunding' }]);
+    expect(found('sandbox')).toEqual([]);
   });
 
   // T-1820: the outbound webhooks flag is gated on the events port.

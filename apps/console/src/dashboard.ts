@@ -6,7 +6,10 @@
 import { fromWire, type Money } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
 import { fmt, paidKey } from './allowances.ts';
+import { memberApi } from './api.ts';
+import { getConfig } from './config.ts';
 import { t, type CopyKey, type Locale } from './i18n.ts';
+import { requestContext } from './request.ts';
 
 export type Dashboard = Schemas['InstitutionDashboard'];
 export type Market = 'IL' | 'US';
@@ -61,9 +64,40 @@ export const runText = (r: RunLine, locale: Locale): string => t(paidKey('dash.r
 /** Fees still due, one line per currency; none reads as a sentence. */
 export const feeLines = (d: Dashboard, locale: Locale): string[] => d.feesDue.map((m) => fmt(m, locale));
 
-/** The pages a tile opens. Every staff role reads these pages; who may act on them is each page's business. */
-export const TILES: readonly { href: string; label: CopyKey }[] = [
-  { href: '/allowances', label: 'nav.allowances' },
-  { href: '/collections', label: 'nav.collections' },
-  { href: '/payouts', label: 'nav.payouts' },
+export interface PageLink {
+  href: string;
+  label: CopyKey;
+}
+
+/** The page a tile opens. Every staff role reads it; who may act on it is the page's business. */
+export const TILES: readonly PageLink[] = [{ href: '/allowances', label: 'nav.allowances' }];
+
+/** The navigation links that follow a flag, in their order: each shows while one of its flags is on (T-2305). */
+const FLAG_LINKS: readonly (PageLink & { flags: readonly string[] })[] = [
+  { href: '/cohorts', label: 'nav.cohorts', flags: ['institutions.money'] },
+  { href: '/allowances', label: 'nav.allowances', flags: ['institutions.money', 'institutions.perDiemFunding'] },
+  { href: '/collections', label: 'nav.collections', flags: ['institutions.money'] },
+  { href: '/payouts', label: 'nav.payouts', flags: ['payouts.nium'] },
 ];
+
+/** The layout asks on every page, so a slow answer must not hold the page. */
+const LINKS_TIMEOUT_MS = 1500;
+
+/** The links whose flag the capabilities say is on. An answer that fails or takes longer than `timeoutMs` shows none; the pages themselves still open. */
+export async function flagLinks(capabilities: (signal: AbortSignal) => Promise<{ features: Readonly<Record<string, boolean>> }>, timeoutMs: number = LINKS_TIMEOUT_MS): Promise<readonly PageLink[]> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const late = new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true }));
+  try {
+    const { features } = await Promise.race([capabilities(signal), late]);
+    return FLAG_LINKS.filter((x) => x.flags.some((f) => features[f] === true));
+  } catch {
+    return [];
+  }
+}
+
+/** The same for this request's staff member; none, and no call, for anyone without an institution. */
+export async function navLinks(): Promise<readonly PageLink[]> {
+  const { landing, access } = await requestContext();
+  if (landing.kind !== 'dashboard' || !access) return [];
+  return flagLinks((signal) => memberApi(getConfig().CONSOLE_API_URL, access).capabilities(signal));
+}

@@ -13,6 +13,7 @@
     "locales": { "he": "./locales/he.json" },
     "plugins": [
       "expo-router",
+      ["expo-build-properties", { "android": { "minSdkVersion": 28 } }],
       ["expo-font", {
         "ios": { "fonts": [
           "./fonts/Inter_400Regular.ttf",

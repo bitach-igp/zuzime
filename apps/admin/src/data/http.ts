@@ -4,10 +4,11 @@
 // One API runs per market on one shared database (T-0026, T-0913): club-wide data comes from the
 // HOME_MARKET API, provider bindings from each configured market's own, and `apiFor(market)` is the route a
 // provider-calling staff action takes to the member's market.
-import { fromWire } from '@zuz/domain';
+import { fromWire, gateSigned } from '@zuz/domain';
 import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
+import { GATE_KEY_USED_COPY, missingGateWords } from '../providers/flag-errors.ts';
 import { gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow, PayoutEndOutcomeUnknownError, type HeldPayout, type PayoutEndRow } from './types.ts';
 
@@ -71,18 +72,26 @@ export const panelClock =
     return new Date(body.clock);
   };
 
-const notYet = (what: string): never => {
-  throw new AdminDataError('UNAVAILABLE', `${what} arrives with the next admin API card`);
-};
-
 export const flagState = (f: Schemas['AdminFlag']): FlagState => ({
   key: f.key,
   on: f.value,
-  // Gate ticks are not stored server-side yet; a live flag is shown fully gated, an off flag unticked.
-  gatesTicked: f.value ? gatesFor(f.key).map((g) => g.id) : [],
+  // A flag that is on is past its checklist, which starts again when the flag goes off (T-2294).
+  gatesTicked: gatesFor(f.key).filter((g) => f.value || f.signoffs?.some((s) => s.gate === g.id && gateSigned(g.id, s.outcome))).map((g) => g.id),
+  signoffs: (f.signoffs ?? []).map((s) => ({ gate: s.gate, outcome: s.outcome, note: s.note, by: s.by, at: s.at })),
   ...(f.pendingFlip ? { pendingFlip: { requestId: f.pendingFlip.id, to: (f.pendingFlip.payload as { to?: boolean }).to === true, requestedBy: f.pendingFlip.requestedBy, approvals: [f.pendingFlip.requestedBy], requestedAt: f.pendingFlip.expiresAt } } : {}),
   ...(f.changedAt ? { lastChangedAt: f.changedAt } : {}),
 });
+
+/** A flip the API refuses with the gates that are left (T-2295) is told by their labels. */
+const flipWrite = async <T>(key: string, write: () => Promise<T>): Promise<T> => {
+  try {
+    return await write();
+  } catch (e) {
+    const left = e instanceof ApiError && e.problem.code === 'VALIDATION_FAILED' ? (e.problem as { missingGates?: unknown }).missingGates : undefined;
+    if (Array.isArray(left)) throw new AdminDataError('GATES_INCOMPLETE', missingGateWords(key, left.map(String)));
+    return mapError(e);
+  }
+};
 
 /** The API already masks the phone; the console keeps the masked form and has no email to show. */
 export const customerSummary = (c: Schemas['AdminCustomerSummary']): CustomerSummary => ({ partyId: c.partyId, displayName: c.displayName, phone: c.phoneMasked, locale: c.locale, mode: c.mode, createdAt: c.createdAt });
@@ -910,10 +919,18 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return (await data.listFlags()).find((f) => f.key === key);
     },
     async tickGate() {
-      return notYet('Gate ticks');
+      throw new AdminDataError('UNAVAILABLE', 'The API takes a sign-off of a gate, not a tick');
+    },
+    async signFlagGate(key, input, idempotencyKey) {
+      try {
+        return await client.post('/admin/flags/{key}/gates', { path: { key }, body: { gate: input.gate, outcome: input.outcome, note: input.note }, idempotencyKey });
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) throw new AdminDataError('CONFLICT', GATE_KEY_USED_COPY);
+        return mapError(e);
+      }
     },
     async proposeFlip(key, to) {
-      await run(() => client.post('/admin/flags/{key}/flips', { path: { key }, body: { to, reason: 'Proposed from the admin console' } }));
+      await flipWrite(key, () => client.post('/admin/flags/{key}/flips', { path: { key }, body: { to, reason: 'Proposed from the admin console' } }));
       const f = await data.getFlag(key);
       if (!f) throw new AdminDataError('NOT_FOUND', `Unknown flag ${key}`);
       return f;
@@ -921,7 +938,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     async approveFlip(key) {
       const f = await data.getFlag(key);
       if (!f?.pendingFlip) throw new AdminDataError('NOT_FOUND', 'No pending flip');
-      await run(() => client.post('/admin/flag-flips/{id}/approve', { path: { id: f.pendingFlip!.requestId } }));
+      await flipWrite(key, () => client.post('/admin/flag-flips/{id}/approve', { path: { id: f.pendingFlip!.requestId } }));
       return (await data.getFlag(key))!;
     },
     async killSwitch(key, by, now) {

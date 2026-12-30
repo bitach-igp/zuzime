@@ -939,7 +939,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Second approval of a flag flip
-         * @description REQ-ADM-002. Must come from a different admin than the proposer. Staff token only.
+         * @description REQ-ADM-002. Must come from a different admin than the proposer. The checklist of a flip to on is read again here, as proposeFlagFlip says: a refusal is VALIDATION_FAILED with `missingGates`, and the request stays open. Staff token only.
          */
         readonly post: operations["approveFlagFlip"];
         readonly delete?: never;
@@ -979,9 +979,29 @@ export interface paths {
         readonly put?: never;
         /**
          * Propose a flag flip; the proposer counts as the first approver
-         * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. Staff token only.
+         * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. In production a flip to on also needs a current sign-off of every gate of the flag (signFlagGate): without them it is VALIDATION_FAILED with `missingGates` (T-2295). In a local, test, preview or staging deployment the checklist is information only. A flip to off never needs it. Staff token only.
          */
         readonly post: operations["proposeFlagFlip"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/flags/{key}/gates": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Sign off one gate of a flag's switch-on checklist, or withdraw its sign-off
+         * @description REQ-ADM-002, REQ-AUTH-006 (T-2294). Stores the sign-off with its audit entry, in one transaction. The state of a gate is its latest sign-off, and a sign-off counts for one switch-on: after the flag changes, its checklist starts again. A gate that is not one of this flag's is VALIDATION_FAILED; `not_applicable` is taken for `staff7`, `pilot14` and `analytics` alone. A repeat of the Idempotency-Key answers the first sign-off. Staff token with the admin role only. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["signFlagGate"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3289,13 +3309,13 @@ export interface paths {
         };
         /**
          * The institution's allowance runs, newest first, with who requested and approved each
-         * @description REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is the sum of the run's settled journals; staff appear by display name only, never by party id or phone.
+         * @description REQ-INS-003/004 (T-0609). Org staff of this institution only; another institution answers 404. `paidTotal` is the sum of the run's settled journals; staff appear by display name only, never by party id or phone. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly get: operations["listAllowanceRuns"];
         readonly put?: never;
         /**
          * Dry-run or execute an allowance schedule for a date
-         * @description REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008).
+         * @description REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
          */
         readonly post: operations["runAllowance"];
         readonly delete?: never;
@@ -3313,13 +3333,13 @@ export interface paths {
         };
         /**
          * The institution's active allowance schedules, with each one's cohort and next date
-         * @description REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is today for a schedule that has not run, one week or one month after its last run otherwise (never before today), and absent for a one-off that has run.
+         * @description REQ-INS-003 (T-0609). Org staff of this institution only; another institution answers 404. The next date is today for a schedule that has not run, one week or one month after its last run otherwise (never before today), and absent for a one-off that has run. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly get: operations["listAllowanceSchedules"];
         readonly put?: never;
         /**
          * Create an allowance schedule for every active member or a listed few
-         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id (on the per-diem rail also verified members who hold a per-diem account), and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id (on the per-diem rail also verified members who hold a per-diem account), and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly post: operations["createAllowanceSchedule"];
         readonly delete?: never;
@@ -3339,7 +3359,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Stop an allowance schedule; it starts no run again
-         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail (404 FEATURE_OFF otherwise).
          */
         readonly post: operations["stopAllowanceSchedule"];
         readonly delete?: never;
@@ -3592,7 +3612,7 @@ export interface paths {
         };
         /**
          * The roster for staff, by status and cohort, 50 a page
-         * @description REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency and plan. A row never carries merchant-level spend (REQ-INS-005).
+         * @description REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency and plan. A row never carries merchant-level spend (REQ-INS-005). Finance staff and admins also get `perDiem` (T-2306) while wallet.perDiem is on.
          */
         readonly get: operations["listInstitutionMembers"];
         readonly put?: never;
@@ -3674,7 +3694,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Open a student's per-diem account at the bank, once
-         * @description REQ-WAL-002, REQ-INS-029 (T-1290), behind the flag wallet.perDiem (404 FEATURE_OFF when off, when the institution has no per-diem home, or when the account is frozen or closed). Finance staff and admins of this institution only; anyone else, and a member of another roster, get 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). `memberId` is the roster row. No body: the student's stored owner details go to the bank through the port and are never returned. 422 VALIDATION_FAILED with `detailsRequired: true` when the student has not stored them, or with `eligibilityRequired: true` while no eligibility rule is in force (minors, open question I4). The same call again answers `created: false` and opens nothing twice. `owner_rejected` means the bank refused the owner: a case is opened for operations.
+         * @description REQ-WAL-002, REQ-INS-029 (T-1290), behind the flag wallet.perDiem (404 FEATURE_OFF when off, when the institution has no per-diem home, or when the account is frozen or closed). Finance staff and admins of this institution only; anyone else, and a member of another roster, get 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). `memberId` is the roster row. No body: the student's stored owner details go to the bank through the port and are never returned. 422 VALIDATION_FAILED with `detailsRequired: true` when the student has not stored them, and with `field: dateOfBirth` too when only the date of birth is missing. 422 with `eligibilityRequired: true` when the account cannot be opened for this student, with a `reason` when the date of birth decides (T-2290): `under_minimum_age` (under 14 on the UTC date) or `guardian_consent_required` (14 to 17 with no guardian's consent recorded). The date and the age are never returned. The same call again answers `created: false` and opens nothing twice. `owner_rejected` means the bank refused the owner: a case is opened for operations.
          */
         readonly post: operations["openMemberPerDiem"];
         readonly delete?: never;
@@ -4303,7 +4323,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Submit the person's details, once
-         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 14 on the UTC date (T-2291) is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: under_minimum_age`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
          */
         readonly post: operations["submitJoin"];
         readonly delete?: never;
@@ -4583,7 +4603,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Set (or replace) the member's funding details
-         * @description REQ-WAL-002 (T-0738). Bearer only; it moves no money and needs no KYC. Send either the owner contact (`firstName`, `lastName`, `email`, optional `dateOfBirth`) or `inviteEmail` alone, never both. Names are NFC-normalised, trimmed, 1 to 80 characters with no control characters; the email is at most 254 characters; `dateOfBirth` is a real date from 1900 to today. Anything else answers VALIDATION_FAILED with `field` and never echoes the value. A second call replaces the first.
+         * @description REQ-WAL-002 (T-0738). Bearer only; it moves no money and needs no KYC. Send either the owner contact (`firstName`, `lastName`, `email`, optional `dateOfBirth`) or `inviteEmail` alone, never both. Names are NFC-normalised, trimmed, 1 to 80 characters with no control characters; the email is at most 254 characters; `dateOfBirth` is a real date from 1900 to today. Anything else answers VALIDATION_FAILED with `field` and never echoes the value. A second call replaces the first, except the date of birth, which is set once (T-2290): a call without it, or with `inviteEmail` alone, keeps it, and another date is VALIDATION_FAILED with `field: dateOfBirth` and `reason: already_set`.
          */
         readonly patch: operations["updateFundingDetails"];
         readonly trace?: never;
@@ -6519,6 +6539,8 @@ export interface components {
             readonly money: boolean;
             readonly owner: string;
             readonly pendingFlip?: components["schemas"]["ApprovalRequest"];
+            /** @description The latest sign-off of each gate since the flag last changed; a gate with none is absent. This API always sends the list. */
+            readonly signoffs?: readonly components["schemas"]["FlagGateSignoff"][];
             readonly value: boolean;
         };
         readonly AdminHeldPayout: {
@@ -7268,6 +7290,18 @@ export interface components {
             readonly receipt?: components["schemas"]["Receipt"];
             /** @enum {string} */
             readonly status: "due" | "paid" | "waived";
+        };
+        /** @enum {string} */
+        readonly FlagGateOutcome: "met" | "not_applicable" | "withdrawn";
+        readonly FlagGateSignoff: {
+            /** Format: date-time */
+            readonly at: string;
+            /** @description The name of the person who signed */
+            readonly by: string;
+            readonly gate: string;
+            /** @description Staff text: show it as text */
+            readonly note: string;
+            readonly outcome: components["schemas"]["FlagGateOutcome"];
         };
         readonly FunderCard: {
             readonly controls: {
@@ -8822,6 +8856,8 @@ export interface components {
                 };
                 readonly version: number;
             }[];
+            /** @description VALIDATION_FAILED on a flip of a flag to on: the ids of the gates of its checklist with no current sign-off, in the order of the checklist (REQ-ADM-002) */
+            readonly missingGates?: readonly string[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: what this run needs */
             readonly needed?: components["schemas"]["Money"];
             /** @description QUOTE_EXPIRED on createLoad: true when this server has spent or voided the quote, and nothing exists or will be made under this Idempotency-Key from it. Absent: not known */
@@ -9103,6 +9139,13 @@ export interface components {
             readonly id: string;
             /** @description As the roster holds it; untrusted text */
             readonly name: string;
+            /** @description Whether the per-diem account and its card are open, as Zuz has recorded it (T-2306). Absent while wallet.perDiem is off and for the role staff. `opening` means the bank's answer is not known yet; `refused` means the bank refused the account owner. */
+            readonly perDiem?: {
+                /** @enum {string} */
+                readonly account: "none" | "opening" | "open" | "refused";
+                /** @enum {string} */
+                readonly card: "none" | "issued";
+            };
             readonly planCode?: string;
             /** @enum {string} */
             readonly status: "invited" | "verified" | "active" | "declined" | "removed";
@@ -11250,6 +11293,45 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly signFlagGate: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly key: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description One of the gates of this flag */
+                    readonly gate: string;
+                    /** @description Where the evidence is. Plain text. */
+                    readonly note: string;
+                    readonly outcome: components["schemas"]["FlagGateOutcome"];
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The sign-off */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FlagGateSignoff"];
                 };
             };
             readonly 401: components["responses"]["Problem"];

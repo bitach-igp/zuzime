@@ -73,7 +73,7 @@ const en = {
   server: 'Something went wrong on our side. Try again in a few minutes.',
   offline: 'We got no answer. Check your connection and try again.',
   ended: 'Your phone needs to be confirmed again. What you typed is still here.',
-  adult: 'You must be 18 or older to join.',
+  minimumAge: 'You must be 14 or older to join.',
 
   categories: {
     soldier: 'Soldier',
@@ -151,7 +151,7 @@ const he: JoinCopy = {
   server: 'משהו השתבש אצלנו. נסו שוב בעוד כמה דקות.',
   offline: 'לא התקבלה תשובה. בדקו את החיבור ונסו שוב.',
   ended: 'צריך לאמת שוב את הטלפון. מה שהקלדתם נשמר בעמוד.',
-  adult: 'ההצטרפות היא מגיל 18 ומעלה.',
+  minimumAge: 'ההצטרפות היא מגיל 14 ומעלה.',
 
   categories: {
     soldier: 'חייל או חיילת',

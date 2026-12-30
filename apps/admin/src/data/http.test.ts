@@ -152,6 +152,39 @@ describe('httpAdminData', () => {
     expect(flagState({ key: 'esim.airalo', value: true, default: false, owner: 'o', gates: 'g', money: false }).gatesTicked).toHaveLength(8);
   });
 
+  it('reads the sign-offs of a flag that is off: the latest of each gate, counted by the rule of @zuz/domain (T-2296)', () => {
+    const row = (gate: string, outcome: 'met' | 'not_applicable' | 'withdrawn') => ({ gate, outcome, note: 'n', by: 'Dana', at: '2026-12-30T09:15:00Z' });
+    const signoffs = [row('staff7', 'not_applicable'), row('tests', 'met'), row('security', 'withdrawn'), row('runbook', 'not_applicable'), row('pentest', 'met')];
+    const f = flagState({ key: 'esim.airalo', value: false, default: false, owner: 'o', gates: 'g', money: false, signoffs });
+    expect(f.signoffs).toEqual(signoffs);
+    expect(f.gatesTicked).toEqual(['tests', 'staff7']); // pentest is no gate of this flag
+  });
+
+  it('signFlagGate posts the sign-off under its key, and a refused flip that names gates is GATES_INCOMPLETE (T-2296)', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const seen: { path: string; idem: string | null; body: unknown }[] = [];
+    let answer: () => Response = () => Response.json({ gate: 'tests', outcome: 'met', note: 'n', by: 'Dana', at: '2026-12-30T09:15:00Z' }, { status: 201 });
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      seen.push({ path: new URL(String(input)).pathname, idem: new Headers(init?.headers).get('idempotency-key'), body: JSON.parse(String(init?.body)) });
+      return answer();
+    };
+    const who = { subject: 'zvi', roles: ['admin'] };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => who, fetch: fetchImpl, stepUpToken: async () => 'su' });
+    const sign = () => data.signFlagGate('esim.airalo', { gate: 'tests', outcome: 'met', note: 'n' }, 'attempt-1', who, new Date());
+    expect(await sign()).toMatchObject({ gate: 'tests', by: 'Dana' });
+    expect(seen).toEqual([{ path: '/v1/admin/flags/esim.airalo/gates', idem: 'attempt-1', body: { gate: 'tests', outcome: 'met', note: 'n' } }]);
+    answer = () => problemOf(429, 'RATE_LIMITED', 'x');
+    await expect(sign()).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
+    answer = () => problemOf(422, 'VALIDATION_FAILED', 'x');
+    await expect(sign()).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(data.proposeFlip('esim.airalo', true, who, new Date())).rejects.toMatchObject({ code: 'INVALID' }); // a refusal that names no gate
+    // An unknown outcome is no refusal: it passes as it came, and the form's key makes a second send safe.
+    answer = () => new Response('gateway', { status: 502 });
+    expect(await sign().catch((e: unknown) => e)).not.toBeInstanceOf(AdminDataError);
+    answer = () => Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', detail: 'x', missingGates: ['tests'] }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+    await expect(data.proposeFlip('esim.airalo', true, who, new Date())).rejects.toMatchObject({ code: 'GATES_INCOMPLETE', message: expect.stringContaining('All REQs behind the flag') });
+  });
+
   it('auditLog() answers an empty, flagged list when the API refuses the role (T-1623), and still fails on other problems', async () => {
     const { data, denyAudit } = await setup();
     expect(auditRestricted(await data.auditLog())).toBe(false);
