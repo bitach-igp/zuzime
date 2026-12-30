@@ -39,6 +39,7 @@ const MONEY_FLAGS: readonly string[] = [
   'funding.ach',
   'funding.rtp',
   'institutions.money',
+  'institutions.perDiemFunding',
   'institutions.selfServe',
   'institutions.kyb.checks',
   'institutions.deposits',
@@ -119,6 +120,13 @@ describe('config/flags.json pins (T-1694)', () => {
     expect(extra, `Flag(s) ${extra.join(', ')} default on in production but are not in DEFAULT_ON_ALLOW_LIST. New flags default false. ${ASK}`).toEqual([]);
     expect(gone, `Allow-listed flag(s) ${gone.join(', ')} no longer default on (or no longer exist). ${ASK}`).toEqual([]);
     expect(on).toEqual([...DEFAULT_ON_ALLOW_LIST].sort());
+  });
+
+  it('institutions.perDiemFunding is a money flag that is off, and its trigger names its cards and its runbook (T-2305, TST-INS-029)', () => {
+    expect(isMoneyFlag('institutions.perDiemFunding')).toBe(true);
+    expect(byKey.get('institutions.perDiemFunding')).toMatchObject({ defaultProd: false });
+    const trigger = (byKey.get('institutions.perDiemFunding') as unknown as { turnOnTrigger: string }).turnOnTrigger;
+    for (const w of ['institutions.usBanking', 'wallet.perDiem', 'T-2304', 'T-2305', 'T-2320', 'docs/runbooks/RUN-19-first-non-profit.md']) expect(trigger).toContain(w);
   });
 
   it('no allow-listed default-on flag is a money flag', () => {

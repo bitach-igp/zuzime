@@ -1,6 +1,6 @@
 // T-1287 (TST-INS-029, TST-INS-008): an allowance run chooses its rail once, inside the start transaction, and every start is a numbered
 // attempt. The port is the MemberAccountSimulator and is never called here; `homeOf` is a stub.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7, type Currency } from '@zuz/domain';
 import { MemberAccountSimulator } from '@zuz/ports';
 import { ApprovalService } from '../../approvals/service.ts';
@@ -40,10 +40,12 @@ const pastStale = (): void => {
 const day = (d: string) => Math.floor(Date.parse(`${d}T00:00:00Z`) / 86_400_000);
 
 let perDiemOn = true;
+let moneyOn = true;
+let fundingOn = false;
 let hasHome = true;
 let port: unknown = new MemberAccountSimulator();
 const rails: AllowanceRailOptions = {
-  flags: { isOn: (k: string) => k === 'wallet.perDiem' && perDiemOn, keys: () => ['wallet.perDiem'] } as unknown as AllowanceRailOptions['flags'],
+  flags: { isOn: (k: string) => (k === 'wallet.perDiem' && perDiemOn) || (k === 'institutions.money' && moneyOn) || (k === 'institutions.perDiemFunding' && fundingOn), keys: () => ['wallet.perDiem'] } as unknown as AllowanceRailOptions['flags'],
   get port() {
     return port;
   },
@@ -195,6 +197,59 @@ describe('the rail is chosen once, in the start transaction (TST-INS-029, TST-IN
     expect(await markers('allowance_started:2026-12-10', s.scheduleId)).toEqual([]);
     expect(await statusOf(s.p.workflowId)).toBe('preview');
     await expect(withRails.startRun(s.p)).resolves.toBe(0);
+  });
+});
+
+describe('the ledger rail never starts on institutions.perDiemFunding alone (T-2305, TST-INS-029)', () => {
+  const fund = async (id: string) =>
+    ledger.post({ idempotencyKey: `fund-${id}`, kind: 'deposit', postings: [{ accountId: await accounts.systemAccount('partner_settlement', 'USD'), currency: 'USD', amountMinor: 5000n }, { accountId: await accounts.institutionAccount(id, 'USD'), currency: 'USD', amountMinor: -5000n }], metadata: { institutionId: id } });
+  afterEach(() => {
+    [perDiemOn, hasHome, moneyOn, fundingOn] = [true, true, true, false];
+  });
+
+  it('a funded institution whose home went away: refused under the lock with the new flag alone, and for a request let in by it whatever the flags are now; no marker and no running row', async () => {
+    const s = await setup();
+    await fund(s.id);
+    hasHome = false;
+    // The new flag alone; then a request it let in, after it went off, and after institutions.money came on.
+    for (const [money_, funding, acts] of [[false, true, withRails], [false, false, withRails.forRun(s.scheduleId, '2026-12-10', true)], [true, false, withRails.forRun(s.scheduleId, '2026-12-10', true)]] as const) {
+      [moneyOn, fundingOn] = [money_, funding];
+      await expect(acts.startRun(s.p)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+      expect(await markers('allowance_rail', s.scheduleId)).toEqual([]);
+      expect(await markers('allowance_started:2026-12-10', s.scheduleId)).toEqual([]);
+      expect(await statusOf(s.p.workflowId)).toBe('preview');
+    }
+    moneyOn = true;
+    await expect(withRails.startRun(s.p)).resolves.toBe(0);
+    expect(await withRails.railOf(s.p.workflowId)).toBe('ledger');
+  });
+
+  it('the flags are read through the transaction of the start', async () => {
+    const s = await setup();
+    await fund(s.id);
+    hasHome = false;
+    fundingOn = true;
+    const spy = vi.spyOn(rails.flags, 'isOn');
+    await withRails.startRun(s.p);
+    const reads = spy.mock.calls.filter(([k]) => k.startsWith('institutions.'));
+    spy.mockRestore();
+    expect(reads.map(([k]) => k)).toEqual(['institutions.perDiemFunding', 'institutions.money']);
+    for (const [, context] of reads) expect(context?.db !== undefined && context.db !== db).toBe(true);
+  });
+
+  it('a run that started on the ledger pays its member with every flag off, and one on the per-diem rail starts again with both off', async () => {
+    const l = await setup();
+    await fund(l.id);
+    hasHome = false;
+    const attempt = await withRails.startRun(l.p);
+    [perDiemOn, moneyOn, hasHome] = [false, false, true];
+    await expect(withRails.payMember(l.p.workflowId, `${l.p.workflowId}:${l.member}`, l.member, money(2500n, 'USD'), attempt)).resolves.toMatchObject({ status: 'paid', journalId: expect.any(String) });
+    perDiemOn = true;
+    const s = await setup();
+    await withRails.startRun(s.p);
+    pastStale();
+    await expect(withRails.startRun(s.p)).resolves.toBe(1);
+    expect(await withRails.railOf(s.p.workflowId)).toBe('per_diem');
   });
 });
 
