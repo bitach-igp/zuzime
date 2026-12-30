@@ -5,8 +5,8 @@
 // roster import. Amounts are bigint all the way to the formatter.
 import { fromWire, type Money } from '@zuz/domain';
 import type { Schemas } from '@zuz/sdk';
-import { fmt } from './allowances.ts';
-import type { CopyKey, Locale } from './i18n.ts';
+import { fmt, paidKey } from './allowances.ts';
+import { t, type CopyKey, type Locale } from './i18n.ts';
 
 export type Dashboard = Schemas['InstitutionDashboard'];
 export type Market = 'IL' | 'US';
@@ -45,8 +45,18 @@ export function balances(d: Dashboard, market: Market): Money[] {
 export const isEmpty = (d: Dashboard): boolean => funnel(d).total === 0;
 
 /** The next runs as lines: name, date and amount. The name is staff text, shown as written. */
-export const runLines = (d: Dashboard, locale: Locale): { name: string; date: string; amount: string; members: number }[] =>
-  d.upcomingRuns.map((r) => ({ name: r.name, date: r.date, amount: fmt(r.amount, locale), members: r.memberCount }));
+export interface RunLine {
+  name: string;
+  date: string;
+  amount: string;
+  members: number;
+  rail?: 'per_diem' | 'ledger';
+}
+export const runLines = (d: Dashboard, locale: Locale): RunLine[] =>
+  d.upcomingRuns.map((r) => ({ name: r.name, date: r.date, amount: fmt(r.amount, locale), members: r.memberCount, ...(r.rail ? { rail: r.rail } : {}) }));
+
+/** One run as a sentence; on the per-diem rail the count is of beneficiaries (T-2304). */
+export const runText = (r: RunLine, locale: Locale): string => t(paidKey('dash.runs.line', r.rail), locale, { date: r.date, name: r.name, amount: r.amount, members: r.members });
 
 /** Fees still due, one line per currency; none reads as a sentence. */
 export const feeLines = (d: Dashboard, locale: Locale): string[] => d.feesDue.map((m) => fmt(m, locale));

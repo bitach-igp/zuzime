@@ -23,7 +23,7 @@ import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
-import { ALLOWANCE_ATTEMPT_STALE_MS, PostgresAllowanceActivities, RUN_STOPPED } from './activities.ts';
+import { MEMBERS_KIND, ALLOWANCE_ATTEMPT_STALE_MS, PostgresAllowanceActivities, RUN_STOPPED } from './activities.ts';
 import { closeStoppedLedgerRuns, RESUME_BLOCKED_CASE, resumeBlockedKey, resumePendingAllowances, type ResumeDeps } from './resume.ts';
 import { AttemptSuperseded, PaymentRejected, preview, run, transferKey, workflowId, type Preview } from './workflow.ts';
 
@@ -135,6 +135,12 @@ const bal = async (st: Student) => {
 };
 const pass = (now = NOW, limit = 50, d: ResumeDeps = deps) => resumePendingAllowances(d, now, limit);
 
+/** The run as one that started before its members were stored (T-2304): only such a run can list fewer members on a later attempt. */
+const forgetMembers = async (s: School): Promise<void> => {
+  await db.query('alter table ops.workflow_marker disable trigger user');
+  await db.query('delete from ops.workflow_marker where kind = $1 and subject_id = $2', [MEMBERS_KIND(DATE), s.scheduleId]);
+  await db.query('alter table ops.workflow_marker enable trigger user');
+};
 async function begin(s: School): Promise<{ p: Preview; attempt: number }> {
   const p = await preview(acts, s.scheduleId, DATE);
   return { p, attempt: await acts.startRun(p) };
@@ -246,6 +252,7 @@ describe('resumePendingAllowances (TST-INS-029)', () => {
     await pay(s, a, first.attempt);
     await endAttempt(first.p, first.attempt);
     await db.query(`update org.member set status = 'removed' where id = $1`, [b.enrolment]);
+    await forgetMembers(s);
     const second = await begin(s);
     expect(second).toMatchObject({ attempt: 1, p: { memberCount: 1 } });
     await endAttempt(second.p, second.attempt);
