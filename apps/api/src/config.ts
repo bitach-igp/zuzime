@@ -259,11 +259,11 @@ export const AUTH_PASSKEY_PORT = { env: 'PROVIDER_AUTH_PASSKEY', adapters: { web
 
 /**
  * T-1825: who serves the `events` port (outbound webhooks). A table of its own, as `AUTH_PASSKEY_PORT` is and for the same reason: the
- * Terraform contract test walks every `PROVIDER_PORTS` row. The adapter signs in with the task IAM role, so its key is a plain value
- * (the name its secrets go under); it also needs AWS_REGION, which the runtime sets whatever the port runs on, so that is not part of the set.
+ * Terraform contract test walks every `PROVIDER_PORTS` row. The adapter signs in with the task IAM role, so its keys are plain
+ * values (the name its secrets go under and the KMS key they are kept under); it also needs AWS_REGION, which the runtime sets whatever the port runs on, so that is not part of the set.
  */
-export const EVENTS_PORT = { env: 'PROVIDER_EVENTS', adapters: { 'in-house': ['EVENTS_SECRET_PREFIX'] } } as const;
-const EVENTS_IN_HOUSE_KEYS = ['EVENTS_SECRET_PREFIX', 'AWS_REGION'] as const;
+export const EVENTS_PORT = { env: 'PROVIDER_EVENTS', adapters: { 'in-house': ['EVENTS_SECRET_PREFIX', 'EVENTS_SECRET_KMS_KEY_ID'] } } as const;
+const EVENTS_IN_HOUSE_KEYS = [...EVENTS_PORT.adapters['in-house'], 'AWS_REGION'] as const;
 
 /** T-1195: how the FX providers combine. `exclusive` is exactly one provider and no standby; `primary_fallback` is two or more, the first the primary. */
 export const FX_PROVIDER_MODES = ['primary_fallback', 'exclusive'] as const;
@@ -570,6 +570,11 @@ const shared = {
     .string()
     .max(400, 'must be at most 400 characters')
     .regex(/^[A-Za-z0-9_+=.@-]+(\/[A-Za-z0-9_+=.@-]+)*$/, 'must be a Secrets Manager name with no leading, trailing or double slash')
+    .optional(),
+  /** T-2186: the KMS key each signing secret is created under, the one the task role may use. An ARN or an id, never an alias. Not a secret; it is not logged. */
+  EVENTS_SECRET_KMS_KEY_ID: z
+    .string()
+    .regex(/^(?:arn:[a-z-]+:kms:[a-z0-9-]+:\d{12}:key\/)?(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})$/, 'must be a KMS key ARN or key id, not an alias')
     .optional(),
   /** Read by the in-house events adapter only, and checked in `processRules` only then: the runtime sets it for every process. */
   AWS_REGION: z.string().optional(),

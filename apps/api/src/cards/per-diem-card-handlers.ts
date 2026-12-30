@@ -2,9 +2,12 @@
 // unfreezes it, over PerDiemCardService (T-1221), behind `wallet.perDiem`. Freeze needs no step-up; unfreeze needs one younger than 5 minutes
 // (REQ-AUTH-006) and is refused in a recovery hold (T-2122). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
 // before a missing step-up. Answers carry no vendor id, no card ref and no balance.
+// T-2280: `perDiemCardDetailsToken` always needs a step-up and is refused in a recovery hold: with the number and code a card can be spent.
+// One member may ask `DETAILS_PER_MINUTE` times a minute, over all their cards.
 // T-1960: the refusal of the list says whether the member sent from a per-diem lately, so that switching per-diem off makes no repeat silent.
 // T-2048: the list names the other enrolments the member sent from lately, so that the sends of one that has ended are still read.
 import { DomainError } from '@zuz/domain';
+import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -16,11 +19,16 @@ import type { PerDiemCardService } from './per-diem-card.ts';
 /** T-1960: how long a per-diem send is recent; the app's `RECENT_SEND_WINDOW_MS`. */
 export const RECENT_SEND_MS = 24 * 60 * 60 * 1000;
 
+const DETAILS_PER_MINUTE = 5;
+const DETAILS_RATE_CONTEXT = 'ops.per_diem_card.details_rate';
+
 export interface PerDiemCardHandlerDeps {
   db: SqlClient;
   flags: FeatureFlags;
   service: PerDiemCardService;
   stepUp: StepUpService;
+  /** The shared one-minute counter; the limit of this use is passed with each call. */
+  detailsRate: Pick<CeremonyRateLimiter, 'checkKey'>;
   /** The ops.external_ref provider name of the per-diem account binding; `undefined` while none is bound. */
   accountProvider: string | undefined;
   /** How an issued card is found (the service's `cardOf`). */
@@ -74,6 +82,14 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
       const p = requirePrincipal(req);
       await requireOn();
       return ok(await d.service.card(p.partyId, req.params['id'] ?? ''));
+    }),
+    perDiemCardDetailsToken: route(async (req) => {
+      const p = requirePrincipal(req);
+      await requireOn();
+      await requireStepUp(d.stepUp, req);
+      assertNotRestricted(p, 'card_details', req.now);
+      await d.detailsRate.checkKey(p.partyId, DETAILS_RATE_CONTEXT, req.now, 'Too many requests; try again in a minute', undefined, DETAILS_PER_MINUTE);
+      return ok(await d.service.detailsToken(p.partyId, req.params['id'] ?? '', req.now));
     }),
     setPerDiemCardStatus: route(async (req) => {
       const p = requirePrincipal(req);

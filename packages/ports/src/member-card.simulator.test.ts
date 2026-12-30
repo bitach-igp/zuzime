@@ -1,14 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { ERROR_CODES, money } from '@zuz/domain';
 import { CardIssuingSimulator } from './card-issuing.simulator.ts';
+import { fixedClock, type AdvanceableClock } from './base.ts';
 import { FundingAccountSimulator } from './funding-account.simulator.ts';
 import { isFundingAccountPort } from './funding-account.ts';
 import { isMemberSubAccountPort } from './member-sub-account.ts';
 import { isMirrorPort } from './mirror.ts';
 import { MemberAccountSimulator } from './member-account.simulator.ts';
 import { isMemberAccountPort } from './member-account.ts';
-import { cardTransition, isMemberCardPort, MemberCardError, MEMBER_CARD_DOMAIN_CODE, type MemberCardErrorCode } from './member-card.ts';
-import { memberCardContract } from './member-card.contract.ts';
+import { cardTransition, isMemberCardDetailsPort, isMemberCardPort, MemberCardError, MEMBER_CARD_DOMAIN_CODE, type MemberCardErrorCode } from './member-card.ts';
+import { memberCardContract, memberCardDetailsContract } from './member-card.contract.ts';
 import { MemberCardSimulator } from './member-card.simulator.ts';
 
 const sim = (p: unknown) => p as MemberCardSimulator;
@@ -27,6 +28,37 @@ memberCardContract('simulator', () => new MemberCardSimulator(), {
     cancel: (p, ref) => sim(p).cancel(ref),
     complete: (p, ref) => sim(p).complete(ref),
   },
+});
+
+memberCardDetailsContract('simulator', () => new MemberCardSimulator(), {
+  addCard: (p, status) => sim(p).addCard('chapter-one', status),
+  setStatus: (p, ref, status) => sim(p).setStatus(ref, status),
+  applied: (p, ref) => sim(p).applied(ref),
+  ownerOf: (p, ref) => sim(p).ownerOf(ref),
+});
+
+describe('MemberCardSimulator details token (T-2280, TST-CRD-002)', () => {
+  it('a new token ends the one before it, a token expires on the clock, and an outage gives none', async () => {
+    const clock = fixedClock('2026-12-30T09:00:00Z') as AdvanceableClock;
+    const s = new MemberCardSimulator({ clock });
+    const ask = (ref: string) => s.detailsToken(ref, s.ownerOf(ref));
+    const card = s.addCard('ch-1');
+    const other = await ask(s.addCard('ch-1'));
+    const first = await ask(card);
+    expect(s.detailsTokenLive(first.token)).toBe(true);
+    const second = await ask(card);
+    expect([first, second, other].map((t) => s.detailsTokenLive(t.token))).toEqual([false, true, true]);
+    clock.advance(Date.parse(second.expiresAt) - clock.now().getTime());
+    expect(s.detailsTokenLive(second.token)).toBe(false);
+    s.outage(card);
+    await expect(ask(card)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(s.detailsTokenLive((await ask(card)).token)).toBe(true);
+  });
+
+  it('is found by its own guard, and a card port without the method is not', () => {
+    expect(isMemberCardDetailsPort(new MemberCardSimulator())).toBe(true);
+    for (const p of [{ freezeCard: () => undefined }, new CardIssuingSimulator(), null, undefined]) expect(isMemberCardDetailsPort(p)).toBe(false);
+  });
 });
 
 describe('MemberCardSimulator authorization hooks (T-1445, TST-CRD-005)', () => {

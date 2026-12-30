@@ -571,7 +571,7 @@ export function createRegistry(
       return l ? { ledger: l } : {};
     };
     const accounts = new CrowdedPerDiemAccounts({ client, hmacKey, now: () => clock.now(), ...ledger() });
-    const cards = new CrowdedMemberCards({ client, hmacKey, ...ledger() });
+    const cards = new CrowdedMemberCards({ client, hmacKey, now: () => clock.now(), ...ledger() });
     const bindingMode = member.binding ?? 'sandbox';
     if (bindingMode === 'live') member.warn?.(LIVE_BINDING_WARNING);
     for (const [capability, adapter] of [['member-account', accounts], ['member-card', cards]] as const) {
@@ -860,6 +860,7 @@ export interface ProviderConfig {
   APP_ENV?: string | undefined;
   PROVIDER_EVENTS?: 'sim' | 'in-house' | undefined;
   EVENTS_SECRET_PREFIX?: string | undefined;
+  EVENTS_SECRET_KMS_KEY_ID?: string | undefined;
   AWS_REGION?: string | undefined;
   PROVIDER_INSTITUTION_BANKING: 'sim' | 'crowded';
   CROWDED_BASE_URL?: string | undefined;
@@ -1110,13 +1111,13 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
  */
 function eventsOverride(config: ProviderConfig, db: SqlClient, warn?: (message: string) => void): InHouseEventsOverride | undefined {
   if (config.PROVIDER_EVENTS !== 'in-house') return undefined;
-  const { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region } = config;
-  if (!prefix || !region) throw new Error(needs('PROVIDER_EVENTS=in-house', { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region }));
+  const { EVENTS_SECRET_PREFIX: prefix, EVENTS_SECRET_KMS_KEY_ID: kmsKeyId, AWS_REGION: region } = config;
+  if (!prefix || !kmsKeyId || !region) throw new Error(needs('PROVIDER_EVENTS=in-house', { EVENTS_SECRET_PREFIX: prefix, EVENTS_SECRET_KMS_KEY_ID: kmsKeyId, AWS_REGION: region }));
   if (!('transaction' in db)) throw new Error('PROVIDER_EVENTS=in-house needs a Database to keep its records in');
   return {
     provider: 'in-house',
     store: (onClaimFailed) => new PostgresWebhookStore(db as Database, { onClaimFailed }),
-    secrets: (clock) => new SecretsManagerWebhookSecrets({ client: createSecretsManagerClient({ region }), prefix, clock }),
+    secrets: (clock) => new SecretsManagerWebhookSecrets({ client: createSecretsManagerClient({ region }), prefix, kmsKeyId, clock }),
     transport: pinnedHttps({ resolve: async (host) => (await lookup(host, { all: true })).map((a) => a.address), isPublic: isPublicAddress }),
     ...(warn ? { warn } : {}),
   };

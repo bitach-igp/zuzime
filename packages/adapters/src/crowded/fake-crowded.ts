@@ -82,7 +82,7 @@ interface Contact { id: number; chapterId: string; firstName: string; lastName: 
 interface Wallet { id: number; chapterId: string; contactId: number; product: 'wallet' | 'perdiem'; status: 'Open' | 'Frozen' | 'Closed'; accountNumber: string; balance: bigint; hold: bigint; createdAt: Date }
 /** A payment on a hosted-collection intent (T-0700). `amount` is gross: the net plus the fee when the payer covered it. */
 type CardStatus = 'Active' | 'Inactive' | 'Frozen' | 'ClosedByCustomer' | 'Stolen' | 'Lost' | 'SuspectedFraud';
-interface Card { id: string; chapterId: string; product: 'wallet' | 'perdiem' | 'checking'; status: CardStatus; type: 'digital' | 'physical'; applied: number }
+interface Card { id: string; chapterId: string; contactId: string; product: 'wallet' | 'perdiem' | 'checking'; status: CardStatus; type: 'digital' | 'physical'; applied: number }
 interface CardAuthorization { id: string; chapterId: string; cardId: string; amount: bigint; status: string; mcc: string; recurring: boolean; at: Date }
 interface CardFixture { outage?: boolean; lose?: boolean; race?: CardStatus }
 /** The docs' lifecycle: each action's allowed sources and its result. */
@@ -396,7 +396,8 @@ export class FakeCrowded {
   /** A card in a chapter (default a digital per-diem card, Active). Card ids are numeric strings, unique across chapters. */
   addCard(chapterId: string, over: { product?: Card['product']; status?: CardStatus; type?: Card['type'] } = {}): string {
     this.chapter(chapterId);
-    const card: Card = { id: String(900_000 + ++this.cardSeq), chapterId, product: over.product ?? 'perdiem', status: over.status ?? 'Active', type: over.type ?? 'digital', applied: 0 };
+    const seq = ++this.cardSeq;
+    const card: Card = { id: String(900_000 + seq), chapterId, contactId: `0190a0a0-0000-7000-8000-${String(seq).padStart(12, '0')}`, product: over.product ?? 'perdiem', status: over.status ?? 'Active', type: over.type ?? 'digital', applied: 0 };
     this.cards.push(card);
     return card.id;
   }
@@ -406,6 +407,10 @@ export class FakeCrowded {
   }
   cardStatusOf(cardId: string): CardStatus {
     return this.cardOf(cardId).status;
+  }
+  /** The contact that holds the card: each card made by `addCard` has its own. */
+  cardContactOf(cardId: string): string {
+    return this.cardOf(cardId).contactId;
   }
   /** How many action POSTs changed this card. */
   cardApplied(cardId: string): number {
@@ -476,7 +481,7 @@ export class FakeCrowded {
     return f;
   }
   private cardJson(c: Card): Json {
-    return { cardId: c.id, contactId: '0190a0a0-0000-7000-8000-00000000c0de', contactName: 'Card Holder Example', last4Digits: '4242', accountId: '1', depositProduct: c.product, expirationDate: '2029-08', balance: wire(0n), available: wire(0n), status: c.status, type: c.type, pinStatus: null };
+    return { cardId: c.id, contactId: c.contactId, contactName: 'Card Holder Example', last4Digits: '4242', accountId: '1', depositProduct: c.product, expirationDate: '2029-08', balance: wire(0n), available: wire(0n), status: c.status, type: c.type, pinStatus: null };
   }
   private cardRoute(ch: Chapter, method: string, rest: string, q: Record<string, string>): Response | undefined {
     let m: RegExpMatchArray | null;
@@ -834,6 +839,11 @@ export class FakeCrowded {
       const s = (q['search'] ?? '').toLowerCase();
       const rows = this.contacts.filter((c) => c.chapterId === ch.id && (!s || [c.firstName, c.lastName, c.email, c.mobile].some((f) => f.toLowerCase().includes(s))));
       return this.page(rows.map((c) => this.contactJson(c)), q);
+    }
+    if ((m = rest.match(/^contacts\/([^/]+)\/embedded-token$/)) && method === 'POST') {
+      // T-2280 (inventory 4.13): the contact must belong to the chapter; a new token each time. The lifetime is the fake's own: the docs give none.
+      if (!this.contacts.some((x) => x.chapterId === ch.id && String(x.id) === m![1]) && !this.cards.some((x) => x.chapterId === ch.id && x.contactId === m![1])) return err(404, 'Contact not found', undefined, 'NotExistError');
+      return ok({ accessToken: `fake.${this.id('embed')}.token`, tokenId: this.id('tid'), expiresIn: 300 });
     }
     if ((m = rest.match(/^contacts\/([^/]+)$/)) && method === 'GET') {
       const c = this.contacts.find((x) => x.chapterId === ch.id && String(x.id) === m![1]);

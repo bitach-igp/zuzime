@@ -1569,6 +1569,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2270](T-2270.md) | WAL | Once a rail load's payment is known to have come back, no bank call for its top-up starts (after T-2087; reviewer-money) | REQ-WAL-016 | later · CODED 2026-12-29 (PR #1711); the review is owed. Was: SLICED 2026-12-29. |
 | [T-2272](T-2272.md) | CRD | The later-months allowance test has time for the release it runs (after T-2261) | none | later · CODED 2026-12-29 (PR #1716); the review is owed. |
 | [T-2271](T-2271.md) | INF | The interim page at the apex is the company page that is live (after T-1383; reviewer-money) | none | phase 1 · CODED 2026-12-29 (PR #1714); the review is owed. |
+| [T-2186](T-2186.md) | NOT | An environment can run the in-house events adapter: its settings and its rights to the signing secrets (infra; reviewer-money) | REQ-NOT-002 | BUILT 2026-12-30 (#1719, plan read). |
 | [T-2187](T-2187.md) | PLT | The API and the worker get the addresses their links open (infra; reviewer-money) | REQ-INS-002, REQ-AGT-001 | BUILT 2026-12-30 (#1718, plan read). |
 | [T-2273](T-2273.md) | ADM | The flag page's switch-on checklist is informational outside production (after T-1642; reviewer-money) | REQ-ADM-002 | phase 1 · CODED 2026-12-29 (PR #1717); the review is owed. |
 | [T-2274](T-2274.md) | ADM | The web site has its support address and its join link (after T-0048, T-1109) | — | phase 1 · CODED 2026-12-29; the review is owed. |
@@ -1576,6 +1577,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
 | [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
+| [T-2280](T-2280.md) | CRD | A member can get the short-lived token that shows their per-diem card in the bank partner's own component (after T-1169, T-1222; reviewer-money) | REQ-CRD-002, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · CODED 2026-12-30 (#1726); the review is owed. |
 | [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for an adult, or for a holder of 14 to 17 with a guardian's consent (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2290, T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
