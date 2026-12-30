@@ -2,7 +2,7 @@
 // institution's dashboard (I02, T-0635), or "no institution access" with the way to apply (I01, T-0633).
 import { headers } from 'next/headers';
 import { codeOf, institutionApi, memberApi } from '../src/api.ts';
-import { balances, feeLines, funnel, isEmpty, runLines, TILES, type Dashboard } from '../src/dashboard.ts';
+import { balances, feeLines, funnel, isEmpty, runLines, runText, TILES, type Dashboard } from '../src/dashboard.ts';
 import { getConfig } from '../src/config.ts';
 import { fmt } from '../src/allowances.ts';
 import { t, type CopyKey } from '../src/i18n.ts';
@@ -98,7 +98,7 @@ export default async function Home() {
             {d.upcomingRuns.length === 0 ? <p className="muted">{t('dash.runs.none', locale)}</p> : null}
             {/* Schedule names are staff text, shown as written. */}
             {runLines(d, locale).map((r) => (
-              <p key={`${r.date}-${r.name}`}>{t('dash.runs.line', locale, { date: r.date, name: r.name, amount: r.amount, members: r.members })}</p>
+              <p key={`${r.date}-${r.name}`}>{runText(r, locale)}</p>
             ))}
           </div>
           <div className="card" data-testid="dash-fees">

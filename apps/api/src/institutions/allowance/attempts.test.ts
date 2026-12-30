@@ -22,7 +22,7 @@ import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
-import { ALLOWANCE_ATTEMPT_STALE_MS, LATE_LEG_CASE, PostgresAllowanceActivities, lateLegKey } from './activities.ts';
+import { MEMBERS_KIND, ALLOWANCE_ATTEMPT_STALE_MS, LATE_LEG_CASE, PostgresAllowanceActivities, lateLegKey } from './activities.ts';
 import { AttemptSuperseded, PaymentRejected, preview, run, transferKey, workflowId, type AllowanceActivities, type Preview } from './workflow.ts';
 
 const NOW = new Date('2026-12-08T08:00:00Z');
@@ -125,6 +125,12 @@ async function noOrphan(s: School) {
 }
 
 /** What `run()` does for one attempt, step by step: the preview, the start (answers the attempt), and one payment. */
+/** The run as one that started before its members were stored (T-2304): only such a run can list fewer members on a later attempt. */
+const forgetMembers = async (s: School): Promise<void> => {
+  await db.query('alter table ops.workflow_marker disable trigger user');
+  await db.query('delete from ops.workflow_marker where kind = $1 and subject_id = $2', [MEMBERS_KIND(DATE), s.scheduleId]);
+  await db.query('alter table ops.workflow_marker enable trigger user');
+};
 async function begin(s: School): Promise<{ p: Preview; attempt: number }> {
   const p = await preview(acts, s.scheduleId, DATE);
   return { p, attempt: await start(p) };
@@ -380,6 +386,7 @@ describe('the run ends from its rows, only for the latest attempt (TST-INS-029)'
     const late = await acts.payMember(s.wf, keyOf(s, c), c.party, usd(2_500n), 0); // attempt 0's call for C, answer not recorded yet
     expect(late).toEqual({ status: 'pending' });
     await db.query(`update org.member set status = 'removed' where id = $1`, [c.enrolment]); // attempt 1 never lists C
+    await forgetMembers(s);
     const second = await begin(s);
     expect(second).toMatchObject({ attempt: 1 });
     expect(second.p.members).toHaveLength(1);
@@ -409,6 +416,7 @@ describe('the run ends from its rows, only for the latest attempt (TST-INS-029)'
     const dAnswer = await acts.payMember(s.wf, keyOf(s, d), d.party, usd(2_500n), 0);
     expect(dAnswer).toMatchObject({ status: 'paid' });
     await db.query(`update org.member set status = 'removed' where id in ($1, $2)`, [c.enrolment, d.enrolment]);
+    await forgetMembers(s);
     const second = await begin(s);
     await pay(s, a, 1);
     await acts.recordRun(second.p, 'completed', { failures: 0, attempt: 1 });
@@ -465,6 +473,7 @@ describe('a payment row always follows the leg at the bank (TST-INS-029)', () =>
     sim.pendingPayment(keyOf(s, c));
     await acts.payMember(s.wf, keyOf(s, c), c.party, usd(2_500n), 0); // sent before attempt 0 was superseded
     await db.query(`update org.member set status = 'removed' where id = $1`, [c.enrolment]);
+    await forgetMembers(s);
     const second = await begin(s);
     expect(second.p.memberCount).toBe(2);
     await pay(s, a, 1);
