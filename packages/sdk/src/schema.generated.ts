@@ -4303,7 +4303,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Submit the person's details, once
-         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 18 is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: adult_required`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
+         * @description REQ-INS-031 (T-2073), behind phase1.joinPage (404 FEATURE_OFF). Public; the token and the page session are in the body. Single use by its token, so it takes no Idempotency-Key. A page session that is not live is 401 UNAUTHENTICATED. An unknown field is 422. A person under 14 on the UTC date (T-2291) is 422 VALIDATION_FAILED with `field: dateOfBirth` and `reason: under_minimum_age`, nothing given is stored and the page session ends. An error names a field and never a value. The answer is the same whether or not the number has an account; no account is made before staff approve. A link that is malformed, unknown, expired, replaced or used answers one identical 404 NOT_FOUND. 429 RATE_LIMITED past a limit per source address.
          */
         readonly post: operations["submitJoin"];
         readonly delete?: never;
