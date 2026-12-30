@@ -246,8 +246,8 @@ export interface KybCheckView {
 /** An institution's KYB record as compliance reviews it (T-0926). */
 export interface KybView {
   decision: { status: KybStatus; risk?: Risk | undefined; reasons: string[]; decidedAt?: string | undefined };
-  /** Staff-entered names: shown as text. */
-  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; kycTier?: 'T1' | 'T2' | undefined }[];
+  /** Staff-entered names, shown as text, in the order they were added. `linked`: tied to a Zuz account, `partyId`; `replaced`: the API says a later, linked entry took its place (T-2310). */
+  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined }[];
   checks: KybCheckView[];
   /** The API's codes for what an approval would be refused for today; the screen puts them in words. */
   blocking: string[];
@@ -261,6 +261,8 @@ export type KybRole = 'board' | 'control' | 'signatory';
 export interface KybPersonInput {
   fullName: string;
   roles: KybRole[];
+  /** Their Zuz account, when it is known (T-2310). */
+  partyId?: string | undefined;
 }
 
 /** A check compliance records by hand (T-1797). The evidence reference says where the evidence is kept. */
@@ -563,7 +565,7 @@ export interface AdminData {
 
   /** An institution's KYB record (T-0926); `by` decides whether they proposed the pending high-risk approval. */
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
-  /** Compliance adds a person (T-1796); a retry with the same key and name adds no second one. */
+  /** Compliance adds a person (T-1796); a retry with the same key and body adds no second one. */
   addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance records a check by hand (T-1797): a new row each time. */
   recordKybCheck(institutionId: string, input: KybCheckInput, by: AdminActor, now: Date): Promise<void>;

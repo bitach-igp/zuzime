@@ -3,6 +3,7 @@
 // problem body, then succeeds. A support token reads but cannot decide, and a replayed key answers the same
 // person and the same decision. A high-risk approval goes to a second compliance reviewer over HTTP. T-0926: each
 // person reads with their KYC tier, and the record says whether the caller proposed the pending approval.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
@@ -23,8 +24,8 @@ const SAM = { sub: 'support-sam', roles: ['support'] };
 
 const token = (who: { sub: string; roles: string[] }) =>
   staffFor(db, who.sub, who.roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
-const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
-  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string, now = NOW) =>
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now });
 
 async function institution(): Promise<string> {
   const id = uuidv7();
@@ -33,6 +34,7 @@ async function institution(): Promise<string> {
 }
 async function t2Member(): Promise<string> {
   const party = uuidv7();
+  await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [party, randomBytes(32), randomBytes(16), NOW]);
   await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T2', 'US', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${party}`, party, NOW]);
   return party;
 }
@@ -118,6 +120,17 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect(await decide({ ...rejection, reasons: ['Closed for good'] }, 't2115-no')).toMatchObject(conflict);
     expect((await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body).toMatchObject({ decision: { status: 'rejected' } });
     expect((await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body).not.toHaveProperty('pendingApproval');
+  });
+
+  it('the record says which entry a later, linked one replaced, to support too; an account that is not there is refused by field (T-2310)', async () => {
+    const inst = await institution();
+    const add = (body: object, key: string, now = NOW) => call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['control'], ...body }, `${key}-${inst}`, now);
+    const first = (await add({}, 't2310-a')).body as { id: string };
+    expect(await add({ partyId: uuidv7() }, 't2310-b')).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', field: 'partyId' } });
+    expect((await call(SAM, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['control'], partyId: await t2Member() }, `t2310-c-${inst}`)).status).toBe(403);
+    const linked = (await add({ partyId: await t2Member() }, 't2310-d', new Date(NOW.getTime() + 1000))).body as { id: string };
+    const people = ((await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body as { people: { id: string; replaced?: boolean }[] }).people;
+    expect(people.map((p) => [p.id, p.replaced])).toEqual([[first.id, true], [linked.id, undefined]]);
   });
 
   it('refuses bad input before writing, and an unknown institution or check is 404', async () => {

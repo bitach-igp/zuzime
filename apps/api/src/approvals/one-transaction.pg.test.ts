@@ -167,6 +167,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
     const inst = uuidv7();
     const party = uuidv7();
     await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-1990 institution', 'IL')`, [inst]);
+    await owner.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [party, randomBytes(32), randomBytes(16), NOW]);
     await owner.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T2', 'IL', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${party}`, party, NOW]);
     const { kyb } = services(app);
     const chair = (await kyb.addPerson(inst, { fullName: 'Rav Chair', roles: ['control'], partyId: party }, `t1940-${party}`, person('compliance'), NOW)).id;
