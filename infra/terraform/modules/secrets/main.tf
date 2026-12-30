@@ -30,3 +30,27 @@ data "aws_iam_policy_document" "read" {
     }
   }
 }
+
+# T-2186: what the in-house events adapter calls (packages/adapters/src/webhooks/secrets-manager-client.ts). It makes and removes the
+# secrets itself, one per endpoint, so they are not Terraform resources. Statements rather than a document: a role has one task policy, and the
+# root joins these to the send statements.
+locals {
+  events_statements = [for s in [
+    {
+      Sid    = "EventsSecrets"
+      Effect = "Allow"
+      Action = [
+        "secretsmanager:CreateSecret", "secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret",
+        "secretsmanager:PutSecretValue", "secretsmanager:UpdateSecretVersionStage", "secretsmanager:DeleteSecret",
+      ]
+      Resource = [var.events_secret_arn]
+    },
+    {
+      Sid       = "EventsSecretsKey"
+      Effect    = "Allow"
+      Action    = ["kms:Decrypt", "kms:GenerateDataKey"]
+      Resource  = [var.kms_key_arn]
+      Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.${var.region}.amazonaws.com" } }
+    },
+  ] : s if var.events_secret_arn != null]
+}
