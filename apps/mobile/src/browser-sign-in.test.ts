@@ -312,9 +312,10 @@ describe('the browser modules stay behind the native seam (T-1919)', () => {
   it('both are pinned exactly, inside the range of the SDK in use', () => {
     const deps = json<{ dependencies: Record<string, string> }>('package.json').dependencies;
     const range = json<Record<string, string>>('node_modules/expo/bundledNativeModules.json');
-    for (const [name, pin] of [['expo-web-browser', '58.0.8'], ['expo-crypto', '58.0.9']] as const) {
+    for (const [name, pin] of [['expo-web-browser', '58.1.0'], ['expo-crypto', '58.0.9']] as const) {
       expect(deps[name]).toBe(pin);
-      const least = /^~58\.0\.(\d+)$/.exec(range[name] ?? '')?.[1];
+      const [, minor, least] = /^~58\.(\d+)\.(\d+)$/.exec(range[name] ?? '') ?? [];
+      expect(pin.split('.').slice(0, 2).join('.'), name).toBe(`58.${minor}`);
       expect(Number(pin.split('.')[2]), name).toBeGreaterThanOrEqual(Number(least));
     }
   });
