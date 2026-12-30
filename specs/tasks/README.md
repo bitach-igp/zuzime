@@ -1574,6 +1574,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
+| [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
 | [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for a holder of 14 or older (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
