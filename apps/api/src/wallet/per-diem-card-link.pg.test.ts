@@ -10,6 +10,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { MemberAccountService, PERDIEM_ACCOUNT_REF, PERDIEM_CARD_REF, PERDIEM_OWNER_REF } from './member-accounts.ts';
 import { linkPerDiemCards, PER_DIEM_CARD_LOOK_GAPS_MS } from './per-diem-card-link.ts';
@@ -62,6 +63,7 @@ run('T-2319 the per-diem card sweep on real Postgres', () => {
     admin = createPgDatabase(url!);
     one = createPgDatabase(appUrl!);
     two = createPgDatabase(appUrl!);
+    freshSimulatorIds([bank]);
     institution = uuidv7();
     await admin.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'US')`, [institution]);
   });
