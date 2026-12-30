@@ -29,7 +29,7 @@ import { LoadNoticesStep } from './wallet/load-notices.ts';
 import { PerDiemNoticesJob } from './wallet/per-diem-notices-job.ts';
 import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { BillingError, BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type BillingPort, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { BillingError, BillingSimulator, EsimSimulator, fixedClock, FundingError, InstitutionBankingSimulator, MemberAccountSimulator, type AdvanceableClock, type BillingPort, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -756,7 +756,7 @@ describe('recon-only flag (T-1520, TST-LED-004)', () => {
     expect(reads.collectPayments).toHaveBeenCalled();
     await job('us-funding-sweep').run();
     expect(sweep).toHaveBeenCalledTimes(1);
-    expect(sweep.mock.calls[0]![0]).toBe('IL');
+    expect(sweep.mock.calls[0]![0]).toEqual(['IL']);
   });
 
   it('R4: both flags on: both run, the recon once (the second tick that day is idle) and the sweep once', async () => {
@@ -787,6 +787,81 @@ describe('recon-only flag (T-1520, TST-LED-004)', () => {
     flags.set(RECON);
     expect(await same.run()).toMatchObject({ institutions: 1 });
     expect(reads.collectPayments).toHaveBeenCalled();
+  });
+});
+
+// T-2298: one worker, two markets. Everything goes through `buildJobs`, so the list and each market's binding are the ones the worker uses.
+describe('a worker covers the institutions of each market it is told to (T-2298, TST-INS-022, TST-INS-026, TST-NOT-003)', () => {
+  const NOW = new Date('2026-11-10T10:00:00Z'); // 12:00 in Israel, past every nightly slot
+  let tdb: TestDatabase;
+  let signingKey: Awaited<ReturnType<typeof generateSigningKey>>;
+  beforeAll(async () => {
+    tdb = await createTestDatabase();
+    signingKey = await generateSigningKey();
+  }, 60_000);
+  afterAll(async () => tdb.close());
+
+  it('with the list IL,US each of the five jobs reads a US institution through the US binding; with it unset none does', async () => {
+    const { registry, simulators } = createRegistry('sim', fixedClock('2026-11-09T09:00:00Z') as AdvanceableClock);
+    // Each market has an adapter of its own, so a read through the wrong one is seen.
+    const usBank = simulators.simulators['institution-banking'];
+    const usMember = new MemberAccountSimulator();
+    registry.register('institution-banking', 'bank-us', () => usBank);
+    registry.bind({ capability: 'institution-banking', market: 'US', provider: 'bank-us', mode: 'sim' });
+    registry.register('institution-banking', 'bank-il', () => new InstitutionBankingSimulator());
+    registry.bind({ capability: 'institution-banking', market: 'IL', provider: 'bank-il', mode: 'sim' });
+    registry.register('kyb', 'kyb-us', () => simulators.simulators.kyb);
+    registry.bind({ capability: 'kyb', market: 'US', provider: 'kyb-us', mode: 'sim' });
+    registry.register('member-account', 'bank-us', () => usMember);
+    registry.bind({ capability: 'member-account', market: 'US', provider: 'bank-us', mode: 'sim' });
+    registry.register('member-account', 'bank-il', () => new MemberAccountSimulator());
+    registry.bind({ capability: 'member-account', market: 'IL', provider: 'bank-il', mode: 'sim' });
+    const flags = new StaticFlags(undefined, { 'institutions.usBanking': true, 'institutions.kyb.checks': true, 'ledger.projection': true, 'wallet.perDiem': true, 'notify.memberMail': true });
+    const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+    const app = createApp({ db: tdb, registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(tdb, pii) });
+    const jobsWith = (institutionMarkets?: readonly Market[]) =>
+      buildJobs({ app, db: tdb, registry, market: 'IL', ...(institutionMarkets ? { institutionMarkets } : {}), clock: () => NOW, runs: { ranOn: async () => false, record: async () => undefined }, catalogue: loadCatalogueConfig() });
+
+    const [inst, party, enrolment] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    await tdb.query(`insert into org.institution (id, name, market) values ($1, 'US Example School', 'US')`, [inst]);
+    await decideKyb(tdb, inst);
+    await app.services.usBanking.link(inst, party, { holder: 'institution', usEntity: { legalName: 'US Example School', ein: '12-3456789' } }, 'two-markets-link-1', '198.51.100.4', NOW);
+    const entityRef = (await tdb.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1`, [inst])).rows[0]!.external_id;
+    usBank.decide(entityRef);
+    await app.services.usBanking.read(inst, NOW);
+    await app.services.identity.createUser({ partyId: party, phone: '+972504000001', status: 'active', roles: [], createdAt: NOW.toISOString() });
+    await app.services.fundingDetails.set(party, { firstName: 'Dana', lastName: 'Levi', email: 'two.markets@example.test' }, NOW);
+    await tdb.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, inst, party]);
+    await tdb.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, created_at) values ('perdiem_open_attempt', $1, 1, 'attempt', $2)`, [enrolment, NOW]);
+    await linkRef(tdb, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: 'bank-us', externalId: 'acc-two-markets' });
+    const swept = vi.spyOn(app.services.usFunding, 'sweep');
+    const projected = async () => (await tdb.query<{ kind: string }>('select kind from ledger.projection_account order by kind')).rows.map((r) => r.kind);
+
+    const run = async (jobs: Job[], name: string) => (await jobs.find((j) => j.name === name)!.run()) as Record<string, unknown>;
+    const unset = jobsWith();
+    expect(await run(unset, 'us-banking-recon')).toMatchObject({ institutions: 0 });
+    expect(await run(unset, 'kyb-rescreen')).toMatchObject({ institutions: 0 });
+    await run(unset, 'us-funding-sweep');
+    expect(swept.mock.lastCall![0]).toEqual(['IL']);
+    await run(unset, 'projection-backfill');
+    expect(await projected()).toEqual([]);
+    expect(await run(unset, 'per-diem-notices')).not.toHaveProperty('mails');
+
+    const both = jobsWith(['IL', 'US']);
+    expect(await run(both, 'us-banking-recon')).toMatchObject({ institutions: 1, outages: 0 });
+    expect(await run(both, 'kyb-rescreen')).toMatchObject({ institutions: 1, failed: 0 });
+    expect((await app.services.institutionKyb.record(inst)).checks.filter((c) => c.kind === 'sanctions').map((c) => c.provider)).toEqual(['kyb-us']);
+    await run(both, 'us-funding-sweep');
+    expect(swept.mock.lastCall![0]).toEqual(['IL', 'US']);
+    await run(both, 'projection-backfill');
+    expect(await projected()).toEqual(['home', 'per_diem']);
+    expect(await run(both, 'per-diem-notices')).toMatchObject({ mails: { opened: 1 } });
+  });
+
+  it("the worker gives its jobs the list of its config, and its production check reads each of those markets' bindings", () => {
+    const source = read('main.ts');
+    expect(source).toContain('institutionMarkets: config.INSTITUTION_MARKETS');
+    expect(source).toMatch(/for \(const market of config\.INSTITUTION_MARKETS\) await assertProdSimulatorsSafe\(config\.APP_ENV, registry, market, bootFlags\)/);
   });
 });
 

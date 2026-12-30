@@ -1,11 +1,12 @@
 // Keeping institution KYB current (T-0624, REQ-INS-013, REQ-INS-014, ADR-017), two daily jobs:
-// - the rescreen asks the KybPort about every approved institution in this market, under every name its record
+// - the rescreen asks the KybPort of its market about every approved institution of the markets the worker covers (T-2298), under every name its record
 //   holds (T-2115), and about the people in its record; the institution is clear only when each name is. A
 //   sanctions answer that differs from the latest check is recorded: a new potential match is a hit, which
 //   suspends the institution's payouts and credit draws through the gate (T-0621) until compliance disposes
 //   of it; a delisting is recorded clear. The same answer as last time writes nothing, so a false positive
 //   compliance has disposed of is not raised again every morning, and a second run on a day writes nothing;
-// - the refresh drops an approval past its review date to approved with limits (`refresh_overdue`).
+// - the refresh drops an approval past its review date to approved with limits (`refresh_overdue`). It asks no
+//   provider and runs once for the club, over the institutions of every market.
 // Registry and exempt-status polling join the rescreen once a vendor is bound (out of scope here).
 import type { InstitutionKyb, KybCheck } from '@zuz/api/institutions/kyb';
 import { evidenceRefOf, KYB_CHECKS_FLAG, lockScreenedNames, screenRecord } from '@zuz/api/institutions/kyb-checks';
@@ -30,21 +31,22 @@ const SCREEN_ATTEMPTS = 2;
 const previous = (c: KybCheck | undefined): string | undefined =>
   c?.result === 'hit' ? refs((c.detail['matches'] as { reference: string }[] | undefined) ?? []) : c?.result === 'clear' ? '' : undefined;
 
+/** A market's KYB binding: its port, and the provider name its checks are recorded under. */
+export type KybOf = (market: KybMarket) => { port: KybPort; provider: string };
+
 export class KybRescreen {
   private readonly db: Database;
   private readonly kyb: InstitutionKyb;
   private readonly flags: FeatureFlags;
-  private readonly port: KybPort;
-  private readonly provider: string;
-  private readonly market: KybMarket;
+  private readonly kybOf: KybOf;
+  private readonly markets: readonly KybMarket[];
   private readonly clock: () => Date;
-  constructor(db: Database, kyb: InstitutionKyb, flags: FeatureFlags, port: KybPort, provider: string, market: KybMarket, clock: () => Date) {
+  constructor(db: Database, kyb: InstitutionKyb, flags: FeatureFlags, kybOf: KybOf, markets: readonly KybMarket[], clock: () => Date) {
     this.db = db;
     this.kyb = kyb;
     this.flags = flags;
-    this.port = port;
-    this.provider = provider;
-    this.market = market;
+    this.kybOf = kybOf;
+    this.markets = markets;
     this.clock = clock;
   }
 
@@ -54,10 +56,10 @@ export class KybRescreen {
     if (!(await this.flags.isOn(KYB_CHECKS_FLAG))) return { ...out, skipped: 'flag_off' };
     const now = this.clock();
     let failure: { error: unknown } | undefined;
-    for (const id of await this.approved()) {
+    for (const { id, market } of await this.approved()) {
       out.institutions += 1;
       try {
-        const written = await this.screenInstitution(id, now);
+        const written = await this.screenInstitution(id, market, now);
         if (!written) out.failed += 1;
         else {
           out.newMatches += written.filter(Boolean).length;
@@ -76,12 +78,13 @@ export class KybRescreen {
    * One institution's rescreen: its new rows are written together, under its credit lock, and only when every name the
    * record then holds was screened. Answers one flag per row written (a hit or not), or undefined when nothing could be.
    */
-  private async screenInstitution(id: string, now: Date): Promise<boolean[] | undefined> {
+  private async screenInstitution(id: string, market: KybMarket, now: Date): Promise<boolean[] | undefined> {
+    const { port, provider } = this.kybOf(market);
     for (let attempt = 0; attempt < SCREEN_ATTEMPTS; attempt++) {
       const [record, names] = await Promise.all([this.kyb.peopleAndChecks(id), this.kyb.institutionNames(id)]);
       let screened;
       try {
-        screened = await screenRecord(this.port, names, record.people);
+        screened = await screenRecord(port, names, record.people);
       } catch (e) {
         if (!(e instanceof KybError)) throw e;
         return undefined;
@@ -101,7 +104,7 @@ export class KybRescreen {
               kind: 'sanctions',
               ...(personId ? { personId } : {}),
               result: matches.length ? 'hit' : 'clear',
-              provider: this.provider,
+              provider,
               evidenceRef: evidenceRefOf(matches.map((m) => m.reference).sort()) || 'screened:sanctions',
               detail: { rescreen: true, ...(matches.length ? { matches: matches.map(({ list, score, reference }) => ({ list, score, reference })) } : {}) },
             },
@@ -118,17 +121,17 @@ export class KybRescreen {
     return undefined;
   }
 
-  /** Approved institutions in this market. */
-  private async approved(): Promise<string[]> {
-    const r = await this.db.query<{ id: string }>(
-      `select i.id
+  /** Approved institutions of the markets the worker covers. */
+  private async approved(): Promise<{ id: string; market: KybMarket }[]> {
+    const r = await this.db.query<{ id: string; market: KybMarket }>(
+      `select i.id, i.market
          from org.institution i
          join lateral (select d.status from org.kyb_decision d where d.institution_id = i.id order by d.seq desc limit 1) d on true
-        where i.market = $1 and d.status in ('approved', 'approved_with_limits')
+        where i.market = any($1::text[]) and d.status in ('approved', 'approved_with_limits')
         order by i.id`,
-      [this.market],
+      [this.markets],
     );
-    return r.rows.map((x) => x.id);
+    return r.rows;
   }
 }
 

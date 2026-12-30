@@ -1,5 +1,5 @@
 // Nightly reconciliation of the linked US accounts (T-0654, REQ-INS-026), behind institutions.usBankingRecon or institutions.usBanking (T-1520, owner decision F7). At 03:00 Israel time, for each
-// institution whose own US account the bank approved, yesterday's (Israel day) payments and transactions are read through the port and
+// institution of the markets the worker covers (T-2298) whose own US account the bank approved, yesterday's (Israel day) payments and transactions are read through the port and
 // compared with what Zuz recorded:
 // - a provider payment with no row: if it is one of our payment pages, the row is created through the same insert as T-0652 and a case notes it;
 //   if we made no page for it, a case says so;
@@ -46,6 +46,7 @@ interface Account {
   institution_id: string;
   entity_ref: string;
   provider: string;
+  market: Market;
 }
 
 /** The instant an Israel calendar day starts (UTC+2 or UTC+3). */
@@ -69,17 +70,20 @@ export class UsBankingRecon {
   private readonly db: Database;
   private readonly flags: FeatureFlags;
   private readonly collections: UsCollections;
-  private readonly port: () => InstitutionBankingPort;
-  private readonly market: 'IL' | 'US';
+  private readonly port: (market: Market) => InstitutionBankingPort;
+  private readonly market: Market;
+  private readonly markets: readonly Market[];
   private readonly crowdedFundingMarkets: () => readonly Market[];
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly clock: () => Date;
-  constructor(db: Database, flags: FeatureFlags, collections: UsCollections, port: () => InstitutionBankingPort, market: 'IL' | 'US', crowdedFundingMarkets: () => readonly Market[], clock: () => Date = () => new Date(), sleep: (ms: number) => Promise<void> = sleepMs) {
+  /** `port` is asked with the institution's own market; `market` is the worker's, `markets` those whose institutions it covers. */
+  constructor(db: Database, flags: FeatureFlags, collections: UsCollections, port: (market: Market) => InstitutionBankingPort, market: Market, markets: readonly Market[], crowdedFundingMarkets: () => readonly Market[], clock: () => Date = () => new Date(), sleep: (ms: number) => Promise<void> = sleepMs) {
     this.db = db;
     this.flags = flags;
     this.collections = collections;
     this.port = port;
     this.market = market;
+    this.markets = markets;
     this.crowdedFundingMarkets = crowdedFundingMarkets;
     this.clock = clock;
     this.sleep = sleep;
@@ -126,15 +130,15 @@ export class UsBankingRecon {
     return report;
   }
 
-  /** The institutions whose own US account the bank approved in this market. A pooled account has none of its own. */
+  /** The institutions whose own US account the bank approved, in the markets the worker covers. A pooled account has none of its own. */
   private async accounts(): Promise<Account[]> {
     const r = await this.db.query<Account>(
-      `select e.institution_id, x.external_id as entity_ref, x.provider
+      `select e.institution_id, x.external_id as entity_ref, x.provider, i.market
          from (select distinct on (institution_id) institution_id, status, shares_platform_account from org.institution_us_banking_event order by institution_id, seq desc) e
-         join org.institution i on i.id = e.institution_id and i.market = $1
+         join org.institution i on i.id = e.institution_id and i.market = any($1::text[])
          join ops.external_ref x on x.entity_type = 'institution_us_banking' and x.entity_id = e.institution_id
         where e.status = 'approved' and not e.shares_platform_account order by e.institution_id`,
-      [this.market],
+      [this.markets],
     );
     return r.rows;
   }
@@ -154,7 +158,7 @@ export class UsBankingRecon {
   private async reconcileDay(a: Account, day: string, now: Date, crowded: readonly Market[]): Promise<number> {
     const from = israelDayStart(day);
     const to = israelDayStart(nextDay(day));
-    const port = this.port();
+    const port = this.port(a.market);
     let found = 0;
     const open = async (ref: string, reason: string, extra: Record<string, unknown> = {}): Promise<void> => {
       if (await this.openCase(a, ref, reason, { day, ...extra }, `us-recon:${a.provider}:${a.institution_id}:${ref}:${reason}`, now)) found += 1;

@@ -63,6 +63,27 @@ describe('boot check (T-0047)', () => {
   });
 });
 
+// TST-INS-022 (T-2308): whether the US account form offers "Under Zuz's company".
+describe('US_BANKING_PLATFORM_HOLDER (T-2308)', () => {
+  const base = { CONSOLE_ENVIRONMENT: 'production', CONSOLE_API_URL: 'https://api-il.zuz.example/v1' };
+  const read = async (env: Record<string, string>) => {
+    vi.resetModules();
+    return (await import('./config.ts')).getConfig({ ...base, ...env }).US_BANKING_PLATFORM_HOLDER;
+  };
+
+  it('is off when absent, empty or false, and on only when true', async () => {
+    expect(await read({})).toBe(false);
+    expect(await read({ US_BANKING_PLATFORM_HOLDER: '' })).toBe(false);
+    expect(await read({ US_BANKING_PLATFORM_HOLDER: 'false' })).toBe(false);
+    expect(await read({ US_BANKING_PLATFORM_HOLDER: 'true' })).toBe(true);
+  });
+
+  it('any other value stops the boot, naming the key and not the value', async () => {
+    await expect(read({ US_BANKING_PLATFORM_HOLDER: 'yes-please' })).rejects.toThrow(/US_BANKING_PLATFORM_HOLDER/);
+    await expect(read({ US_BANKING_PLATFORM_HOLDER: 'yes-please' })).rejects.not.toThrow(/yes-please/);
+  });
+});
+
 describe('/healthz (T-0047)', () => {
   async function health(env: Record<string, string | undefined>) {
     vi.resetModules();

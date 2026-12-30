@@ -1587,7 +1587,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2295](T-2295.md) | ADM | The switch-on checklist holds at the proposal and at the approval of a flip (after T-2294) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · CODED 2026-12-30 (#1732); the review is owed. |
 | [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2300](T-2300.md) | INS | BLOCKED: the join page shows the terms and privacy lines before a person sends their details (after T-2291) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2301](T-2301.md) | INS | A person who already has an account can take their place at an institution from the join request | REQ-INS-031, REQ-INS-002 | phase 1 · P2 · SLICED 2026-12-30 |
@@ -1597,7 +1597,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2306](T-2306.md) | INS | The member page and the roster say whether a per-diem account and its card are open (after T-2279) | REQ-INS-019, REQ-WAL-002 | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2307](T-2307.md) | INS | Finance funds one beneficiary from their page (after T-2304, T-2305, T-2306) | REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · CODED 2026-12-30 (#1730) |
 | [T-2309](T-2309.md) | INS | BLOCKED: a non-profit's finance staff reach the deposit details of its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · CODED 2026-12-30 (#1728) |
 | [T-2311](T-2311.md) | ADM | BLOCKED: the identity check of an institution's control person (after T-2310) | REQ-INS-011 | phase 1 · P0 · BLOCKED 2026-12-30 |

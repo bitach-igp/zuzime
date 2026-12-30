@@ -10,7 +10,7 @@
 // PROVIDER_WEBHOOK_SECRETS as an ECS secret that no code reads yet, and refusing it would stop the boot.
 // `loadConfig` throws ConfigError naming every missing or invalid key; secrets never print.
 import { ConfigError, defineConfig, loadConfig, secret, Secret, type Config } from '@zuz/domain';
-import { AUTH_OTP_TEMPLATE } from '@zuz/ports';
+import { AUTH_OTP_TEMPLATE, type Market } from '@zuz/ports';
 import { FX_SECOND_PROVIDERS } from '@zuz/simulators';
 import { createPrivateKey } from 'node:crypto';
 import type { JWK } from 'jose';
@@ -978,10 +978,28 @@ export const apiConfigSchema = defineConfig({
   /** T-2257: outside production, the one institution whose US account is an existing account at the bank. Unset or empty: none. Refused in production or with a live binding (`load`). */
   US_BANKING_SANDBOX_LINK: usBankingSandboxLink.optional(),
 }).superRefine(processRules);
-export const workerConfigSchema = defineConfig(shared).superRefine(processRules);
+
+/** `INSTITUTION_MARKETS`: a comma list of distinct markets. */
+const institutionMarkets = z
+  .string()
+  .transform((raw) => raw.split(',').map((m) => m.trim()))
+  .pipe(z.array(z.string()).refine((ms): ms is Market[] => ms.every((m) => m === 'IL' || m === 'US') && new Set(ms).size === ms.length, { message: 'must be a comma list of IL and US, each at most once', abort: true }));
+
+export const workerConfigSchema = defineConfig({
+  ...shared,
+  /**
+   * The markets whose institutions this worker covers (T-2298): the jobs that choose institutions by `org.institution.market` read each of them. Set only
+   * where one market's services are built, so that no institution is covered by two workers. It holds MARKET; unset, it is MARKET alone (`loadWorkerConfig`).
+   */
+  INSTITUTION_MARKETS: institutionMarkets.optional(),
+})
+  .superRefine(processRules)
+  .superRefine((cfg, ctx) => {
+    if (cfg.INSTITUTION_MARKETS && !cfg.INSTITUTION_MARKETS.includes(cfg.MARKET)) ctx.addIssue({ code: 'custom', path: ['INSTITUTION_MARKETS'], message: 'must contain MARKET' });
+  });
 
 export type ApiConfig = Config<typeof apiConfigSchema>;
-export type WorkerConfig = Config<typeof workerConfigSchema>;
+export type WorkerConfig = Config<typeof workerConfigSchema> & { INSTITUTION_MARKETS: readonly Market[] };
 
 /**
  * The credentials the raw env leaves out while a set is in play (the port chose the adapter, or any key of the set is present).
@@ -1034,7 +1052,10 @@ const load = <S extends Parameters<typeof loadConfig>[0]>(schema: S, env: Record
 };
 
 export const loadApiConfig = (env: Record<string, string | undefined>): ApiConfig => load(apiConfigSchema, env);
-export const loadWorkerConfig = (env: Record<string, string | undefined>): WorkerConfig => load(workerConfigSchema, env);
+export const loadWorkerConfig = (env: Record<string, string | undefined>): WorkerConfig => {
+  const config = load(workerConfigSchema, env);
+  return { ...config, INSTITUTION_MARKETS: config.INSTITUTION_MARKETS ?? [config.MARKET] };
+};
 
 /**
  * The flags each port's vendor backs (T-0043). In prod a port may stay on its simulator only while every flag here is off, in

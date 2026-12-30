@@ -25,9 +25,10 @@ function Trouble({ problem, locale, invalid, testid, during = 'page' }: { proble
   return <p role="alert" className="error" data-testid={testid}>{t(key, locale)}</p>;
 }
 
-export function Start({ locale, resume }: { locale: Locale; resume: boolean }) {
+/** The own entity is the form's holder; `platformHolder` (a console setting) adds Zuz's company as a second choice. */
+export function Start({ locale, resume, platformHolder }: { locale: Locale; resume: boolean; platformHolder: boolean }) {
   const router = useRouter();
-  const [holder, setHolder] = useState<'platform' | 'institution'>('platform');
+  const [holder, setHolder] = useState<'platform' | 'institution'>('institution');
   const [legalName, setLegalName] = useState('');
   const [ein, setEin] = useState('');
   const [attempt, setAttempt] = useState<Attempt | undefined>();
@@ -60,14 +61,22 @@ export function Start({ locale, resume }: { locale: Locale; resume: boolean }) {
       <h2>{t('usbank.start.title', locale)}</h2>
       {resume ? null : (
         <>
-          <label style={{ display: 'block', marginBottom: 8 }}>
-            <input type="radio" name="holder" checked={holder === 'platform'} onChange={() => setHolder('platform')} data-testid="start-holder-platform" /> {t('usbank.start.holder.platform', locale)}
-          </label>
-          <label style={{ display: 'block', marginBottom: 8 }}>
-            <input type="radio" name="holder" checked={holder === 'institution'} onChange={() => setHolder('institution')} data-testid="start-holder-institution" /> {t('usbank.start.holder.institution', locale)}
-          </label>
+          {platformHolder ? (
+            <>
+              <label style={{ display: 'block', marginBottom: 8 }}>
+                <input type="radio" name="holder" checked={holder === 'institution'} onChange={() => setHolder('institution')} data-testid="start-holder-institution" /> {t('usbank.start.holder.institution', locale)}
+              </label>
+              <label style={{ display: 'block', marginBottom: 8 }}>
+                <input type="radio" name="holder" checked={holder === 'platform'} onChange={() => setHolder('platform')} data-testid="start-holder-platform" /> {t('usbank.start.holder.platform', locale)}
+              </label>
+            </>
+          ) : (
+            <p><strong data-testid="start-holder-institution">{t('usbank.start.holder.institution', locale)}</strong></p>
+          )}
+          <p className="muted" data-testid="start-holder-note">{t('usbank.start.holder.note', locale)}</p>
           {holder === 'institution' ? (
             <>
+              <p data-testid="start-entity-note">{t('usbank.start.entity.note', locale)}</p>
               <label style={{ display: 'block', marginBottom: 8 }}>
                 {t('usbank.start.legalName', locale)}
                 <br />
