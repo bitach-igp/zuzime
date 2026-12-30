@@ -1,12 +1,13 @@
 // The person submits their details once; public (T-2077, REQ-INS-031). `public.ts` stands in front, so the link is live here.
 // - The page session comes before any field, and only an under-age answer ends it.
+// - The age is `MIN_HOLDER_AGE` (T-2291). A submission opens no account: that open has its own rule, a guardian's consent included (T-2290).
 // - No account, member profile or bank is asked or written, so the answer never says whether the number has an account.
 // - An error names a field and never a value; nothing here logs.
 import { DomainError } from '@zuz/domain';
 import { ok, type Handler } from '../../http.ts';
 import { RECIPIENT_CATEGORIES } from '../../identity/recipient-profile.ts';
 import { parseFundingDetails } from '../../me/funding-details.ts';
-import { isAdultOn } from '../../wallet/per-diem-test-enrolments.ts';
+import { isAtLeast, MIN_HOLDER_AGE } from '../../wallet/per-diem-eligibility.ts';
 import type { JoinDeps } from './deps.ts';
 import { deadLink, publicJoin } from './public.ts';
 import type { JoinDetails } from './store.ts';
@@ -40,9 +41,9 @@ export function publicSubmitJoinHandlers(d: JoinDeps): Record<string, Handler> {
       };
       await requireSession();
       const details = parseDetails(body, now);
-      if (!isAdultOn(details.dateOfBirth, now)) {
+      if (!isAtLeast(details.dateOfBirth, MIN_HOLDER_AGE, now)) {
         await store.endSession(d.db, token, session, now);
-        throw new DomainError('VALIDATION_FAILED', 'You must be 18 or over to join', { field: 'dateOfBirth', reason: 'adult_required' });
+        throw new DomainError('VALIDATION_FAILED', `You must be ${MIN_HOLDER_AGE} or older to join`, { field: 'dateOfBirth', reason: 'under_minimum_age' });
       }
       if (!(await store.submit(d.db, token, session, details, now))) {
         await requireSession();

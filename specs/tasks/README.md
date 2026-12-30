@@ -1304,7 +1304,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1935](T-1935.md) | FIX | The code field has focus, keeps the order typed, and the sign-in steps start in their first field | — | phase 1 |
 | [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · CODED 2026-12-22 (#1334); the review is owed. |
 | [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
-| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |
+| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · CODED 2026-12-30 (#1737); the review is owed. Was: READY 2026-12-22 (build-ready). |
 | [T-1930](T-1930.md) | FIX | The phone build has a source of random ids, and the models beside the screens are not routes (reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1931](T-1931.md) | FIX | A link reaches the app through its allowlist, and a phone's language chooses the app's (after T-1930, T-1256; reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1936](T-1936.md) | FIX | "Your name" keeps the letter of the last name when it is saved again (after T-0532; reviewer) | REQ-PAY-008 | phase 1 · CODED 2026-12-23; not yet merged. |
@@ -1580,7 +1580,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2279](T-2279.md) | WAL | A per-diem is opened with its digital card, and the member's card read finds it (after T-1161, T-1162, T-1221; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (PR #1727); the review is owed. |
 | [T-2280](T-2280.md) | CRD | A member can get the short-lived token that shows their per-diem card in the bank partner's own component (after T-1169, T-1222; reviewer-money) | REQ-CRD-002, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · CODED 2026-12-30 (#1726); the review is owed. |
 | [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for an adult, or for a holder of 14 to 17 with a guardian's consent (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · CODED 2026-12-30 (PR #1734); the review is owed. |
-| [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · CODED 2026-12-30 (PR #1738); the review is owed. |
 | [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2290, T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2293](T-2293.md) | DOCS | The store records and the privacy table say that a holder can be 14 (after T-2291) | — | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |

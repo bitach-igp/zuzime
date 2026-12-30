@@ -732,7 +732,7 @@ describe('the camera is for reading a pay code, and nothing else (T-1922)', () =
   });
 
   it('the camera module is pinned exactly, inside the range of the SDK in use', () => {
-    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-camera']).toBe('58.0.14');
+    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-camera']).toBe('58.0.15');
     expect(json<Record<string, string>>('../node_modules/expo/bundledNativeModules.json')['expo-camera']).toMatch(/^~58\.0\./);
   });
 
@@ -853,7 +853,7 @@ describe('Android backup never carries a token or the install id (T-1250)', () =
   });
 
   it('expo-secure-store is pinned exactly, with no range', () => {
-    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-secure-store']).toBe('58.0.3');
+    expect(json<{ dependencies: Record<string, string> }>('../package.json').dependencies['expo-secure-store']).toBe('58.0.4');
   });
 });
 
