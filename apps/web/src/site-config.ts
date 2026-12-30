@@ -15,17 +15,14 @@ import { readFileSync } from 'node:fs';
 import { APP_IDS, appIdProblems, type AppIds } from './app-ids.ts';
 import { JOIN_NOTICE_VERSION, JOIN_NOTICE_VERSIONS, type JoinNoticeVersion } from './join-copy.ts';
 
-/**
- * The address members write to. A PLACEHOLDER on purpose: no address has been chosen, and an invented one could reach a stranger. The
- * production build refuses it. `.invalid` is reserved (RFC 2606) and never resolves.
- */
-export const SUPPORT_EMAIL = 'support@PLACEHOLDER-set-in-src-site-config.invalid';
+/** The address members write to (T-2274). The same one the member app shows (apps/mobile/eas.json). */
+export const SUPPORT_EMAIL = 'support@zuzime.com';
 
 /**
- * Where a person who opens a request link (`/r#token`, T-1109) is sent to join the app: the app or store page. A PLACEHOLDER on purpose
- * (no store listing exists yet and the product name is on hold); the production build refuses it. `.invalid` never resolves.
+ * Where a person who opens a request link (`/r#token`, T-1109) is sent to join the app. The company site until a store listing exists
+ * (T-2274); the app or store page replaces it then.
  */
-export const JOIN_APP_URL = 'https://PLACEHOLDER-app-store-link-set-in-src-site-config.invalid/';
+export const JOIN_APP_URL = 'https://zuzime.com/';
 
 const EMAIL = /^[^\s@<>"',;]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
 

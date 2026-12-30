@@ -71,7 +71,7 @@ describe('the static site, built from a fixture legal API', () => {
     const landing = site.read('index.html');
     expect(landing).toContain('<section lang="he" dir="rtl"');
     expect(landing).toContain('href="/support"');
-    expect(site.read('support.html')).toMatch(/href="mailto:support@PLACEHOLDER[^"]*"/);
+    expect(site.read('support.html')).toMatch(/href="mailto:support@zuzime\.com"/);
   });
 
   it('the two association files parse as JSON and name the ids of the one config module', () => {
@@ -105,7 +105,7 @@ describe('the static site, built from a fixture legal API', () => {
     expect(html).toContain('<section lang="he" dir="rtl"');
     expect(html).toContain('Someone has asked you for money');
     expect(html).toContain('מישהו ביקש ממך כסף');
-    expect(html).toMatch(/href="https:\/\/PLACEHOLDER-app-store-link[^"]*\.invalid\/"/); // the join link comes from site config
+    expect(html).toMatch(/href="https:\/\/zuzime\.com\/"/); // the join link comes from site config
     expect(html).toContain('<script src="/request-link.js"');
     expect(html).toContain('data-api="http://127.0.0.1'); // the build's API base, the one place the page talks to
     expect(html).toContain('name="robots" content="noindex'); // a link is not for search engines
@@ -179,7 +179,7 @@ describe('the static site, built from a fixture legal API', () => {
     expect(html).toContain('<section lang="he" dir="rtl"');
     expect(html).toContain('Close account');
     expect(html).toContain('href="/support"');
-    expect(html).toMatch(/href="mailto:support@PLACEHOLDER[^"]*"/); // the same address constant as the support page
+    expect(html).toMatch(/href="mailto:support@zuzime\.com"/); // the same address constant as the support page
   });
 
   it('every address in the store listing on the product origin is a built route, and no link on any page is dangling', () => {
@@ -281,7 +281,7 @@ describe('builds that must fail', () => {
     const b = track(await buildFixture({ env: { WEB_ENV: 'production' }, stripeFile: 'blob' }));
     expect(b.code).not.toBe(0);
     expect(b.output).toContain('app id appleTeamId');
-    expect(b.output).toContain('SUPPORT_EMAIL');
+    expect(b.output).not.toContain('SUPPORT_EMAIL');
     expect(b.files.filter((f) => f.endsWith('.html'))).toEqual([]);
   }, 240_000);
 
