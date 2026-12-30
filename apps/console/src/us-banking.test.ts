@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { browserIp, institutionApi, type Result } from './api.ts';
 import { COPY } from './i18n.ts';
 import type { Landing } from './session.ts';
-import { askQuote, bankingState, canApprove, canCancel, canFund, canStart, errorKey, fundingLine, partyIdOf, resumeBody, showsUsBanking, startBody, submitApprove, submitRequest, submitStart, type UsBanking, type UsBankingDeps, type UsFunding, type UsFundingQuote } from './us-banking.ts';
+import { askQuote, bankingState, canApprove, canCancel, canFund, canStart, errorKey, fundingLine, fundingOffered, nextStep, partyIdOf, resumeBody, showsUsBanking, startBody, submitApprove, submitRequest, submitStart, type UsBanking, type UsBankingDeps, type UsFunding, type UsFundingQuote } from './us-banking.ts';
 
 const landing = (role: 'staff' | 'finance' | 'admin'): Landing => ({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role, paymentReference: 'ZUZ-7M4QX2HD' });
 const banking = (status: UsBanking['status'], moneyOpen = false): UsBanking => ({ status, moneyOpen });
@@ -39,6 +39,24 @@ describe('the US bank account screen (TST-INS-022, T-0651)', () => {
     expect(bankingState(banking('approved', true))).toBe('usbank.state.approved');
     expect(bankingState(banking('approved', false))).toBe('usbank.state.approved_kyb');
     for (const s of ['not_linked', 'pending', 'needs_info', 'rejected', 'approved'] as const) expect(COPY.en[bankingState(banking(s))]).toBeTruthy();
+  });
+
+  it('each state has one next step, in both languages (T-2308)', () => {
+    const own = (status: UsBanking['status'], moneyOpen = false): UsBanking => ({ status, moneyOpen, holder: 'institution' });
+    expect(nextStep(landing('admin'), banking('not_linked'), false)).toBe('usbank.next.start');
+    expect(nextStep(landing('finance'), banking('not_linked'), false)).toBe('usbank.next.ask_admin');
+    for (const role of ['finance', 'admin'] as const) {
+      expect(nextStep(landing(role), own('pending'), false)).toBe('usbank.next.pending');
+      expect(nextStep(landing(role), own('needs_info'), false)).toBe('usbank.next.needs_info');
+      expect(nextStep(landing(role), own('rejected'), false)).toBe('usbank.next.rejected');
+      expect(nextStep(landing(role), own('approved'), true)).toBe('usbank.next.review');
+      expect(nextStep(landing(role), own('approved', true), true)).toBe('usbank.next.fund');
+      expect(nextStep(landing(role), own('approved', true), false)).toBe('usbank.next.roster');
+    }
+    for (const k of ['start', 'ask_admin', 'pending', 'needs_info', 'rejected', 'review', 'fund', 'roster'] as const) {
+      expect(COPY.en[`usbank.next.${k}`], k).toMatch(/^Next: /);
+      expect(COPY.he[`usbank.next.${k}`], k).toMatch(/^השלב הבא: /);
+    }
   });
 
   it('only finance staff and admins see the screen, and only an admin starts the application, and not once the bank decided', () => {
@@ -108,6 +126,15 @@ describe('funding the master account (TST-INS-024, T-0651)', () => {
     expect(canFund(banking('pending', true))).toBe(false);
     expect(canFund(banking('not_linked'))).toBe(false);
     expect(canFund(banking('rejected', true))).toBe(false);
+  });
+
+  it('funding is offered only while the capabilities say institutions.deposits is on (T-2308)', async () => {
+    const says = (features: Record<string, unknown>) => async () => ({ features: features as Record<string, boolean> });
+    expect(await fundingOffered(says({ 'institutions.deposits': true }))).toBe(true);
+    expect(await fundingOffered(says({ 'institutions.deposits': false }))).toBe(false);
+    expect(await fundingOffered(says({ 'institutions.deposits': 'true' }))).toBe(false);
+    expect(await fundingOffered(says({ 'institutions.usBanking': true }))).toBe(false);
+    expect(await fundingOffered(async () => Promise.reject(new Error('down')))).toBe(false);
   });
 
   it('the requester cannot approve their own request; a second finance user or admin can; staff cannot', () => {
