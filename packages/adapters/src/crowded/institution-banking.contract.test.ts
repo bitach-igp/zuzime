@@ -9,6 +9,7 @@ import type { WireCents } from './book.ts';
 import { CrowdedClient, redact } from './client.ts';
 import { FAKE_ACH_FEE, FakeCrowded } from './fake-crowded.ts';
 import { CrowdedInstitutionBankingAdapter, InMemoryKeyLedger, type CrowdedInstitutionBankingOptions, type KeyLedger } from './institution-banking.ts';
+import { CrowdedPerDiemAccounts } from './per-diem-accounts.ts';
 import { InstitutionBankingError } from '@zuz/ports';
 
 const TOKEN = 'crowded_test_token_not_a_secret';
@@ -42,6 +43,17 @@ const common = {
   approve: async (p: CrowdedInstitutionBankingAdapter, ref: string) => fakeOf(p).decide(ref),
   fund: async (p: CrowdedInstitutionBankingAdapter, ref: string, minor: bigint) => fakeOf(p).fund(ref, minor),
   post: async (p: CrowdedInstitutionBankingAdapter, ref: string, count: number) => fakeOf(p).post(ref, count),
+  // The per-diem account is opened and paid by the per-diem binding itself, so its ref is the one that is stored (T-2320).
+  spread: async (p: CrowdedInstitutionBankingAdapter, ref: string) => {
+    const fake = fakeOf(p);
+    const perDiem = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch }), hmacKey: 'test-only-mac-key-not-a-secret-0123456789', ledger: new InMemoryKeyLedger() });
+    const opened = await perDiem.openAccount({ subjectId: 'enrol-1', homeRef: `h:${ref}`, owner: { firstName: 'Dovid', lastName: 'Levi', email: 's1@example.test', mobile: '+14155551001', dateOfBirth: '2004-04-17' } }, 'open-key-0001');
+    if (!('accountRef' in opened)) throw new Error('expected an account');
+    await perDiem.move({ fromRef: `h:${ref}`, toRef: opened.accountRef, amount: money(2_500n, 'USD'), memo: 'per diem' }, 'move-key-0001');
+    fake.purchase(Number(opened.accountRef.split(':')[2]), 700n);
+    fake.debitUnnamed(ref, 900n);
+    return { accountRef: opened.accountRef };
+  },
   pay: async (p: CrowdedInstitutionBankingAdapter, intentRef: string) => fakeOf(p).pay(intentRef),
   advanceAch: async (p: CrowdedInstitutionBankingAdapter, ref: string) => fakeOf(p).advanceAch(ref),
   signed: (p: CrowdedInstitutionBankingAdapter) => fakeOf(p).webhook([{ eventType: 'finance.application.approved', chapterId: 'ch000003' }]),
@@ -338,6 +350,28 @@ describe('transactions read a list row as the sandbox lists it (T-1672; keys obs
     for await (const t of adapter.transactions({ entityRef, from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') })) out.push(t);
     expect(out.map((t) => t.kind)).toEqual(['debit', 'credit', 'debit']);
     expect(out.map((t) => t.transactionRef)).toEqual([`${entityRef}:9001:3001`, `${entityRef}:9001:4001`, `${entityRef}:9002`]);
+  });
+
+  it('the account of a row is its own `accountId`; the home is the open checking account, not another product or a closed one, and none is home without it (T-2320)', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const cents: WireCents = 25;
+    const row = (id: string, over: Record<string, unknown>) => ({ id, type: 'purchaseTransaction', direction: 'Debit', amount: cents, title: 'Shop', summary: 'checking 3001', createdAt: '2026-11-03T09:00:00.000Z', transactionTags: [], ...over });
+    const rows = [row('9001', { accountId: '3001' }), row('9002', { accountId: 4001, cardId: '77' }), row('9003', { accountId: '2001' }), row('9004', {}), row('9005', { accountId: null })];
+    const read = async (checking: string) => {
+      const accounts = [{ id: '4001', product: 'perdiem', status: 'Open' }, { id: '2001', product: 'checking', status: 'Closed' }, { id: '3001', product: 'checking', status: checking }];
+      const adapter = restarted(h, (url) => {
+        const path = new URL(url).pathname;
+        const data = path.endsWith(`/chapters/${entityRef}/transactions`) ? rows : path.endsWith(`/chapters/${entityRef}/accounts`) ? accounts : undefined;
+        return data && json(200, { data, meta: { pagination: { total: data.length } } });
+      });
+      const out: unknown[] = [];
+      for await (const t of adapter.transactions({ entityRef, from: new Date('2026-01-01T00:00:00Z'), to: new Date('2027-01-01T00:00:00Z') })) out.push(t.account);
+      return out;
+    };
+    const as = (id: string, home: boolean) => ({ ref: `d:${entityRef}:${id}`, home });
+    expect(await read('Open')).toEqual([as('3001', true), as('4001', false), as('2001', false), undefined, undefined]);
+    expect(await read('Frozen')).toEqual([as('3001', false), as('4001', false), as('2001', false), undefined, undefined]);
   });
 });
 

@@ -53,8 +53,9 @@ import {
   type InstitutionBankingPort,
   type WebhookResult,
 } from '@zuz/ports';
+import { checkingAccountId } from './book.ts';
 import { CrowdedApiError, CrowdedTransportError, type CrowdedClient, type ListBound } from './client.ts';
-import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, rowText, splitName, str, toCents, uuidFromKey } from './map.ts';
+import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, perDiemRef, ref, rowText, splitName, str, toCents, uuidFromKey } from './map.ts';
 
 /** Remembers key -> result (with the body it was made for) so a retry answers the same object. */
 export interface KeyLedger {
@@ -597,6 +598,8 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
   async *transactions(input: { entityRef: string; from: Date; to: Date }): AsyncIterable<BankTransaction> {
     const [chapterId] = parseRef(input.entityRef, 1);
     const seen = new Set<string>();
+    // The home account, asked once and only when a row names an account; with no open checking account no row is the home's (T-2320).
+    let home: { id: string | undefined } | undefined;
     const rows = this.c.list(`/chapters/${chapterId}/transactions`, { 'filter[createdAt][min]': input.from.toISOString(), 'filter[createdAt][max]': input.to.toISOString() });
     for await (const t of this.guard(rows)) {
       if (!isRecord(t)) continue;
@@ -607,9 +610,10 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
       const key = `${id}\u0000${accountId ?? ''}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      if (accountId !== undefined) home ??= { id: await this.call(() => checkingAccountId(this.c, chapterId!)) };
       const kind = String(t['direction']).toLowerCase() === 'debit' ? 'debit' : 'credit';
       const amount = fromCents(t['amount']);
-      yield { transactionRef: accountId !== undefined && isRecord(t['counterparty']) ? ref(chapterId!, id, accountId) : ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: rowText(t).slice(0, 200) };
+      yield { transactionRef: accountId !== undefined && isRecord(t['counterparty']) ? ref(chapterId!, id, accountId) : ref(chapterId!, id), kind, amount: { ...amount, minor: amount.minor < 0n ? -amount.minor : amount.minor }, postedAt: date(t['createdAt']), description: rowText(t).slice(0, 200), ...(accountId !== undefined ? { account: { ref: perDiemRef('d', chapterId!, accountId), home: accountId === home?.id } } : {}) };
     }
   }
 

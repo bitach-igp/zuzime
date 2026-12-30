@@ -13,6 +13,14 @@ const common = {
   post: async (sim: InstitutionBankingSimulator, ref: string, count: number) => {
     for (let i = 0; i < count; i++) sim.post(ref, 'credit', money(100n + BigInt(i), 'USD'), `Deposit ${i}`);
   },
+  spread: async (sim: InstitutionBankingSimulator, ref: string) => {
+    const accountRef = 'mac_000001';
+    sim.post(ref, 'debit', money(2_500n, 'USD'), 'Per diem');
+    sim.post(ref, 'credit', money(2_500n, 'USD'), 'Per diem', accountRef);
+    sim.post(ref, 'debit', money(700n, 'USD'), 'Card purchase', accountRef);
+    sim.post(ref, 'debit', money(900n, 'USD'), 'Unattributed', null);
+    return { accountRef };
+  },
   pay: async (sim: InstitutionBankingSimulator, intentRef: string) => sim.pay(intentRef),
   advanceAch: async (sim: InstitutionBankingSimulator, ref: string) => void sim.settleAch(ref),
   signed: (sim: InstitutionBankingSimulator) => sim.webhook([{ type: 'application.updated', objectRef: 'ent_000001' }]),
@@ -41,6 +49,14 @@ describe('InstitutionBankingSimulator fixtures', () => {
     const { intentRef } = await sim.createPaymentPage({ collectionRef, funder: { name: 'A', email: 'a@example.com', mobile: '+12125550123' }, idempotencyKey: 'key-page-0001' });
     expect(sim.pay(intentRef).payment).toEqual(sim.pay(intentRef).payment);
     expect((await sim.account(entityRef)).balance).toEqual(money(9_007_199_254_785_993n, 'USD'));
+  });
+
+  it('a row on another account, or on none, leaves the home balance as it is (T-2320)', async () => {
+    const sim = new InstitutionBankingSimulator();
+    const entityRef = await opened(sim);
+    sim.post(entityRef, 'debit', money(700n, 'USD'), 'Card purchase', 'mac_000001');
+    sim.post(entityRef, 'credit', money(500n, 'USD'), 'Unattributed', null);
+    expect((await sim.account(entityRef)).balance).toEqual(money(0n, 'USD'));
   });
 
   it('the platform fixtures decide whether an institution gets its own account number; a unit has no units', async () => {
