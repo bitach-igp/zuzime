@@ -939,7 +939,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Second approval of a flag flip
-         * @description REQ-ADM-002. Must come from a different admin than the proposer. Staff token only.
+         * @description REQ-ADM-002. Must come from a different admin than the proposer. The checklist of a flip to on is read again here, as proposeFlagFlip says: a refusal is VALIDATION_FAILED with `missingGates`, and the request stays open. Staff token only.
          */
         readonly post: operations["approveFlagFlip"];
         readonly delete?: never;
@@ -979,7 +979,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Propose a flag flip; the proposer counts as the first approver
-         * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. Staff token only.
+         * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. In production a flip to on also needs a current sign-off of every gate of the flag (signFlagGate): without them it is VALIDATION_FAILED with `missingGates` (T-2295). In a local, test, preview or staging deployment the checklist is information only. A flip to off never needs it. Staff token only.
          */
         readonly post: operations["proposeFlagFlip"];
         readonly delete?: never;
@@ -8856,6 +8856,8 @@ export interface components {
                 };
                 readonly version: number;
             }[];
+            /** @description VALIDATION_FAILED on a flip of a flag to on: the ids of the gates of its checklist with no current sign-off, in the order of the checklist (REQ-ADM-002) */
+            readonly missingGates?: readonly string[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: what this run needs */
             readonly needed?: components["schemas"]["Money"];
             /** @description QUOTE_EXPIRED on createLoad: true when this server has spent or voided the quote, and nothing exists or will be made under this Idempotency-Key from it. Absent: not known */

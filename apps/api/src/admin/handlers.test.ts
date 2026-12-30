@@ -3,11 +3,13 @@
 // is readable and verifiable through the API. Member tokens are refused on every admin route.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
+import { gatesFor } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { loadRegistry, StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
+import { testPii } from '../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 
@@ -26,7 +28,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], appEnv: 'test', clock: () => NOW });
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -210,5 +212,59 @@ describe('the sign-offs of a flag\'s switch-on checklist (T-2294, TST-ADM-002)',
     expect((await signoffs(ada)).map((s) => s.gate)).toEqual(['security']);
     await flip(false);
     expect(await signoffs(ada)).toEqual([]);
+  });
+});
+
+describe('the switch-on checklist holds a flip through the API (T-2295, TST-ADM-002)', () => {
+  const [FLAG, MONEY] = ['notify.whatsapp', 'card.virtual'];
+  type Reply = { id: string; code: string; status: unknown; missingGates: string[] };
+  let seq = 0;
+  const keys = generateKeyPair('ES256');
+  /** An app over the same database, with the options given. */
+  async function appWith(o: Partial<Parameters<typeof createApp>[0]>) {
+    const pair = await keys;
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-3', alg: 'ES256', use: 'sig' };
+    const own = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW, pii: testPii, ...o });
+    return async (sub: string, url: string, body?: unknown) => {
+      const token = await staffFor(db, sub, ['admin'], { key: pair.privateKey, now: NOW, kid: 'admin-3' }).then((x) => x.token(NOW));
+      const r = await dispatch(own, { method: 'POST', url: `/v1/admin/${url}`, headers: await stepUpHeaders(own.services.identity, { authorization: `Bearer ${token}`, 'idempotency-key': `gate-hold-${++seq}` }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+      return { status: r.status, body: r.body as Reply };
+    };
+  }
+  const on = { to: true, reason: 'launch' };
+  const ids = (key: string) => gatesFor(key).map((g) => g.id);
+  /** Evaluation flags given to the app: its console routes then read and change the stored ones through a service of their own. */
+  const injected = () => ({ flags: new StaticFlags() });
+
+  it.each([['production', () => ({ appEnv: 'prod' as const })], ['an environment that is not stated', () => ({})], ['production with evaluation flags given', () => ({ appEnv: 'prod' as const, ...injected() })], ['one not stated with evaluation flags given', injected]] as const)('in %s a refusal is 422 and names the gates in `missingGates`, at the proposal and at the approval', async (_, options) => {
+    const held = await appWith(options());
+    const open = await appWith({ appEnv: 'test' });
+    for (const key of [FLAG, MONEY]) {
+      const proposed = await held('hold-ada', `flags/${key}/flips`, on);
+      expect([proposed.status, proposed.body.code, proposed.body.missingGates]).toEqual([422, 'VALIDATION_FAILED', ids(key)]);
+      const { id } = (await open('hold-ada', `flags/${key}/flips`, on)).body;
+      const approved = await held('hold-ben', `flag-flips/${id}/approve`);
+      expect([approved.status, approved.body.code, approved.body.missingGates]).toEqual([422, 'VALIDATION_FAILED', ids(key)]);
+    }
+    expect(ids(MONEY)).toEqual([...ids(FLAG), 'pentest', 'bankDisclosures']);
+  });
+
+  it('`test` is taken as stated, also with evaluation flags given: the proposal is made with nothing signed', async () => {
+    for (const o of [{}, injected()]) expect((await (await appWith({ appEnv: 'test', ...o }))('hold-ada', `flags/${FLAG}/flips`, on)).status).toBe(201);
+  });
+
+  it('in production two admins sign every gate and then switch the flag on', async () => {
+    const held = await appWith({ appEnv: 'prod' });
+    const key = 'compliance.riskTierChange';
+    const all = ids(key);
+    for (const [i, gate] of all.entries()) {
+      expect((await held('hold-ada', `flags/${key}/flips`, on)).body.missingGates).toEqual(all.slice(i));
+      expect((await held(i % 2 ? 'hold-ada' : 'hold-ben', `flags/${key}/gates`, { gate, outcome: 'met', note: 'CI run 4711' })).status).toBe(201);
+    }
+    const proposed = await held('hold-ada', `flags/${key}/flips`, on);
+    expect(proposed.status).toBe(201);
+    expect((await held('hold-ada', `flag-flips/${proposed.body.id}/approve`)).status).toBeGreaterThanOrEqual(400);
+    const done = await held('hold-ben', `flag-flips/${proposed.body.id}/approve`);
+    expect([done.status, done.body.status]).toEqual([200, 'approved']);
   });
 });

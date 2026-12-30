@@ -70,7 +70,7 @@ run('the sign-offs of a checklist on real Postgres (T-2294)', { timeout: 20_000 
           return fn(tx);
         }),
     };
-    return { flags: new FlagService(db, new ApprovalService(db), new AuditService(db)), entered, release };
+    return { flags: new FlagService(db, new ApprovalService(db), new AuditService(db), 'test'), entered, release };
   }
 
   /** A holds after `marker`; B is seen blocked by it in a statement containing `like`; then A goes on. */

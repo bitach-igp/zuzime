@@ -4,9 +4,10 @@
 // when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres (CI's `postgres` job).
 // T-2124: the same way, the loss of an approver's role against the last approval.
 // T-2178: the same way, a proposer's withdrawal against the second approval.
+// T-2295: the same way, the withdrawal of a gate's sign-off against the approval of the flip it was signed for.
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { gatesFor, Secret, uuidv7 } from '@zuz/domain';
 import { KybSimulator } from '@zuz/ports';
 import { approvalSubject as ruleSubject, parseRule, PriceRules } from '../addons/price-rules.ts';
 import { InstitutionAdmin, removeStaffRow } from '../admin/institutions.ts';
@@ -47,13 +48,14 @@ const FLAG = 'esim.holafly';
 
 const person = (role: string): Approver & { subject: string } => ({ partyId: uuidv7(NOW), role, subject: `auth0|t1894-${uuidv7(NOW)}` });
 
-function services(db: Database) {
+/** The checklist of a flip (T-2295) is information in `test`; the races about it state `prod`. */
+function services(db: Database, appEnv = 'test') {
   const approvals = new ApprovalService(db);
   const audit = new AuditService(db);
   const kyb = new InstitutionKyb(db, approvals, audit);
   return {
     approvals,
-    flags: new FlagService(db, approvals, audit),
+    flags: new FlagService(db, approvals, audit, appEnv),
     kyb,
     checks: new KybChecks({ db, kyb, flags: new StaticFlags(undefined, { [KYB_CHECKS_FLAG]: true }), port: () => new KybSimulator(), provider: () => 'simulator' }),
     rates: new RateService(db, approvals, audit),
@@ -83,7 +85,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
   const count = async (from: string, params: unknown[]): Promise<number> => (await owner.query<{ n: number }>(`select count(*)::int as n from ${from}`, params)).rows[0]!.n;
 
   /** The pool, each transaction tagged with the side's name; with a marker, it is held after that statement until released. */
-  function side(name: string, marker?: string) {
+  function side(name: string, marker?: string, appEnv?: string) {
     let enter!: () => void;
     let release!: () => void;
     const entered = new Promise<void>((r) => (enter = r));
@@ -106,14 +108,14 @@ run('T-1894 an approval and its effect on two real connections', () => {
           return fn(tx);
         }),
     };
-    return { s: services(db), entered, release };
+    return { s: services(db, appEnv), entered, release };
   }
 
   /** A holds after `marker`; B is seen blocked by it in a statement containing `like`; then A goes on. Both outcomes, settled. */
-  async function race<A, B>(marker: string, like: string, first: (s: Services) => Promise<A>, second: (s: Services) => Promise<B>): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
+  async function race<A, B>(marker: string, like: string, first: (s: Services) => Promise<A>, second: (s: Services) => Promise<B>, appEnv?: string): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
     const names = roundNames('t1894', 'a', 'b');
-    const a = side(names.a, marker);
-    const b = side(names.b);
+    const a = side(names.a, marker, appEnv);
+    const b = side(names.b, undefined, appEnv);
     const settle = <T,>(p: Promise<T>): Promise<PromiseSettledResult<T>> => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
     const pa = settle(first(a.s));
     let pb: Promise<PromiseSettledResult<B>> | undefined;
@@ -320,6 +322,37 @@ run('T-1894 an approval and its effect on two real connections', () => {
     const audit = await owner.query<{ from: string; to: string }>(`select payload->>'fromMinor' as "from", payload->>'toMinor' as "to" from audit.entry where action = 'institution.credit.set' and subject = $1 order by seq`, [inst]);
     expect(audit.rows).toEqual([{ from: '0', to: '500000' }, { from: '500000', to: '700000' }]);
   }, 20_000);
+
+  describe('a sign-off withdrawn while the flip it was signed for is approved, in production (T-2295)', () => {
+    const ready = async () => {
+      await resetFlag();
+      day += 30 * 86_400_000;
+      const signer = person('admin');
+      await owner.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'Ada', '\\x00', $2, 'active', 'founding', $3, $3)`, [signer.partyId, randomBytes(16), NOW]);
+      const gate = (id: string, outcome: string) => (s: Services) => s.flags.signGate(FLAG, { gate: id, outcome, note: 'CI run 4711' }, signer, `t2295-${uuidv7()}`, NOW);
+      for (const g of gatesFor(FLAG)) await gate(g.id, 'met')(services(app));
+      const request = (await services(app, 'prod').flags.propose(FLAG, true, person('admin'), 'T-2295', now())).id;
+      return { request, withdraw: gate('security', 'withdrawn'), approve: (s: Services) => s.flags.approve(request, person('admin'), now()) };
+    };
+
+    it('the withdrawal first: the approval waits for it, is refused with that gate, and the request stays open', async () => {
+      const { request, withdraw, approve } = await ready();
+      const [a, b] = await race<unknown, unknown>('insert into ops.flag_gate_signoff', FLAG_LOCK, withdraw, approve, 'prod');
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject({ status: 'rejected', reason: { code: 'VALIDATION_FAILED', extra: { missingGates: ['security'] } } });
+      expect(await flagRow()).toEqual([]);
+      expect(await requestStatus(request)).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+      expect(await flagAudits([request])).toBe(0);
+    }, 20_000);
+
+    it('the approval first: the withdrawal waits for it, the flag is on, and the withdrawal is of the next checklist', async () => {
+      const { request, withdraw, approve } = await ready();
+      const [a, b] = await race<unknown, unknown>(FLAG_LOCK, FLAG_LOCK, approve, withdraw, 'prod');
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await flagRow()).toEqual([{ value: true, approval_id: request }]);
+      expect((await services(app).flags.signoffs()).get(FLAG)?.map((s) => [s.gate, s.outcome])).toEqual([['security', 'withdrawn']]);
+    }, 20_000);
+  });
 
   describe('T-1990', () => {
     it.each(['at its registry default', 'changed before'] as const)('two requests for one flag at once, the flag %s: the second waits, finds the flag changed, and stays undecided', async (from) => {
