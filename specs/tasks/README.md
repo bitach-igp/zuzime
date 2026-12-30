@@ -1304,7 +1304,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1935](T-1935.md) | FIX | The code field has focus, keeps the order typed, and the sign-in steps start in their first field | — | phase 1 |
 | [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · CODED 2026-12-22 (#1334); the review is owed. |
 | [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
-| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · CODED 2026-12-30; the review is owed. Was: READY 2026-12-22 (build-ready). |
+| [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · CODED 2026-12-30 (#1737); the review is owed. Was: READY 2026-12-22 (build-ready). |
 | [T-1930](T-1930.md) | FIX | The phone build has a source of random ids, and the models beside the screens are not routes (reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1931](T-1931.md) | FIX | A link reaches the app through its allowlist, and a phone's language chooses the app's (after T-1930, T-1256; reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
 | [T-1936](T-1936.md) | FIX | "Your name" keeps the letter of the last name when it is saved again (after T-0532; reviewer) | REQ-PAY-008 | phase 1 · CODED 2026-12-23; not yet merged. |
@@ -1573,8 +1573,8 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2187](T-2187.md) | PLT | The API and the worker get the addresses their links open (infra; reviewer-money) | REQ-INS-002, REQ-AGT-001 | BUILT 2026-12-30 (#1718, plan read). |
 | [T-2273](T-2273.md) | ADM | The flag page's switch-on checklist is informational outside production (after T-1642; reviewer-money) | REQ-ADM-002 | phase 1 · CODED 2026-12-29 (PR #1717); the review is owed. |
 | [T-2274](T-2274.md) | ADM | The web site has its support address and its join link (after T-0048, T-1109) | — | phase 1 · CODED 2026-12-29; the review is owed. |
-| [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
-| [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
+| [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30 (#1737); the review is owed. |
+| [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30 (#1737); the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
 | [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
 | [T-2279](T-2279.md) | WAL | A per-diem is opened with its digital card, and the member's card read finds it (after T-1161, T-1162, T-1221; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (PR #1727); the review is owed. |
