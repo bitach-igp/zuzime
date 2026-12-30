@@ -1,4 +1,4 @@
-// TST-INS-031 (T-2077): the person submits their details once, and someone under 18 is refused. Driven through the app on a real schema
+// TST-INS-031 (T-2077): the person submits their details once, and someone under 14 is refused (T-2291). Driven through the app on a real schema
 // (PGlite); the phone is confirmed through the store, as T-2076's own tests hold the code step.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -179,27 +179,28 @@ describe('the page session (TST-INS-031)', () => {
   });
 });
 
-describe('18 on the day (TST-INS-031)', () => {
+describe('14 on the day (TST-INS-031)', () => {
   it.each([
-    ['the 18th birthday', '2008-12-28', '2026-12-28T00:00:00Z', true],
-    ['the day before it', '2008-12-29', '2026-12-28T23:59:59Z', false],
-    ['born on 29 February, on 28 February', '2008-02-29', '2026-02-28T12:00:00Z', false],
-    ['born on 29 February, on 1 March', '2008-02-29', '2026-03-01T00:00:00Z', true],
-    ['born on 28 February, on 29 February', '2010-02-28', '2028-02-29T12:00:00Z', true],
-    ['born on 1 March, on 29 February', '2010-03-01', '2028-02-29T12:00:00Z', false],
-  ])('%s', async (_, dateOfBirth, on, adult) => {
+    ['the 14th birthday', '2012-12-28', '2026-12-28T00:00:00Z', true],
+    ['the day before it', '2012-12-29', '2026-12-28T23:59:59Z', false],
+    ['born on 29 February, on 28 February', '2012-02-29', '2026-02-28T12:00:00Z', false],
+    ['born on 29 February, on 1 March', '2012-02-29', '2026-03-01T00:00:00Z', true],
+    ['born on 28 February, on 29 February', '2014-02-28', '2028-02-29T12:00:00Z', true],
+    ['born on 1 March, on 29 February', '2014-03-01', '2028-02-29T12:00:00Z', false],
+  ])('%s', async (_, dateOfBirth, on, taken) => {
     const at = new Date(on);
     const l = await confirmed(at);
     const r = await post({ token: l.token, session: l.session, ...DETAILS, dateOfBirth }, { at });
-    expect(r).toMatchObject(adult ? { status: 200 } : { status: 422, body: { code: 'VALIDATION_FAILED', field: 'dateOfBirth', reason: 'adult_required' } });
+    expect(r).toMatchObject(taken ? { status: 200 } : { status: 422, body: { code: 'VALIDATION_FAILED', field: 'dateOfBirth', reason: 'under_minimum_age' } });
+    expect(await row(l.id)).toMatchObject(taken ? { status: 'submitted' } : NO_DETAILS);
   });
 
   it('an under-age answer leaves no personal value but the phone and ends the session; the link lives, and needs a new code', async () => {
     const l = await confirmed();
-    const minor = { ...DETAILS, dateOfBirth: '2010-05-06' };
-    const r = await post({ token: l.token, session: l.session, ...minor });
-    expect(r).toMatchObject({ status: 422, body: { reason: 'adult_required' } });
-    for (const v of [...Object.values(minor), l.phone, l.token, l.session]) expect(JSON.stringify(r)).not.toContain(v);
+    const tooYoung = { ...DETAILS, dateOfBirth: '2013-05-06' };
+    const r = await post({ token: l.token, session: l.session, ...tooYoung });
+    expect(r).toMatchObject({ status: 422, body: { reason: 'under_minimum_age' } });
+    for (const v of [...Object.values(tooYoung), l.phone, l.token, l.session]) expect(JSON.stringify(r)).not.toContain(v);
     const stored = await row(l.id);
     expect(stored).toMatchObject(NO_DETAILS);
     expect(pii.open(stored['phone'] as Uint8Array, 'org.join_request.phone')).toBe(l.phone);
@@ -254,7 +255,7 @@ describe('the fields (TST-INS-031)', () => {
   it('a minor who also has a bad field is told of the field first, and keeps the session', async () => {
     const l = await confirmed();
     for (const bad of [{ category: 'prince' }, { noticeVersion: 'v0' }, { extra: 1 }]) {
-      const r = await post({ token: l.token, session: l.session, ...DETAILS, dateOfBirth: '2010-05-06', ...bad });
+      const r = await post({ token: l.token, session: l.session, ...DETAILS, dateOfBirth: '2013-05-06', ...bad });
       expect(r).toMatchObject({ status: 422, body: { field: Object.keys(bad)[0] } });
     }
     expect(await sessionLive(l)).toBe(true);

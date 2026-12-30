@@ -33,6 +33,10 @@ export const paymentConflictKey = (key: string): string => `allowance-payment:${
 /** The rail a run pays on, chosen once when it starts (T-1287, REQ-INS-029). */
 export type AllowanceRail = 'per_diem' | 'ledger';
 const PER_DIEM_FLAG = 'wallet.perDiem';
+/** Institution money on Zuz's ledger, allowances included. */
+export const INSTITUTIONS_MONEY_FLAG = 'institutions.money';
+/** Allowances on the per-diem rail alone, for an institution that is on it (T-2305, REQ-INS-029). */
+export const PER_DIEM_FUNDING_FLAG = 'institutions.perDiemFunding';
 export const RAIL_KIND = 'allowance_rail';
 export const STARTED_KIND = (runDate: string): string => `allowance_started:${runDate}`;
 /** The members a per-diem run started with (T-2304), a JSON list of party ids written once by its first start: every later attempt pays these. */
@@ -112,9 +116,42 @@ export const lockRun = async (tx: SqlClient, workflowId: string): Promise<void> 
  */
 export const lockSchedule = async (tx: SqlClient, scheduleId: string): Promise<boolean | undefined> =>
   (await tx.query<{ active: boolean }>('select active from org.allowance_schedule where id = $1 for no key update', [scheduleId])).rows[0]?.active;
-/** The same row, shared: `active` of the run's schedule, held to the end of `tx`, so a stop waits for what `tx` writes, or `tx` sees the stop. */
-const shareSchedule = async (tx: SqlClient, workflowId: string): Promise<boolean> =>
-  (await tx.query<{ active: boolean }>('select s.active from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1 for share of s', [workflowId])).rows[0]?.active === true;
+/**
+ * The same row, shared and held to the end of `tx`, so a stop or a start of another date waits for what `tx` writes, or `tx` sees it. Answers why a
+ * payment of the run may not start: its schedule is stopped, or (T-2321) it is a `once` one whose run on another date has paid or is in flight while
+ * this run has ended. A run that is `running` started first, so its payments go on.
+ */
+const paymentBarred = async (tx: SqlClient, workflowId: string): Promise<'schedule_stopped' | 'run_stopped' | undefined> => {
+  const s = (await tx.query<{ active: boolean; id: string; once: boolean; run_date: string }>(`select s.active, s.id, s.cadence = 'once' as once, r.run_date::text as run_date from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1 for share of s`, [workflowId])).rows[0];
+  if (!s?.active) return 'schedule_stopped';
+  if (!s.once) return undefined;
+  // Read after the row was granted, so what a start or an end that was first wrote is seen.
+  const own = (await tx.query<{ status: string }>('select status from org.allowance_run where workflow_id = $1', [workflowId])).rows[0];
+  return own?.status !== 'running' && (await ranOnAnotherDate(tx, s.id, s.run_date.slice(0, 10))) ? 'run_stopped' : undefined;
+};
+/**
+ * Whether a `once` schedule is held to another date than `runDate` (T-2321): a run of that date is in flight (`running`, a payment `pending`, or a
+ * per-diem leg that may still land) or has paid (a `paid` row, or a ledger payment whose journal is posted). A ledger payment with no journal has paid
+ * nothing, and `paymentBarred` keeps it so. Always false for another cadence. The start and the payment ask it holding the schedule's row.
+ */
+export async function ranOnAnotherDate(client: SqlClient, scheduleId: string, runDate: string): Promise<boolean> {
+  const runs = await client.query<{ workflow_id: string; busy: boolean }>(
+    `select r.workflow_id, r.status = 'running' or exists (select 1 from org.allowance_payment p where p.workflow_id = r.workflow_id and p.status in ('paid', 'pending')) as busy
+       from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id
+      where s.id = $1 and s.cadence = 'once' and r.run_date <> $2 and r.status <> 'preview'`,
+    [scheduleId, runDate],
+  );
+  if (runs.rows.length === 0 || runs.rows.some((x) => x.busy)) return runs.rows.length > 0;
+  // A payment whose row was not written. `ilike`: an older key may carry the schedule id in upper case.
+  const legs = await client.query(
+    `select 1 from ops.transfer t where t.kind = 'allowance' and t.idempotency_key ilike any($1::text[])
+        and ((t.note like $2 and t.state not in ('failed', 'cancelled')) or exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':settle')) limit 1`,
+    [runs.rows.map((x) => `${x.workflow_id}:%`), `${PER_DIEM_NOTE}%`],
+  );
+  return legs.rowCount > 0;
+}
+/** The refusal of a second date of a `once` schedule. Its date's own run, asked for again, answers as before. */
+export const alreadyRan = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This one-time schedule already has a run that paid or is under way', { reason: 'schedule_already_ran' });
 const journalOf = async (tx: SqlClient, transferKey: string): Promise<string | undefined> => (await tx.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${transferKey}:settle`])).rows[0]?.id;
 const anotherPayment = () => new DomainError('IDEMPOTENCY_CONFLICT', 'This transfer key or member belongs to another payment');
 
@@ -182,6 +219,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
   private readonly credit: InstitutionCredit;
   private readonly clock: () => Date;
   private readonly rails: AllowanceRailOptions | undefined;
+  /** Set by `forRun` alone. */
+  private readonly perDiemOnly: boolean = false;
   constructor(
     db: Database,
     ledger: PostgresLedger,
@@ -224,6 +263,11 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return payableMembers(this.db, institutionId, parties, await this.chooseRail(institutionId, this.db), this.rails?.provider);
   }
 
+  /** The rail the institution is on now; nothing is written. */
+  async currentRail(institutionId: string): Promise<AllowanceRail> {
+    return this.chooseRail(institutionId, this.db);
+  }
+
   /** The rail the institution is on now, and how many members each of these cohorts pays today on it, in order. */
   async payableCounts(institutionId: string, filters: readonly (readonly string[])[]): Promise<{ rail: AllowanceRail; counts: number[] }> {
     const rail = await this.chooseRail(institutionId, this.db);
@@ -234,12 +278,13 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
 
   /**
    * These activities for one schedule and date (T-2304): the members are listed on the run's own rail, and a per-diem run that started lists the
-   * members it started with, so nobody who becomes payable later joins it.
+   * members it started with, so nobody who becomes payable later joins it. `perDiemOnly` is a request let in by `institutions.perDiemFunding`
+   * alone (T-2305): its start is refused on the ledger rail, whatever the flags have become.
    */
-  forRun(scheduleId: string, runDate: string): PostgresAllowanceActivities {
+  forRun(scheduleId: string, runDate: string, perDiemOnly = false): PostgresAllowanceActivities {
     const listMembers = async (institutionId: string, filter: readonly string[]) =>
       this.runMembers(this.db, { scheduleId, runDate }, await this.railFor({ scheduleId, runDate }), institutionId, filter);
-    return Object.create(this, { listMembers: { value: listMembers } }) as PostgresAllowanceActivities;
+    return Object.create(this, { listMembers: { value: listMembers }, perDiemOnly: { value: perDiemOnly } }) as PostgresAllowanceActivities;
   }
 
   /**
@@ -325,8 +370,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
 
   /**
    * Starts the run: one transaction under the institution lock, then the run lock (always in that order). It chooses the rail once
-   * (a stored `allowance_rail` marker is never re-chosen; the marker is written before the checks and rolls back with them), refuses a non-USD schedule on the per-diem rail, checks the headroom on the
-   * ledger rail only, refuses a schedule stopped since the preview (T-1811), writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
+   * (a stored `allowance_rail` marker is never re-chosen; the marker is written before the checks and rolls back with them), refuses a non-USD schedule on the per-diem rail, refuses the ledger rail
+   * to a request or a moment with `institutions.perDiemFunding` alone (T-2305) and checks the headroom on it only, refuses a schedule stopped since the preview (T-1811) and a second date of a `once` one (T-2321), writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
    */
   async startRun(p: Preview): Promise<number> {
     const institutionId = await this.institutionOf(p.workflowId);
@@ -334,6 +379,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return this.credit.withLock(institutionId, async (tx) => {
       await lockRun(tx, p.workflowId);
       if (!(await lockSchedule(tx, p.scheduleId))) throw new DomainError('VALIDATION_FAILED', 'Schedule is not active');
+      // Under the schedule's row: of two dates that start at once the second reads the first one's `running`.
+      if (await ranOnAnotherDate(tx, p.scheduleId, p.runDate)) throw alreadyRan();
       const stored = await getMarker(tx, RAIL_KIND, p.scheduleId, railSeq(p.runDate));
       let rail: AllowanceRail = stored === 'per_diem' || stored === 'ledger' ? stored : await this.chooseRail(institutionId, tx);
       if (stored === undefined && !(await putMarker(tx, { kind: RAIL_KIND, subjectId: p.scheduleId, seq: railSeq(p.runDate), value: rail }))) {
@@ -349,6 +396,8 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
         if (c.rows[0]?.currency !== 'USD') throw new DomainError('VALIDATION_FAILED', 'per-diem allowances are in USD');
         await this.keepMembers(tx, institutionId, p);
       } else {
+        // The request may have come in for the per-diem rail and the account been unlinked since: the new flag alone never pays on the ledger (T-2305).
+        if (this.perDiemOnly || (await this.fundingAlone(tx))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
         await this.refuseVerified(tx, institutionId, p);
         // A rerun owes only the members it has not paid yet.
         await this.credit.requireHeadroom(institutionId, await owedByRun(tx, p), p.workflowId, tx);
@@ -371,6 +420,12 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     const named = p.members.map((m) => m.memberPartyId).sort();
     if (named.length !== now.length || named.some((x, i) => x !== now[i])) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The members of this run changed; try again');
     await putMarker(tx, { kind: MEMBERS_KIND(p.runDate), subjectId: p.scheduleId, value: JSON.stringify(now) });
+  }
+
+  /** Whether `institutions.perDiemFunding` is on and `institutions.money` off, as the start's transaction reads them (T-2305). */
+  private async fundingAlone(tx: SqlClient): Promise<boolean> {
+    const flags = this.rails?.flags;
+    return flags !== undefined && (await flags.isOn(PER_DIEM_FUNDING_FLAG, { db: tx })) && !(await flags.isOn(INSTITUTIONS_MONEY_FLAG, { db: tx }));
   }
 
   /** A list made for the per-diem rail is not paid on the ledger (T-2304): the rail turned between the preview and this start. */
@@ -519,7 +574,9 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
           if (taken.rowCount > 0) throw new AttemptSuperseded(attempt!);
           // A schedule stops only while none of its runs is `running`, so this ends an attempt that another attempt's end closed the run over
           // (T-1811). The share lock is held to the commit: the stop waits for this payment, or this payment sees the stop.
-          if (!(await shareSchedule(tx, wf))) throw new PaymentRejected('schedule_stopped');
+          // The same lock keeps a `once` schedule to one date: a start of another date waits for this payment, or this payment sees it (T-2321).
+          const barred = await paymentBarred(tx, wf);
+          if (barred) throw new PaymentRejected(barred);
           // The transfer's row is held to the commit, so an end of it waits and finds the journal. After the schedule's row, in the stop's order.
           const held = await tx.query<{ state: TransferState }>('select state from ops.transfer where id = $1 for share', [t.id]);
           if (TERMINAL_STATES.has(held.rows[0]!.state)) throw new PaymentRejected('run_stopped');
@@ -528,7 +585,7 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
         },
       )
       .catch(async (e: unknown) => {
-        if (e instanceof PaymentRejected) await this.failStopped(t.id, key, now);
+        if (e instanceof PaymentRejected) await this.failStopped(t.id, key, now, e.reason === 'run_stopped' ? RUN_STOPPED_END : STOPPED_END);
         if (e instanceof AttemptSuperseded) await this.endSuperseded(wf, t.id, key, e.attempt, now);
         throw e;
       });
@@ -536,10 +593,10 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return { status: 'paid' as const, journalId: j.id };
   }
 
-  /** A payment refused because its schedule is stopped ends its transfer `failed` (T-2112): under the row's lock, and only while no journal is posted for it. */
-  private async failStopped(id: string, key: string, now: Date): Promise<void> {
+  /** A payment refused because its schedule is stopped, or its run is over, ends its transfer `failed` (T-2112): under the row's lock, and only while no journal is posted for it. */
+  private async failStopped(id: string, key: string, now: Date, end: { failureCode: string; reason: string }): Promise<void> {
     await this.advance(id, 'fail', now, {
-      ...STOPPED_END,
+      ...end,
       guard: async (tx) => {
         if ((await journalOf(tx, key)) !== undefined) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This payment is already posted');
       },
@@ -578,19 +635,19 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
 
   /**
    * The transfers a per-diem payment of `wf` starts (T-2112): the insert holds the schedule's row `for share`, so it commits before a stop
-   * reads, or it follows the stop and is born `failed`, for which the bank is never called.
+   * or a start of another date reads, or it follows that and, when it may not start, is born `failed`, for which the bank is never called.
    */
   private startsFor(wf: string): TransferService {
     const create = (input: CreateTransferInput, now: Date): Promise<Transfer> => {
-      let active = false;
+      let barred: Awaited<ReturnType<typeof paymentBarred>>;
       return this.transfers.create(
         input,
         now,
         async (tx) => {
-          active = await shareSchedule(tx, wf);
+          barred = await paymentBarred(tx, wf);
         },
         async (tx, id) => {
-          if (!active) await new TransferService(inTx(tx)).apply(id, 'fail', now, STOPPED_END);
+          if (barred) await new TransferService(inTx(tx)).apply(id, 'fail', now, barred === 'run_stopped' ? RUN_STOPPED_END : STOPPED_END);
         },
       );
     };
@@ -625,7 +682,7 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
       if (o.status === 'settled') return { status: 'paid' };
       // This answer can leave the leg `created`: it ends here, so the payment row follows it and the run can end (T-2112).
       if (o.reason === MEMBER_CLOSED && o.transferId) await endUnsent(this.transfers, o.transferId, CLOSED_END, now);
-      if (o.status === 'rejected') throw new PaymentRejected(o.reason === SCHEDULE_STOPPED ? 'schedule_stopped' : (o.reason ?? 'rejected'));
+      if (o.status === 'rejected') throw new PaymentRejected(o.reason === SCHEDULE_STOPPED ? 'schedule_stopped' : o.reason === RUN_STOPPED ? 'run_stopped' : (o.reason ?? 'rejected'));
       return { status: 'pending' }; // pending, or stuck (a case is open and a person owns the leg)
     } catch (e) {
       if (!(e instanceof DomainError)) throw e;

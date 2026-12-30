@@ -2,7 +2,7 @@
 // approval, the flag is unchanged.
 import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { gatesFor, MONEY_FLAG as DOMAIN_MONEY_FLAG, uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
 import { createApp } from '../app.ts';
@@ -25,9 +25,22 @@ const now = new Date('2026-11-01T10:00:00Z');
 beforeAll(async () => {
   db = await createTestDatabase();
   audit = new AuditService(db);
-  flags = new FlagService(db, new ApprovalService(db), audit);
+  flags = new FlagService(db, new ApprovalService(db), audit, 'test');
 }, 60_000);
 afterAll(async () => db.close());
+
+/** An admin with a staff account, as a sign-off names its person. */
+async function staff(name: string) {
+  const id = uuidv7();
+  await db.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, $2, '\\x00', $3, 'active', 'founding', $4, $4)`, [id, name, Buffer.from(id), now]);
+  return { partyId: id, role: 'admin' };
+}
+let signed = 0;
+const sign = (key: string, gate: string, by: { partyId: string; role: string }, when: Date, outcome = 'met') => flags.signGate(key, { gate, outcome, note: 'CI run 4711' }, by, `key-gate-${++signed}`, when);
+const gateIds = (key: string) => gatesFor(key).map((g) => g.id);
+async function signAll(key: string, by: { partyId: string; role: string }, when: Date, but: readonly string[] = []): Promise<void> {
+  for (const gate of gateIds(key)) if (!but.includes(gate)) await sign(key, gate, by, when);
+}
 
 describe('FlagService (REQ-ADM-002)', () => {
   it('reads registry defaults and treats unknown flags as off', async () => {
@@ -98,7 +111,7 @@ describe('FlagService.approve decides only a flag flip (T-1502, TST-ADM-002 a)',
 
 describe('a flag on a simulator port (T-0043)', () => {
   it('cannot be turned on while the guard names a simulator, and can when it does not', async () => {
-    const guarded = new FlagService(db, new ApprovalService(db), audit, (key) => (key === 'fx.enabled' ? 'Flag fx.enabled cannot go on: port fx is still a simulator' : undefined));
+    const guarded = new FlagService(db, new ApprovalService(db), audit, 'test', (key) => (key === 'fx.enabled' ? 'Flag fx.enabled cannot go on: port fx is still a simulator' : undefined));
     await expect(guarded.propose('fx.enabled', true, admin1, 'go', now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     expect(await guarded.isOn('fx.enabled')).toBe(false);
     const req = await guarded.propose('p2p.enabled', true, admin1, 'go', now);
@@ -142,7 +155,7 @@ describe('the billing flags default off (T-0736)', () => {
   });
 
   it('turning a billing flag on while billing is on the simulator is refused in production, and the flag stays off', async () => {
-    const guarded = new FlagService(db, new ApprovalService(db), audit, (key) => {
+    const guarded = new FlagService(db, new ApprovalService(db), audit, 'test', (key) => {
       const hit = simulatorFlagViolations((port) => registry.bindingFor(port, 'IL')?.mode, (flag) => flag === key)[0];
       return hit ? `Flag ${key} cannot go on: port ${hit.port} is still a simulator` : undefined;
     });
@@ -192,6 +205,7 @@ describe('webhooks.outbound on the events port (T-1820)', () => {
     await expect(onSim.propose(FLAG, true, admin1, 'go', now)).rejects.toMatchObject(REFUSED);
     expect((await db.query(`select 1 from ops.approval_request where kind = 'flag_flip' and subject like 'webhooks.outbound:%'`)).rows).toHaveLength(0);
 
+    await signAll(FLAG, await staff('Ada'), now); // a production app holds the checklist (T-2295)
     const req = await onBound.propose(FLAG, true, admin1, 'go', now);
     expect(req.status).toBe('awaiting_second_approval');
     await expect(onSim.approve(req.id, admin2, now)).rejects.toMatchObject(REFUSED);
@@ -298,7 +312,7 @@ describe('a flag change is written whole (T-1990)', () => {
     });
 
     it('a simulator port at the approval refuses the switch-on, undecided, and never a switch-off', async () => {
-      const guarded = new FlagService(db, approvals(), audit, (key) => `Flag ${key} cannot go on: its port is still a simulator`);
+      const guarded = new FlagService(db, approvals(), audit, 'test', (key) => `Flag ${key} cannot go on: its port is still a simulator`);
       const on = await flags.propose('kyc.mdl', true, admin(), 'T-1990', T0);
       await expect(guarded.approve(on.id, admin(), T0)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
       expect(await state('kyc.mdl', on.id)).toEqual({ on: false, ...open });
@@ -320,7 +334,7 @@ describe('a flag change is written whole (T-1990)', () => {
     it('an approval that does not complete the request changes nothing; one that completes it from the proposal applies it', async () => {
       const key = 'funding.rtp';
       const service = approvals();
-      const own = new FlagService(db, service, audit);
+      const own = new FlagService(db, service, audit, 'test');
       const { id } = await service.request({ kind: 'flag_flip', subject: `${key}:true:default:2026-11-03`, scope: 'platform', requestedBy: admin(), payload: { key, from: false, to: true, reason: 'T-1990' } }, T0);
       expect((await own.approve(id, admin(), T0)).status).toBe('awaiting_second_approval');
       expect(await state(key, id)).toEqual({ on: false, ...open });
@@ -405,5 +419,167 @@ describe('a waiting flag change (T-2182, TST-ADM-002)', () => {
       for (const value of [true, false]) expect(await flags.pendingFlip(key, value, when)).toBeUndefined();
     }
     expect(await requestsFor(key)).toBe(3);
+  });
+});
+
+describe('the sign-offs of a switch-on checklist (T-2294, TST-ADM-002)', () => {
+  const at = new Date('2026-11-07T10:00:00Z');
+  const FLAG = 'monitoring.rules';
+  const MET = { gate: 'security', outcome: 'met', note: 'CI run 4711' };
+  const rows = async () => (await db.query('select * from ops.flag_gate_signoff where flag_key = $1', [FLAG])).rows.length;
+
+  it('reads the list of money flags from @zuz/domain', () => {
+    expect(MONEY_FLAG).toBe(DOMAIN_MONEY_FLAG);
+  });
+
+  it('is for admins, whoever calls the service', async () => {
+    const ada = await staff('Ada');
+    await expect(flags.signGate(FLAG, MET, { ...ada, role: 'finance' }, 'key-t2294-0', at)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await rows()).toBe(0);
+  });
+
+  it('a sign-off and its audit entry are one transaction: a failed write of either leaves neither, and the key is free again', async () => {
+    const ada = await staff('Ada');
+    const audited = async () => (await audit.list(FLAG)).length;
+    for (const table of ['ops.flag_gate_signoff', 'audit.entry']) {
+      await db.query(`create or replace function public.t2294_fail() returns trigger language plpgsql as $$ begin raise exception 't2294 injected'; end $$`);
+      await db.query(`create trigger t2294_fail before insert on ${table} for each row execute function public.t2294_fail()`);
+      try {
+        await expect(flags.signGate(FLAG, MET, ada, 'key-t2294-1', at)).rejects.toThrow(/t2294 injected/);
+      } finally {
+        await db.query(`drop trigger t2294_fail on ${table}`);
+      }
+      expect([await rows(), await audited()]).toEqual([0, 0]);
+    }
+    expect(await flags.signGate(FLAG, MET, ada, 'key-t2294-1', at)).toEqual({ ...MET, by: 'Ada', at: at.toISOString() });
+    expect([await rows(), await audited()]).toEqual([1, 1]);
+  });
+
+  it('the latest row is the one written last, also when a clock reads earlier', async () => {
+    const ada = await staff('Ada');
+    await flags.signGate(FLAG, MET, ada, 'key-t2294-2', at);
+    await flags.signGate(FLAG, { ...MET, outcome: 'withdrawn' }, ada, 'key-t2294-3', new Date(at.getTime() - 60_000));
+    expect((await flags.signoffs()).get(FLAG)).toEqual([{ ...MET, outcome: 'withdrawn', by: 'Ada', at: '2026-11-07T09:59:00.000Z' }]);
+  });
+});
+
+describe('the switch-on checklist holds a flip (T-2295, TST-ADM-002)', () => {
+  const T0 = new Date('2026-11-09T10:00:00Z');
+  const at = (hours: number): Date => new Date(T0.getTime() + hours * 3_600_000);
+  const service = (env: string | undefined) => new FlagService(db, new ApprovalService(db), audit, env);
+  const prod = () => service('prod');
+  const missing = (gates: readonly string[]) => ({ code: 'VALIDATION_FAILED', extra: { missingGates: gates } });
+  const requests = async (key: string) => (await db.query(`select 1 from ops.approval_request where kind = 'flag_flip' and subject like $1`, [`${key}:%`])).rows.length;
+  const written = async (key: string, id: string) => ({
+    on: await flags.isOn(key),
+    request: (await new ApprovalService(db).get(id))!.status,
+    decisions: (await db.query('select 1 from ops.approval_decision where request_id = $1', [id])).rows.length,
+    flips: (await db.query(`select 1 from audit.entry where action = 'flag.flip' and payload->>'approvalId' = $1`, [id])).rows.length,
+  });
+  const OPEN = { on: false, request: 'awaiting_second_approval', decisions: 1, flips: 0 };
+  const DONE = { on: true, request: 'approved', decisions: 2, flips: 1 };
+
+  // A flag for each environment: none has a sign-off.
+  it.each([['local', 'institutions.deposits'], ['test', 'institutions.bankFeed'], ['preview', 'institutions.selfServe'], ['staging', 'mcp.write.enabled']] as const)('is information alone in %s: two admins switch a flag on with nothing signed', async (env, key) => {
+    const own = service(env);
+    const req = await own.propose(key, true, admin1, 'T-2295', T0);
+    await own.approve(req.id, admin2, T0);
+    expect(await written(key, req.id)).toEqual(DONE);
+  });
+
+  it.each(['prod', 'production', 'development', 'Staging', 'staging ', 'elsewhere', '', undefined])('holds where the environment reads %j: with nothing signed the proposal and the second approval are refused, each naming every gate', async (env) => {
+    const key = 'phase1.requestLink';
+    const own = service(env);
+    const before = await requests(key);
+    await expect(own.propose(key, true, admin1, 'T-2295', T0)).rejects.toMatchObject(missing(gateIds(key)));
+    expect(await requests(key)).toBe(before);
+    // A request made where the checklist is information.
+    const req = await flags.propose(key, true, admin1, 'T-2295', T0);
+    await expect(own.approve(req.id, admin2, T0)).rejects.toMatchObject(missing(gateIds(key)));
+    expect(await written(key, req.id)).toEqual(OPEN);
+  });
+
+  it('names the gates that are left, in the order of the checklist, and opens at the last one; the two who flip may be the two who signed', async () => {
+    const key = 'phase1.recipientInvite';
+    const [ada, ben] = [await staff('Ada'), await staff('Ben')];
+    const all = gateIds(key);
+    await signAll('phase1.recipientContext', ada, T0); // another flag's sign-offs are not this one's
+    for (const [i, gate] of all.entries()) {
+      await expect(prod().propose(key, true, ada, 'T-2295', T0)).rejects.toMatchObject(missing(all.slice(i)));
+      await sign(key, gate, i % 2 ? ada : ben, T0);
+    }
+    const req = await prod().propose(key, true, ada, 'T-2295', T0);
+    expect(await written(key, req.id)).toEqual(OPEN);
+    await expect(prod().approve(req.id, ada, T0)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(prod().approve(req.id, { ...ben, role: 'finance' }, T0)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await written(key, req.id)).toEqual(OPEN);
+    await prod().approve(req.id, ben, T0);
+    expect(await written(key, req.id)).toEqual(DONE);
+  });
+
+  it('a money flag asks for its two extra gates', async () => {
+    const key = 'wallet.funderLink';
+    const ada = await staff('Ada');
+    await signAll(key, ada, T0, ['pentest', 'bankDisclosures']);
+    await expect(prod().propose(key, true, admin1, 'T-2295', T0)).rejects.toMatchObject(missing(['pentest', 'bankDisclosures']));
+    await sign(key, 'pentest', ada, T0);
+    await expect(prod().propose(key, true, admin1, 'T-2295', T0)).rejects.toMatchObject(missing(['bankDisclosures']));
+    await sign(key, 'bankDisclosures', ada, T0);
+    expect(await prod().propose(key, true, admin1, 'T-2295', T0)).toMatchObject({ status: 'awaiting_second_approval' });
+  });
+
+  it('`not_applicable` counts for the gates that take it, and for no other, also when such a row is stored', async () => {
+    const key = 'phase1.phoneOptOut';
+    const ada = await staff('Ada');
+    const may = ['analytics', 'staff7', 'pilot14'];
+    for (const gate of may) await sign(key, gate, ada, T0, 'not_applicable');
+    await signAll(key, ada, T0, [...may, 'runbook']);
+    // Written past the service, which refuses it.
+    const entry = await audit.record({ actorId: ada.partyId, actorRole: 'admin', action: 'flag.gate', subject: key, reason: 'T-2295' }, T0);
+    await db.query(`insert into ops.flag_gate_signoff (id, flag_key, gate_id, outcome, note, signed_by, signed_at, audit_id) values ($1, $2, 'runbook', 'not_applicable', 'x', $3, $4, $5)`, [uuidv7(), key, ada.partyId, T0, entry.id]);
+    await expect(prod().propose(key, true, admin1, 'T-2295', T0)).rejects.toMatchObject(missing(['runbook']));
+    await sign(key, 'runbook', ada, T0);
+    expect(await prod().propose(key, true, admin1, 'T-2295', T0)).toMatchObject({ status: 'awaiting_second_approval' });
+  });
+
+  it('a sign-off withdrawn before the second approval stops the flip and leaves the request open; signed again, the same request applies', async () => {
+    const key = 'phase1.accountErasure';
+    const ada = await staff('Ada');
+    await signAll(key, ada, T0);
+    const req = await prod().propose(key, true, admin1, 'T-2295', T0);
+    await sign(key, 'security', ada, at(1), 'withdrawn');
+    await expect(prod().approve(req.id, admin2, at(2))).rejects.toMatchObject(missing(['security']));
+    expect(await written(key, req.id)).toEqual(OPEN);
+    // A repeat of the proposal asks again too, though its request is waiting.
+    await expect(prod().propose(key, true, admin1, 'T-2295', at(2))).rejects.toMatchObject(missing(['security']));
+    await sign(key, 'security', ada, at(3));
+    await prod().approve(req.id, admin2, at(4));
+    expect(await written(key, req.id)).toEqual(DONE);
+  });
+
+  it('a flip to off asks for nothing, and the next switch-on needs a checklist of its own', async () => {
+    const key = 'phase1.qualification';
+    const ada = await staff('Ada');
+    await signAll(key, ada, T0);
+    const on = await prod().propose(key, true, admin1, 'T-2295', T0);
+    await prod().approve(on.id, admin2, T0);
+    // Nothing is signed since the flag went on.
+    for (const env of ['prod', undefined]) {
+      const off = await service(env).propose(key, false, admin1, 'stop', at(1));
+      expect(off.status).toBe('awaiting_second_approval');
+      if (env === undefined) await service(env).approve(off.id, admin2, at(1));
+    }
+    expect(await flags.isOn(key)).toBe(false);
+    await expect(prod().propose(key, true, admin1, 'again', at(2))).rejects.toMatchObject(missing(gateIds(key)));
+  });
+
+  it('a signed checklist does not lift the simulator check', async () => {
+    const key = 'phase1.qualificationEvidence';
+    await signAll(key, await staff('Ada'), T0);
+    const guarded = new FlagService(db, new ApprovalService(db), audit, 'prod', () => 'its port is still a simulator');
+    await expect(guarded.propose(key, true, admin1, 'T-2295', T0)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'its port is still a simulator' });
+    const req = await prod().propose(key, true, admin1, 'T-2295', T0);
+    await expect(guarded.approve(req.id, admin2, T0)).rejects.toMatchObject({ message: 'its port is still a simulator' });
+    expect(await written(key, req.id)).toEqual(OPEN);
   });
 });

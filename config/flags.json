@@ -168,6 +168,13 @@
     "turnOnTrigger": "wallet.enabled + institution agreement"
   },
   {
+    "key": "institutions.perDiemFunding",
+    "defaultProd": false,
+    "owner": "Zvi",
+    "gates": "An institution funds its own beneficiaries' per-diem accounts from its own US account (allowances on the per-diem rail only)",
+    "turnOnTrigger": "institutions.usBanking and wallet.perDiem are on; T-2304, T-2320 and T-2305 are merged and deployed; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
+  },
+  {
     "key": "institutions.selfServe",
     "defaultProd": false,
     "owner": "Ezra",

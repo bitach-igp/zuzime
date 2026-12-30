@@ -1,10 +1,11 @@
 // Seeded in-memory AdminData for local, preview and tests. Names and numbers are invented.
 import { createHash } from 'node:crypto';
-import { money } from '@zuz/domain';
+import { gateSigned, money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
+import { GATE_KEY_USED_COPY, missingGateWords } from '../providers/flag-errors.ts';
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type GateSignoff, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -90,7 +91,7 @@ const seedBindings = (): ProviderBinding[] =>
     }),
   );
 
-const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [] }));
+const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [], signoffs: [] }));
 
 /** `checklistEnforced: false` (T-2273): a flip to on does not wait on the release gates. `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
 export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[]; checklistEnforced?: boolean } = {}): AdminData {
@@ -109,6 +110,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     if (!f) throw new AdminDataError('NOT_FOUND', `Unknown flag ${key}`);
     return f;
   };
+  const signedByKey = new Map<string, { asked: string; row: GateSignoff }>();
   // One seeded yeshiva (T-0615); its deposits follow the API's two-person rule so the screens behave alike.
   const priceRules: PriceRuleRow[] = [];
   // A13 (T-0933): one plan already offered, so the screen has something to supersede. Placeholder price (decision 5).
@@ -375,12 +377,27 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       log(by, ticked ? 'gate.ticked' : 'gate.unticked', key, now, gateId);
       return structuredClone(f);
     },
+    async signFlagGate(key, input, idempotencyKey, by, now) {
+      const f = flag(key);
+      if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only admins sign off a gate');
+      if (!gatesFor(key).some((g) => g.id === input.gate) || (input.outcome !== 'withdrawn' && !gateSigned(input.gate, input.outcome))) throw new AdminDataError('INVALID', 'That outcome is not one of this gate');
+      const asked = JSON.stringify([key, input.gate, input.outcome, input.note, by.subject]);
+      const first = signedByKey.get(idempotencyKey);
+      if (first && first.asked !== asked) throw new AdminDataError('CONFLICT', GATE_KEY_USED_COPY);
+      if (first) return structuredClone(first.row);
+      const row: GateSignoff = { gate: input.gate, outcome: input.outcome, note: input.note, by: by.subject, at: now.toISOString() };
+      signedByKey.set(idempotencyKey, { asked, row });
+      f.signoffs = [...f.signoffs.filter((s) => s.gate !== row.gate), row];
+      f.gatesTicked = [...f.gatesTicked.filter((g) => g !== row.gate), ...(gateSigned(row.gate, row.outcome) ? [row.gate] : [])];
+      log(by, 'flag.gate', key, now, row.note);
+      return structuredClone(row);
+    },
     async proposeFlip(key, to, by, now) {
       const f = flag(key);
       if (f.pendingFlip) throw new AdminDataError('CONFLICT', 'A flip is already pending');
       if (to) {
         const v = evaluateFlip(key, f.gatesTicked, [], true, seed.checklistEnforced);
-        if (!v.gatesComplete) throw new AdminDataError('GATES_INCOMPLETE', `Release gates not ticked: ${v.missing.join(', ')}`);
+        if (!v.gatesComplete) throw new AdminDataError('GATES_INCOMPLETE', missingGateWords(key, v.missing));
       }
       f.pendingFlip = { requestId: `flip-${key}-${now.getTime()}`, to, requestedBy: by.subject, approvals: [by.subject], requestedAt: now.toISOString() };
       log(by, 'flag.flip.proposed', key, now, String(to));
@@ -393,14 +410,14 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (p.approvals.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'The second approval must come from a different admin');
       p.approvals.push(by.subject);
       const v = evaluateFlip(key, f.gatesTicked, p.approvals, true, seed.checklistEnforced);
-      if (p.to && !v.ready) throw new AdminDataError('GATES_INCOMPLETE', `Release gates not ticked: ${v.missing.join(', ')}`);
-      Object.assign(f, { on: p.to, pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: `${p.requestedBy}+${by.subject}` });
+      if (p.to && !v.ready) throw new AdminDataError('GATES_INCOMPLETE', missingGateWords(key, v.missing));
+      Object.assign(f, { on: p.to, signoffs: [], gatesTicked: p.to ? gatesFor(key).map((g) => g.id) : [], pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: `${p.requestedBy}+${by.subject}` });
       log(by, 'flag.flip.applied', key, now, String(p.to));
       return structuredClone(f);
     },
     async killSwitch(key, by, now) {
       const f = flag(key);
-      Object.assign(f, { on: false, pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: by.subject });
+      Object.assign(f, { on: false, signoffs: [], gatesTicked: [], pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: by.subject });
       log(by, 'flag.kill_switch', key, now);
       return structuredClone(f);
     },

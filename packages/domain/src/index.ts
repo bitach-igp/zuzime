@@ -7,3 +7,4 @@ export * from './ids.ts';
 export * from './log.ts';
 export * from './metrics.ts';
 export * from './public-address.ts';
+export * from './release-gates.ts';

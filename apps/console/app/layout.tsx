@@ -6,6 +6,7 @@ import '@zuz/tokens/css';
 import './styles.css';
 import { getConfig } from '../src/config.ts';
 import { dirOf, localeFrom, t } from '../src/i18n.ts';
+import { navLinks } from '../src/dashboard.ts';
 import { showsDeposits } from '../src/deposits.ts';
 import { showsUsBanking } from '../src/us-banking.ts';
 import { showsAccount } from '../src/statement.ts';
@@ -25,10 +26,13 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const locale = localeFrom(h.get('accept-language'));
   const landing = decodeLanding(h.get(LANDING_HEADER));
   const signedIn = landing.kind === 'dashboard';
+  // Allowances, cohorts, collections and payouts show only while something behind them is on (T-2305). Read beside the appearance; it never rejects.
+  const linksRead = navLinks();
   // The member's appearance, read on the server for this request (T-1022): the proxy's resolved access token is used for the one call and
   // never rendered. Signed out (no token) makes no call; a failure or a slow API renders system (no attribute).
   const access = h.get(ACCESS_HEADER) ?? undefined;
   const theme = await resolveTheme(async (signal) => (access ? memberApi(cfg.CONSOLE_API_URL, access).preferences(signal) : undefined), access !== undefined);
+  const links = await linksRead;
   return (
     <html lang={locale} dir={dirOf(locale)} {...htmlThemeAttr(theme)}>
       <body>
@@ -39,10 +43,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           <nav aria-label={t('nav.label', locale)}>
             <a href="/">{t('nav.home', locale)}</a>
             <a href="/roster">{t('nav.roster', locale)}</a>
-            <a href="/cohorts">{t('nav.cohorts', locale)}</a>
-            <a href="/allowances">{t('nav.allowances', locale)}</a>
-            <a href="/collections">{t('nav.collections', locale)}</a>
-            <a href="/payouts">{t('nav.payouts', locale)}</a>
+            {links.map((x) => (
+              <a key={x.href} href={x.href}>{t(x.label, locale)}</a>
+            ))}
             {showsDeposits(landing) ? <a href="/deposits">{t('nav.deposits', locale)}</a> : null}
             {showsUsBanking(landing) ? <a href="/us-banking">{t('nav.usbank', locale)}</a> : null}
             <a href="/webhooks">{t('nav.webhooks', locale)}</a>

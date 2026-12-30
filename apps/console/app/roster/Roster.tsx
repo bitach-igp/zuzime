@@ -4,7 +4,8 @@
 import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
-import { attemptFor, balanceText, cardKey, cardTone, errorKey, placedText, statusTone, toggle, type Attempt, type RosterMember } from '../../src/roster.ts';
+import { cardPill } from '../../src/per-diem.ts';
+import { attemptFor, balanceText, errorKey, placedText, statusTone, toggle, type Attempt, type RosterMember } from '../../src/roster.ts';
 import { placeInCohort } from './actions.ts';
 
 const STORE = 'zuz-roster-selection';
@@ -80,7 +81,7 @@ export function RosterTable({ locale, rows, cohorts }: { locale: Locale; rows: r
               <td><a href={`/roster/${m.id}`}>{m.name}</a></td>
               <td><span className={`pill ${statusTone(m.status)}`}>{t(`roster.status.${m.status}`, locale)}</span></td>
               <td>{m.cohort?.name ?? ''}</td>
-              <td><span className={`pill ${cardTone(m.card)}`}>{t(cardKey(m), locale)}</span></td>
+              <td><span className={`pill ${cardPill(m).tone}`}>{t(cardPill(m).key, locale)}</span></td>
               <td className="num" dir="ltr">{balanceText(m, locale)}</td>
               <td>{m.planCode ?? ''}</td>
             </tr>

@@ -4,6 +4,7 @@
 // connection and cannot overlap them. The same with none parked.
 // T-2112 (REQ-INS-029): the stop beside the start of a per-diem payment, and two writers of one run row and of one payment row.
 // T-2118 (REQ-INS-029): the resume pass ending a `created` leg beside the submit of that leg.
+// T-2321 (REQ-INS-003): the starts of one `once` schedule on two dates, and a start beside a payment of an ended run on another date.
 // T-2176 (REQ-INS-003): the worker taking a stopped ledger run beside the stop, a payment and a new start of that run. Its clock is years before every
 // other file's, so its passes read only the rows of this block.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the code under test) both name a migrated
@@ -33,13 +34,15 @@ import { InstitutionKyb } from '../kyb.ts';
 import { ALLOWANCE_ATTEMPT_STALE_MS, PostgresAllowanceActivities } from './activities.ts';
 import { sweepOrphanLedgerLegs } from './orphan-legs.ts';
 import { closeStoppedLedgerRuns, resumePendingAllowances } from './resume.ts';
-import { AttemptSuperseded, preview, transferKey, type Preview } from './workflow.ts';
+import { AttemptSuperseded, preview, transferKey, workflowId, type Preview } from './workflow.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
 const run = ownerUrl && appUrl ? describe : describe.skip;
 const NOW = new Date('2026-12-10T09:00:00Z');
 const DATE = '2026-12-10';
+const OTHER_DATE = '2026-12-11';
+const ALREADY_RAN = 'This one-time schedule already has a run that paid or is under way';
 const AMOUNT = money(20_000n, 'ILS');
 
 /** The three places that take the schedule's row: the start and the stop to write by, a payment to share. */
@@ -114,7 +117,7 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
   };
 
   /** An institution holding enough, a schedule of one student and its run as previewed. */
-  async function seeded() {
+  async function seeded(cadence: 'weekly' | 'once' = 'weekly') {
     const s = servicesOn(owner);
     const [institutionId, finance, student, scheduleId] = [uuidv7(), uuidv7(), uuidv7(), uuidv7()];
     await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
@@ -122,7 +125,7 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, institutionId]);
     await s.accounts.provisionMember(student);
     await owner.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Student', $3, 'active')`, [uuidv7(), institutionId, student]);
-    await owner.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', $3, 'ILS', 'weekly', '[]', $4)`, [scheduleId, institutionId, AMOUNT.minor.toString(), finance]);
+    await owner.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', $3, 'ILS', $5, '[]', $4)`, [scheduleId, institutionId, AMOUNT.minor.toString(), finance, cadence]);
     await s.ledger.post({ idempotencyKey: `t1811-fund-${institutionId}`, kind: 'deposit', postings: [{ accountId: await s.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 100_000n }, { accountId: await s.accounts.institutionAccount(institutionId, 'ILS'), currency: 'ILS', amountMinor: -100_000n }] });
     const p: Preview = await preview(s.activities, scheduleId, DATE);
     const key = transferKey(p.workflowId, student);
@@ -141,7 +144,11 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
       await s.activities.startRun(p);
       await s.activities.recordRun(p, 'failed', { failures: 1 });
     };
-    return { stop, start, pay, state, closedOver, institutionId, scheduleId, student, key, p, activities: (db: Database) => servicesOn(db).activities };
+    /** The start of the schedule on another date; `ALREADY_RAN` when the schedule is held to the first one. */
+    const other: Preview = { ...p, workflowId: workflowId(scheduleId, OTHER_DATE), runDate: OTHER_DATE };
+    if (cadence === 'once') await s.activities.recordRun(other, 'preview');
+    const startOther = (db: Database) => servicesOn(db).activities.startRun(other).then((n) => `started ${n}`, refusal);
+    return { startOther, stop, start, pay, state, closedOver, institutionId, scheduleId, student, key, p, activities: (db: Database) => servicesOn(db).activities };
   }
 
   const refusal = (e: unknown): string => (e as { reason?: string }).reason ?? (e as Error).message;
@@ -156,7 +163,7 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
   };
 
   /** A per-diem run of one student with an account and a funded home, closed with the student still to pay. */
-  async function perDiem() {
+  async function perDiem(cadence: 'weekly' | 'once' = 'weekly') {
     const s = servicesOn(owner);
     const [institutionId, finance, student, enrolment, scheduleId] = [uuidv7(), uuidv7(), uuidv7(), uuidv7(), uuidv7()];
     const home = `h:t2112-${scheduleId}`;
@@ -164,7 +171,7 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
     await decideKyb(owner, institutionId);
     await owner.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Student', $3, 'active')`, [enrolment, institutionId, student]);
-    await owner.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Per diem', $3, 'USD', 'weekly', '[]', $4)`, [scheduleId, institutionId, usd.minor.toString(), finance]);
+    await owner.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Per diem', $3, 'USD', $5, '[]', $4)`, [scheduleId, institutionId, usd.minor.toString(), finance, cadence]);
     bank.fundHome(home, money(10_000n, 'USD'));
     const opened = await bank.openAccount({ subjectId: enrolment, homeRef: home, owner: { firstName: 'Test', lastName: 'Owner', email: 'owner@example.test', mobile: '+14155550123' } }, `open-${enrolment}`);
     if (!('accountRef' in opened)) throw new Error('no account');
@@ -197,7 +204,10 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
       const deps = { db, flags, transfers: new TransferService(db), port: bank, provider: 'simulator', homeOf: async () => homeNow, payments: on(db, homeNow) };
       return resumePendingAllowances(deps, NOW, 1).then((r) => `paid ${r.paid} failed ${r.failed}`, refusal);
     };
-    return { stop: stopper(institutionId, finance, scheduleId), pay, key, held, createdLeg, waiting, resumeMoved };
+    /** The start of the schedule on another date; `ALREADY_RAN` when the schedule is held to the first one. */
+    const other = await preview(s.activities, scheduleId, OTHER_DATE);
+    const startOther = (db: Database) => on(db).startRun(other).then((n) => `started ${n}`, refusal);
+    return { startOther, stop: stopper(institutionId, finance, scheduleId), pay, key, held, createdLeg, waiting, resumeMoved };
   }
 
   /** `first` is parked with the row until `second` waits for it; both answers. */
@@ -252,6 +262,46 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     const x = await seeded();
     expect(await inTurn(x.stop, ROW_LOCK, x.stop, WAITS_TO_WRITE)).toEqual(['stopped', 'stopped']);
     expect(await x.state()).toMatchObject({ active: false, audits: 1 });
+  });
+
+  it('two dates of a `once` schedule: the start that has the row makes the other wait, and the other is refused, whichever is first', async () => {
+    for (const first of ['start', 'startOther'] as const) {
+      const x = await seeded('once');
+      // The institution's lock is taken before the row, so the second waits there; without the first one's commit it reads nothing.
+      expect(await inTurn(x[first], ROW_LOCK, x[first === 'start' ? 'startOther' : 'start'], '%pg_advisory_xact_lock%')).toEqual(['started 0', ALREADY_RAN]);
+      expect((await owner.query(`select 1 from org.allowance_run where schedule_id = $1 and status = 'running'`, [x.scheduleId])).rowCount).toBe(1);
+    }
+  });
+
+  it('two dates of a `once` schedule at once, none parked: exactly one starts, every time', async () => {
+    for (let i = 0; i < 12; i += 1) {
+      const x = await seeded('once');
+      const both = i % 2 === 0 ? [x.start, x.startOther] : [x.startOther, x.start];
+      expect((await Promise.all(both.map((f, n) => f(side(appDb, `t2321-any-${n}`))))).sort()).toEqual([ALREADY_RAN, 'started 0'].sort());
+    }
+  });
+
+  it('a payment of an ended run that has the row makes the start of another date wait: it is posted, and that start is refused', async () => {
+    const x = await seeded('once');
+    await x.closedOver();
+    expect(await inTurn(x.pay, ROW_SHARE, x.startOther, WAITS_TO_WRITE)).toEqual(['paid', ALREADY_RAN]);
+    expect(await x.state()).toMatchObject({ journals: 1, transfer: 'settled' });
+  });
+
+  it('a start of another date that has the row makes a payment of an ended run wait: it is refused and nothing is posted', async () => {
+    const x = await seeded('once');
+    await x.closedOver();
+    expect(await inTurn(x.startOther, ROW_LOCK, x.pay, WAITS_TO_SHARE)).toEqual(['started 0', 'run_stopped']);
+    expect(await x.state()).toMatchObject({ journals: 0, transfer: 'failed' });
+  });
+
+  it('the same two on the per-diem rail: the payment is at the bank or never asked for, and one of the two pays', async () => {
+    const x = await perDiem('once');
+    expect(await inTurn(x.pay, ROW_SHARE, x.startOther, WAITS_TO_WRITE)).toEqual(['paid', ALREADY_RAN]);
+    expect(await x.held()).toBe(2_500n);
+    const y = await perDiem('once');
+    expect(await inTurn(y.startOther, ROW_LOCK, y.pay, WAITS_TO_SHARE)).toEqual(['started 0', 'run_stopped']);
+    expect([await transferOf(y.key), await y.held()]).toEqual(['failed', 0n]);
   });
 
   it('a stop and a start at once, none parked: exactly one succeeds, every time', async () => {

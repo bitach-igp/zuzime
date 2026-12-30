@@ -2,7 +2,9 @@
 // preview a schedule's run for a date, or run it. The run is the allowance workflow (one per schedule and
 // date, workflow id allowance:{schedule}:{date}); over ₪5,000 it waits until a second finance member asks
 // for the same run. Every payment is an allowance transfer, so the monitoring job and the member's history
-// see it, and a rerun pays nobody twice. Institution money is behind `institutions.money`. A run, and its
+// see it, and a rerun pays nobody twice. A `once` schedule pays on one date: while a run of it has paid or is in flight, another date is refused,
+// its preview too (T-2321). Every operation here is behind `institutions.money`, or, for an institution on the per-diem
+// rail, `institutions.perDiemFunding` (T-2305), under which no run starts on the ledger. A run, and its
 // preview, the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS (T-0616).
 // GET /institutions/{id}/allowance-schedules and /allowance-runs (T-0609) are what I07 reads: the active
 // schedules with their cohort and next date, and the run history with who asked and who approved, by
@@ -27,11 +29,9 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { endOpenPayments, lockSchedule, perDiemEnrolments, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
 import { preview, run } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
-
-export const INSTITUTIONS_MONEY_FLAG = 'institutions.money';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -128,12 +128,24 @@ export function nextRunDate(cadence: Cadence, lastRun: string | undefined, today
   return next < today ? today : next;
 }
 
+const moneyOff = (): DomainError => new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+
+/**
+ * Allowances answer under `institutions.money`, or under `institutions.perDiemFunding` for an institution on the per-diem rail (T-2305).
+ * Answers whether the request is in by the second alone, and so may pay on the per-diem rail only.
+ */
+async function requireAllowances(d: AllowanceRunDeps, institutionId: string): Promise<boolean> {
+  if (await d.flags.isOn(INSTITUTIONS_MONEY_FLAG)) return false;
+  if (!(await d.flags.isOn(PER_DIEM_FUNDING_FLAG)) || (await d.activities.currentRail(institutionId)) !== 'per_diem') throw moneyOff();
+  return true;
+}
+
 /** The staff member's own institution, else 404: another institution's existence is not ours to confirm. */
 async function ownInstitution(d: AllowanceRunDeps, req: HttpRequest): Promise<{ institutionId: string; partyId: string }> {
   const { principal: p, staff } = await institutionStaff(req, d.staffOf);
   const institutionId = req.params['id'] ?? '';
   if (staff?.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
-  if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+  await requireAllowances(d, institutionId);
   return { institutionId, partyId: p.partyId };
 }
 
@@ -187,7 +199,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const institutionId = req.params['id'] ?? '';
       const gone = () => new DomainError('NOT_FOUND', 'Institution not found');
       if (staff?.institutionId !== institutionId) throw gone();
-      if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+      await requireAllowances(d, institutionId);
       // A schedule is a standing order to pay: making one, or replaying the request, takes a fresh passkey.
       await requireStepUp(d.stepUp, req);
       assertNotRestricted(p, 'payout', req.now);
@@ -235,7 +247,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const institutionId = req.params['id'] ?? '';
       const gone = () => new DomainError('NOT_FOUND', 'Institution not found');
       if (staff?.institutionId !== institutionId) throw gone();
-      if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+      await requireAllowances(d, institutionId);
       // It only ends payments, so it asks for no step-up, no Idempotency-Key and no end of a recovery hold.
       const id = (req.params['scheduleId'] ?? '').toLowerCase();
       await d.db.transaction(async (tx) => {
@@ -302,10 +314,10 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
     runAllowance: route(async (req) => {
       const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
       requireIdempotencyKey(req);
-      if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
       const institutionId = req.params['id'] ?? '';
       const gone = () => new DomainError('FORBIDDEN', 'Not finance staff of this institution');
       if (staff?.institutionId !== institutionId) throw gone();
+      const perDiemOnly = await requireAllowances(d, institutionId);
       const b = parse(req.body);
       // Another institution's schedule is not found, not forbidden: its existence is not ours to confirm.
       const schedule = await d.activities.loadSchedule(b.scheduleId);
@@ -316,7 +328,10 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         assertNotRestricted(p, 'payout', req.now);
       }
 
-      const activities = d.activities.forRun(b.scheduleId, b.date);
+      // Before the preview's row and any approval; `startRun` asks again under the schedule's lock, and decides. A stopped schedule keeps its own answer.
+      if (schedule.active && (await ranOnAnotherDate(d.db, b.scheduleId, b.date))) throw alreadyRan();
+
+      const activities = d.activities.forRun(b.scheduleId, b.date, perDiemOnly);
       const planned = await preview(activities, b.scheduleId, b.date);
       const rail = await activities.railFor(planned);
       if (rail === 'per_diem') {
@@ -324,6 +339,8 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         // any approval is asked for; `startRun` refuses it too, as the backstop.
         if (schedule.amount.currency !== 'USD') throw new DomainError('VALIDATION_FAILED', 'per-diem allowances are in USD');
       } else {
+        // With `institutions.perDiemFunding` alone nothing runs on the ledger, a date stored on it included; `startRun` refuses it again.
+        if (perDiemOnly) throw moneyOff();
         // A preview, or a first request, the account cannot cover is refused before any approval is asked for (REQ-INS-008).
         await d.credit.requireHeadroom(institutionId, await owedByRun(d.db, planned), planned.workflowId);
       }

@@ -63,7 +63,7 @@ beforeAll(async () => {
   repo = new StaffRepository(db, pii);
   verifier = new StaffTokenVerifier({ jwks: [jwk], clock, repo });
   const appClock = fixedClock(START.toISOString()) as AdvanceableClock;
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], staffAuth: new AuthSimulator(appClock), pii, clock: () => appClock.now() });
+  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], appEnv: 'test', staffAuth: new AuthSimulator(appClock), pii, clock: () => appClock.now() });
 }, 60_000);
 afterAll(async () => db.close());
 beforeEach(() => {
