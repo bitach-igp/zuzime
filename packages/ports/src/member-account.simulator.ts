@@ -1,7 +1,7 @@
 // MemberAccountPort simulator (T-1159). Stateful, in memory: homes, per-diem accounts, payments and rows. Fixtures by the owner's email:
 // `ownerfail@example.test` -> owner_rejected (no account), `frozen@example.test` -> a frozen account, `outage@example.test` ->
 // PROVIDER_UNAVAILABLE; they apply on the first create only. Refs mimic Crowded's (T-1161): `h:<chapter>` home, `o:<chapter>:<contact>`,
-// `d:<chapter>:<account>`, `p:<chapter>:<payment>`. Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
+// `d:<chapter>:<account>`, `p:<chapter>:<payment>`, `k:<chapter>:<card>` (the digital card named with an account; MemberCardSimulator does not know it). Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
 // random per-instance key (as the Crowded key ledger does), so the keys, mobile index and subjects hold only keyed hashes and no name, email, mobile or date of birth is kept. The memo IS kept in the rows (`transactions` returns it); the privacy rule covers errors, logs and keys.
 // Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
 // homeBalance, homeRows. A move is applied the moment it is accepted (a `pending` one too); the hold is always zero. Nothing here logs.
@@ -25,6 +25,7 @@ import {
 
 interface Account {
   ref: string;
+  cardRef: string;
   chapter: string;
   status: MemberAccountStatus;
   balance: bigint;
@@ -83,6 +84,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
   private readonly listAt = new Map<MemberAccountTransaction, number>();
   private readonly contactIds = new Sequence('ct');
   private readonly accountIds = new Sequence('ac');
+  private readonly cardIds = new Sequence('cd');
   private readonly paymentIds = new Sequence('pay');
   private readonly txIds = new Sequence('tx');
 
@@ -124,7 +126,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
         if (email === 'outage@example.test') fail('PROVIDER_UNAVAILABLE', 'Simulated funding vendor outage');
         const ownerRef = `o:${home}:${this.contactIds.next()}`;
         const account: Account | undefined =
-          email === 'ownerfail@example.test' ? undefined : { ref: `d:${home}:${this.accountIds.next()}`, chapter: home, status: email === 'frozen@example.test' ? 'frozen' : 'open', balance: 0n, rows: [] };
+          email === 'ownerfail@example.test' ? undefined : { ref: `d:${home}:${this.accountIds.next()}`, cardRef: `k:${home}:${this.cardIds.next()}`, chapter: home, status: email === 'frozen@example.test' ? 'frozen' : 'open', balance: 0n, rows: [] };
         this.subjects.set(subjectKey, { ownerRef, account });
         this.mobiles.set(mobileKey, subjectKey);
         if (account) this.accounts.set(account.ref, account);
@@ -134,7 +136,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
       subjectKey = bound.subject;
     }
     const s = this.subjects.get(subjectKey)!;
-    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
+    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status, cardRef: s.account.cardRef } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
   }
 
   async account(accountRef: string): Promise<MemberAccountView> {

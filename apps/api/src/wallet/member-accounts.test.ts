@@ -7,6 +7,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { perDiemCardReader } from '../cards/per-diem-card.ts';
 import type { SqlClient } from '../db.ts';
 import { KybGate } from '../institutions/kyb-gate.ts';
 import { InstitutionKyb } from '../institutions/kyb.ts';
@@ -33,7 +34,7 @@ class SpySim extends MemberAccountSimulator {
   idemKeys: string[] = [];
   failWith: Error | undefined;
   /** Replaces fields of the simulator's answer: a bank that answers one enrolment with another's ids. */
-  swap: { ownerRef?: string; accountRef?: string } | undefined;
+  swap: { ownerRef?: string; accountRef?: string; cardRef?: string | undefined } | undefined;
   override async openAccount(input: OpenMemberAccountInput, key: string): Promise<OpenedMemberAccount> {
     this.calls.push(input);
     this.idemKeys.push(key);
@@ -105,7 +106,7 @@ const code = async (p: Promise<unknown>) => {
 };
 
 describe('MemberAccountService (T-1162)', () => {
-  it('opens once: one port call, two refs, the home from homeOf, the key from the enrolment', async () => {
+  it('opens once: one port call, an owner, account and card ref, the home from homeOf, the key from the enrolment', async () => {
     const e = await enrolment(await institution());
     const { sim, service } = build({ home: 'h:chapA' });
     const r = await service.open({ enrolmentId: e }, NOW);
@@ -116,9 +117,25 @@ describe('MemberAccountService (T-1162)', () => {
     expect(sim.calls[0]!.subjectId).toBe(e);
     expect(sim.idemKeys).toEqual([perDiemKey(e)]);
     const rows = (await refs(e)).rows;
-    expect(rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect(rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_card', 'perdiem_owner']);
     expect(await perDiemAccountOf(db, e, PROVIDER)).toBe(r.accountRef);
     expect(await perDiemAccountOf(db, e, 'other')).toBeUndefined();
+  });
+
+  it('stores the card the bank names beside the account; one it does not name, or that another enrolment holds, leaves the account open with no card (T-2279)', async () => {
+    const [a, b, c] = [await enrolment(await institution()), await enrolment(await institution()), await enrolment(await institution())];
+    const { sim, service } = build();
+    sim.swap = { cardRef: 'k:chap1:card-of-a' };
+    expect(await service.open({ enrolmentId: a }, NOW)).toMatchObject({ status: 'open', created: true });
+    expect(await perDiemCardReader(db, PROVIDER)(a)).toBe('k:chap1:card-of-a');
+    expect((await service.open({ enrolmentId: b }, NOW)).status).toBe('open');
+    sim.swap = { cardRef: undefined };
+    expect((await service.open({ enrolmentId: c }, NOW)).status).toBe('open');
+    for (const e of [b, c]) {
+      expect(await perDiemAccountOf(db, e, PROVIDER)).toMatch(/^d:/);
+      expect(await perDiemCardReader(db, PROVIDER)(e)).toBeUndefined();
+      expect((await service.open({ enrolmentId: e }, NOW)).created).toBe(false);
+    }
   });
 
   it('reads the stored refs first: a second open makes no port call and answers the same refs', async () => {
@@ -131,14 +148,14 @@ describe('MemberAccountService (T-1162)', () => {
     expect(b).toMatchObject({ ownerRef: a.ownerRef, accountRef: a.accountRef, created: false });
   });
 
-  it('two concurrent opens for one enrolment make ONE port call and one pair of refs', async () => {
+  it('two concurrent opens for one enrolment make ONE port call and one set of refs', async () => {
     const e = await enrolment(await institution());
     const { sim, service } = build();
     const [a, b] = await Promise.all([service.open({ enrolmentId: e }, NOW), service.open({ enrolmentId: e }, NOW)]);
     expect(sim.calls).toHaveLength(1);
     expect(a.accountRef).toBe(b.accountRef);
     expect([a.created, b.created].sort()).toEqual([false, true]);
-    expect((await refs(e)).rows).toHaveLength(2);
+    expect((await refs(e)).rows).toHaveLength(3);
   });
 
   it('no home is FEATURE_OFF before the owner details, any port call or any row', async () => {
@@ -306,7 +323,7 @@ describe('refs that are not stored for this enrolment (T-2070)', () => {
     expect((await unconfirmed(a.id)).rows).toHaveLength(0);
   });
 
-  it.each(['ownerRef', 'accountRef'] as const)('only the %s is another enrolment’s: neither ref is stored, and a later retry with its own stores both', async (held) => {
+  it.each(['ownerRef', 'accountRef'] as const)('only the %s is another enrolment’s: no ref is stored, and a later retry with its own stores them', async (held) => {
     const a = await first();
     const b = await enrolment(await institution());
     const { sim, service } = build({ details: { owner: owner() } });
@@ -320,7 +337,7 @@ describe('refs that are not stored for this enrolment (T-2070)', () => {
     sim.swap = undefined;
     const r = await service.open({ enrolmentId: b }, NOW);
     expect(r).toMatchObject({ status: 'open', created: true });
-    expect((await refs(b)).rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect((await refs(b)).rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_card', 'perdiem_owner']);
     expect(await unresolvedOpenAttempts(db, b)).toEqual([]);
   });
 
@@ -330,7 +347,7 @@ describe('refs that are not stored for this enrolment (T-2070)', () => {
     sim.swap = { accountRef: `held-${b}` };
     await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('perdiem_account', $1, $2, $3)`, [b, PROVIDER, `held-${b}`]);
     expect(await service.open({ enrolmentId: b }, NOW)).toMatchObject({ status: 'open', accountRef: `held-${b}`, created: true });
-    expect((await refs(b)).rows).toHaveLength(2);
+    expect((await refs(b)).rows).toHaveLength(3);
   });
 
   it('a refused owner whose ref is another enrolment’s is 409, not a refused owner', async () => {

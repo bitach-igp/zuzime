@@ -20,12 +20,13 @@ import { memberAccountContract } from '@zuz/ports/contracts';
 import { bookWireKey, type BookItem, type WireCents } from './book.ts';
 import { CrowdedClient } from './client.ts';
 import { FakeCrowded } from './fake-crowded.ts';
+import { CrowdedMemberCards } from './member-cards.ts';
 import { CrowdedMemberAccounts } from './member-accounts.ts';
 import { CrowdedMemberSubAccounts } from './member-sub-accounts.ts';
 import { CrowdedMirror } from './mirror.ts';
 import { CrowdedPerDiemAccounts } from './per-diem-accounts.ts';
 import { InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
-import { parseHomeRef, parsePerDiemRef } from './map.ts';
+import { parseHomeRef, parsePerDiemRef, uuidFromKey } from './map.ts';
 
 const TOKEN = 'crowded_test_token_not_a_secret';
 const BASE = 'https://sandbox.fake.invalid/api/v1';
@@ -619,5 +620,102 @@ describe('CrowdedPerDiemAccounts over the fake (T-1161)', () => {
     expect(isMemberSubAccountPort(h.adapter)).toBe(false);
     expect(isMirrorPort(h.adapter)).toBe(false);
     for (const retired of [CrowdedMirror, CrowdedMemberAccounts, CrowdedMemberSubAccounts]) expect(h.adapter instanceof retired).toBe(false);
+  });
+});
+
+describe('the digital card made with a per-diem (T-2279)', () => {
+  const PERDIEM = { 'filter[depositProduct][]': 'perdiem' };
+  const listed = async (h: Harness, query: Record<string, string> = PERDIEM) => {
+    const out: { cardId: string; accountId: string }[] = [];
+    for await (const c of h.client.list(`/chapters/${h.chapters[0]}/cards`, query)) out.push(c as { cardId: string; accountId: string });
+    return out;
+  };
+  const accountPosts = (h: Harness) => posts(h.fake, '/accounts').map((c) => (c.body as { data: { items: Record<string, unknown>[]; idempotencyKey: string } }).data);
+  const again = (h: Harness, n = 1) => h.adapter.openAccount({ subjectId: `enrol-${n}`, homeRef: h.homes[0], owner: owner(n) }, keyOf(n));
+  const isCards = (input: unknown) => /\/cards\?/.test(String(input));
+
+  it('asks for the card in the one account create, and the card port reads the card it names', async () => {
+    const h = harness();
+    const r = await openIn(h);
+    const sent = accountPosts(h);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.items).toEqual([{ contactId: r.ownerRef.split(':')[2], product: 'perdiem', withDigitalCard: true }]);
+    const cards = await listed(h);
+    expect(cards.map((c) => c.accountId)).toEqual([String(accountIdOf(r.accountRef))]);
+    expect(await listed(h, {})).toEqual([]); // hidden without the filter
+    expect(r.cardRef).toBe(`k:${h.chapters[0]}:${cards[0]!.cardId}`);
+    expect(await new CrowdedMemberCards({ client: h.client, hmacKey: MAC_KEY }).cardStatus(r.cardRef!)).toEqual({ status: 'active' });
+  });
+
+  it('names each account its own card past the first page of the list, and a repeat makes neither a second account nor a second card', async () => {
+    const h = harness();
+    const all = [await openIn(h, 1), await openIn(h, 2), await openIn(h, 3)];
+    expect(new Set(all.map((r) => r.cardRef)).size).toBe(3);
+    for (const [i, r] of all.entries()) expect(await again(h, i + 1)).toEqual(r);
+    expect(h.fake.count('perdiem')).toBe(3);
+    expect(await listed(h)).toHaveLength(3);
+  });
+
+  it('a lost answer to the create: the repeat sends the same body and key, and finds the one account and its card', async () => {
+    let lose = true;
+    const h = harness({
+      wrap: (real) => async (input, init) => {
+        const res = await real(input, init);
+        if (lose && init?.method === 'POST' && String(input).endsWith('/accounts')) {
+          lose = false;
+          throw new Error('cut');
+        }
+        return res;
+      },
+    });
+    await expect(again(h)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const r = await again(h);
+    const sent = accountPosts(h);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    const cards = await listed(h);
+    expect(cards).toHaveLength(1);
+    expect(r).toMatchObject({ status: 'open', cardRef: `k:${h.chapters[0]}:${cards[0]!.cardId}` });
+  });
+
+  it('an account already there with no card (accountCreated false) opens with no card named and no other call for one', async () => {
+    const h = harness();
+    const o = owner(1);
+    const c = (await h.client.post(`/chapters/${h.chapters[0]}/contacts`, [{ firstName: 'Dovid', lastName: 'Levi', mobile: o.mobile, email: o.email }])).data as { id: number }[];
+    // The create this adapter sent before it asked for a card: same contact, another body, so it must be another key.
+    await h.client.post(`/chapters/${h.chapters[0]}/accounts`, { items: [{ contactId: String(c[0]!.id), product: 'perdiem', withDigitalCard: false }], idempotencyKey: uuidFromKey(`funding-perdiem:${c[0]!.id}`) });
+    const r = await openIn(h);
+    expect(r).toMatchObject({ status: 'open', accountRef: `d:${h.chapters[0]}:${h.fake.walletId(c[0]!.id, 'perdiem')}` });
+    expect('cardRef' in r).toBe(false);
+    expect(h.fake.count('perdiem')).toBe(1);
+    expect(await listed(h)).toEqual([]);
+    expect(posts(h.fake, '/cards')).toHaveLength(0);
+  });
+
+  it('a card list that fails, cannot be read or shows two digital cards on the account names none, and the account is still open', async () => {
+    const answers: Record<string, (real: () => Promise<Response>) => Promise<Response>> = {
+      'a 503': async () => new Response('{}', { status: 503 }),
+      'no answer': async () => Promise.reject(new Error('cut')),
+      'an odd card id': async (real) => new Response((await (await real()).text()).replace(/"cardId":"[^"]*"/g, '"cardId":"../1"'), { status: 200 }),
+      'another account': async (real) => new Response((await (await real()).text()).replace(/"accountId":"[^"]*"/g, '"accountId":"999999"'), { status: 200 }),
+    };
+    for (const [what, answer] of Object.entries(answers)) {
+      let bad = true;
+      const h = harness({ wrap: (real) => (input, init) => (bad && isCards(input) ? answer(() => real(input, init)) : real(input, init)) });
+      const r = await openIn(h);
+      expect(r.status, what).toBe('open');
+      expect('cardRef' in r, what).toBe(false);
+      bad = false;
+      expect(await again(h), what).toMatchObject({ accountRef: r.accountRef, cardRef: expect.stringMatching(/^k:/) as string });
+    }
+    const h = harness();
+    const r = await openIn(h);
+    h.fake.putCardOn(h.fake.addCard(h.chapters[0]!), accountIdOf(r.accountRef));
+    expect('cardRef' in (await again(h))).toBe(false);
+    // A physical card on the account is not the digital one.
+    const k = harness();
+    const one = await openIn(k);
+    k.fake.putCardOn(k.fake.addCard(k.chapters[0]!, { type: 'physical' }), accountIdOf(one.accountRef));
+    expect(await again(k)).toEqual(one);
   });
 });

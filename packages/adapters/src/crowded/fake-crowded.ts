@@ -64,6 +64,9 @@
 // and `contactName` on purpose (an adapter must never pass them on). Controls: `addCard`, `setCardStatus` (any status, `Inactive` and `SuspectedFraud` too),
 // `cardApplied`, and one-shot fixtures per card: `cardOutage` (the next action POST answers 503, nothing applied), `loseCardAnswer` (the next action POST is applied
 // and its answer dropped), `cardRaceBefore` (another actor sets a status just before the next action POST is judged).
+// A card with an account (T-2279; the sandbox probe of 2026-12-06, docs/vendors/crowded/README.md): `withDigitalCard: true` on the bulk account create
+// issues one Active digital card on a NEW account, `cardCreated: true`, listed under the product filter with its `accountId` and `contactId`. For an account that is
+// already there nothing is recorded: this fake issues none and answers `cardCreated: false`, and an adapter must not rely on it.
 // Card authorizations (T-1445; api-inventory lines 167, 168 and 276 to 278): `GET .../cards/{id}/authorizations` (`filter[createdAt][min|max]`, both
 // INCLUSIVE here so an adapter has to cut the window itself; `sort[direction]` asc or desc, default desc; pagination) answers `id`, `accountId`, `cardId`,
 // `amount`, `status`, `declineReason` (declined), `recurring`, `createdAt` and a `merchant` {name, mcc, location} on purpose (an adapter must never pass
@@ -192,6 +195,8 @@ export class FakeCrowded {
   private contactSeq = 0;
   private walletSeq = 0;
   private readonly cards: Card[] = [];
+  /** The account a card is on (T-2279); a card made by `addCard` alone is on none. */
+  private readonly cardAccounts = new Map<string, number>();
   private readonly cardFixtures = new Map<string, CardFixture>();
   private readonly cardAuths: CardAuthorization[] = [];
   private authSeq = 0;
@@ -400,6 +405,10 @@ export class FakeCrowded {
     this.cards.push(card);
     return card.id;
   }
+  /** Puts a card on an account (T-2279). */
+  putCardOn(cardId: string, accountId: number): void {
+    this.cardAccounts.set(cardId, accountId);
+  }
   /** The bank's side: any status, with no action behind it. */
   setCardStatus(cardId: string, status: CardStatus): void {
     this.cardOf(cardId).status = status;
@@ -478,15 +487,20 @@ export class FakeCrowded {
   private cardJson(c: Card): Json {
     return { cardId: c.id, contactId: '0190a0a0-0000-7000-8000-00000000c0de', contactName: 'Card Holder Example', last4Digits: '4242', accountId: '1', depositProduct: c.product, expirationDate: '2029-08', balance: wire(0n), available: wire(0n), status: c.status, type: c.type, pinStatus: null };
   }
+  /** The card's row: one held by an account shows that account and its contact. */
+  private cardRow(c: Card): Json {
+    const w = this.wallets.find((x) => x.id === this.cardAccounts.get(c.id));
+    return { ...this.cardJson(c), ...(w ? { accountId: String(w.id), contactId: String(w.contactId) } : {}) };
+  }
   private cardRoute(ch: Chapter, method: string, rest: string, q: Record<string, string>): Response | undefined {
     let m: RegExpMatchArray | null;
     if (method === 'GET' && rest === 'cards') {
       const products = (q['filter[depositProduct][]'] ?? 'checking,wallet').split(',');
-      return this.page(this.cards.filter((c) => c.chapterId === ch.id && products.includes(c.product)).map((c) => this.cardJson(c)), q);
+      return this.page(this.cards.filter((c) => c.chapterId === ch.id && products.includes(c.product)).map((c) => this.cardRow(c)), q);
     }
     if (!(m = rest.match(/^cards\/([^/]+)(?:\/([a-z-]+))?$/))) return undefined;
     const card = this.cards.find((c) => c.chapterId === ch.id && c.id === m![1]);
-    if (method === 'GET' && m[2] === undefined) return card ? ok(this.cardJson(card)) : err(404, 'Card not found', undefined, 'NotExistError');
+    if (method === 'GET' && m[2] === undefined) return card ? ok(this.cardRow(card)) : err(404, 'Card not found', undefined, 'NotExistError');
     if (method === 'GET' && m[2] === 'authorizations') {
       if (!card) return err(404, 'Card not found', undefined, 'NotExistError');
       // UNCONFIRMED: inclusive bounds, default order and `sort[direction]` (see the header).
@@ -515,7 +529,7 @@ export class FakeCrowded {
       fx.lose = false;
       this.dropNextResponse = true;
     }
-    return ok(this.cardJson(card));
+    return ok(this.cardRow(card));
   }
 
   // ---- member contacts and wallet accounts (T-0699) -------------------------------------------------------------
@@ -1010,7 +1024,9 @@ export class FakeCrowded {
         if (have) return { contactId, accountId: have.id, product, error: false, message: 'Account already exists', accountCreated: false, cardCreated: false };
         const w: Wallet = { id: ++this.walletSeq, chapterId: ch.id, contactId: c.id, product, status: c.email.toLowerCase() === 'frozen@example.test' ? 'Frozen' : 'Open', accountNumber: `9000${String(this.n++).padStart(8, '0')}`, balance: 0n, hold: 0n, createdAt: this.now() };
         this.wallets.push(w);
-        return { contactId, accountId: w.id, product, error: false, message: 'Account created successfully', accountCreated: true, cardCreated: false };
+        const cardCreated = it['withDigitalCard'] === true;
+        if (cardCreated) this.putCardOn(this.addCard(ch.id, { product }), w.id);
+        return { contactId, accountId: w.id, product, error: false, message: 'Account created successfully', accountCreated: true, cardCreated };
       });
     // A failure injected by a test is never remembered under the key, so a retry can succeed.
     if (this.accountProvisionError) {

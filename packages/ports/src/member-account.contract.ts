@@ -11,6 +11,7 @@ import {
   type MemberAccountTransaction,
   type MoveInput,
   type MoveResult,
+  type OpenedMemberAccount,
   type OpenMemberAccountInput,
 } from './member-account.ts';
 
@@ -93,6 +94,20 @@ export function memberAccountContract(name: string, make: () => MemberAccountPor
       const b = await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0003');
       expect(b.ownerRef).not.toBe(a.ownerRef);
       expect('accountRef' in a && 'accountRef' in b && b.accountRef !== a.accountRef).toBe(true);
+    });
+
+    it('names the digital card made with each account: the same one on a replay and under a new key, another for another subject (T-2279)', async () => {
+      const port = make();
+      const cardOf = (r: OpenedMemberAccount) => ('cardRef' in r ? r.cardRef : undefined);
+      const a = await port.openAccount(open('enrol-1'), 'open-key-0001');
+      expect(cardOf(a)).toMatch(new RegExp(`^k:${chapterOf(H1)}:[A-Za-z0-9_-]{1,64}$`));
+      expect(cardOf(await port.openAccount(open('enrol-1'), 'open-key-0001'))).toBe(cardOf(a));
+      expect(cardOf(await port.openAccount(open('enrol-1'), 'open-key-0002'))).toBe(cardOf(a));
+      const b = await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0003');
+      expect(cardOf(b)).toMatch(/^k:/);
+      expect(cardOf(b)).not.toBe(cardOf(a));
+      const refused = await port.openAccount(open('enrol-3', { mobile: mobile(3), email: opts.ownerFailEmail }), 'open-key-0004');
+      expect('cardRef' in refused).toBe(false);
     });
 
     it('refuses a reused key with different input and returns no refs', async () => {

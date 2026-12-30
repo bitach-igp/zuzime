@@ -1,6 +1,7 @@
 // TST-CRD-004 per-diem card routes (T-1222, REQ-CRD-004, REQ-CRD-005): list my per-diems, read my card, freeze and unfreeze (a fresh step-up to
 // unfreeze), behind `wallet.perDiem`, over dispatch(app), PGlite and the MemberCardSimulator.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CrowdedClient, CrowdedMemberCards, CrowdedPerDiemAccounts, FakeCrowded } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberCardSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -12,9 +13,9 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { MemberAccountService, PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
 import { insertSend, mintSendIds, moveSend } from '../wallet/per-diem-send-store.ts';
-import { PERDIEM_CARD_REF } from './per-diem-card.ts';
+import { PERDIEM_CARD_REF, perDiemCardReader } from './per-diem-card.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
 const PROVIDER = 'sim';
@@ -324,5 +325,46 @@ describe('GET /per-diem: alsoSentFrom (TST-PAY-005, T-2048)', () => {
     expect(await elsewhere(caller)).toEqual([]);
     expect((await call(on, caller, 'GET', `/v1/per-diem/${w.enrolment}/sends`)).status).toBe(404);
     expect(await elsewhere(other)).toEqual([w.enrolment]);
+  });
+});
+
+describe('the card made with a per-diem, over the Crowded adapters (T-2279)', () => {
+  it('a per-diem opened by the service has its card on the member\'s list and on getPerDiemCard, and freezing it reaches the bank', async () => {
+    const token = 'crowded_test_token_not_a_secret';
+    const hmacKey = 'test-only-mac-key-not-a-secret-0123456789';
+    const fake = new FakeCrowded({ token });
+    const chapter = fake.seedChapter();
+    const client = new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token, fetch: fake.fetch });
+    const cards = new CrowdedMemberCards({ client, hmacKey });
+    const host = new SimulatorHost();
+    for (const capability of ['member-account', 'member-card'] as const) {
+      host.registry.register(capability, 'crowded', () => (capability === 'member-card' ? cards : {}));
+      host.registry.bind({ capability, market: 'IL', provider: 'crowded', mode: 'sandbox' });
+    }
+    const flags = new StaticFlags(undefined, { 'wallet.perDiem': true });
+    const app = createApp({ db, registry: host.registry, market: 'IL', identity, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags });
+    const member = await person(app, '+972501222079');
+    const { enrolment } = await enrol(member.partyId, { account: false, card: false });
+    const opener = new MemberAccountService({
+      db,
+      flags,
+      port: new CrowdedPerDiemAccounts({ client, hmacKey, now: () => NOW }),
+      provider: 'crowded',
+      homeOf: async () => `h:${chapter}`,
+      owners: { read: async () => ({ owner: { firstName: 'Noa', lastName: 'Example', email: 'noa@example.test', mobile: '+14155552279' } }) },
+      eligible: async () => true,
+    });
+    expect((await call(app, member, 'GET', `/v1/per-diem/${enrolment}/card`)).status).toBe(404);
+    const opened = await opener.open({ enrolmentId: enrolment }, NOW);
+    expect(opened).toMatchObject({ status: 'open', created: true });
+    expect('cardRef' in opened).toBe(false);
+
+    const read = await call(app, member, 'GET', `/v1/per-diem/${enrolment}/card`);
+    expect([read.status, read.body]).toEqual([200, { status: 'active' }]);
+    const list = (await call(app, member, 'GET', '/v1/per-diem')).body as { items: { enrolmentId: string; hasCard: boolean }[] };
+    expect(list.items).toMatchObject([{ enrolmentId: enrolment, hasCard: true }]);
+    expect((await setStatus(app, member, enrolment, 'frozen')).body).toEqual({ status: 'frozen' });
+    const ref = (await perDiemCardReader(db, 'crowded')(enrolment))!;
+    expect(fake.cardStatusOf(ref.split(':')[2]!)).toBe('Frozen');
   });
 });

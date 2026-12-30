@@ -181,3 +181,35 @@ describe('FakeCrowded per-diem accounts (T-1167)', () => {
     await expect(s.client.get(`/chapters/${s.chapter}/accounts/99999`)).rejects.toBeInstanceOf(CrowdedApiError);
   });
 });
+
+describe('FakeCrowded digital card with an account (T-2279, the per diem and card probe of 2026-12-06)', () => {
+  const openWith = async (s: Setup, contactId: number, withDigitalCard: boolean, key: string) =>
+    ((await s.client.post(`/chapters/${s.chapter}/accounts`, { items: [{ contactId, product: 'perdiem', withDigitalCard }], idempotencyKey: bookWireKey('t-2279:', key) })).data as { results: Record<string, unknown>[] }).results[0]!;
+  const cards = async (s: Setup, query: Record<string, string> = {}) => {
+    const out: Record<string, unknown>[] = [];
+    for await (const c of s.client.list(`/chapters/${s.chapter}/cards`, query)) out.push(c as Record<string, unknown>);
+    return out;
+  };
+  const PERDIEM = { 'filter[depositProduct][]': 'perdiem' };
+
+  it('issues one card with the account, listed only under the product filter, and a repeat of the key issues no second one', async () => {
+    const s = setup();
+    const c = await contact(s, 1);
+    const made = await openWith(s, c, true, 'a');
+    expect(made).toMatchObject({ error: false, accountCreated: true, cardCreated: true });
+    await openWith(s, c, true, 'a');
+    expect(await cards(s)).toEqual([]);
+    const listed = await cards(s, PERDIEM);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ accountId: String(made['accountId']), contactId: String(c), depositProduct: 'perdiem', type: 'digital', status: 'Active' });
+  });
+
+  it('issues none unless asked, and none for an account that is already there', async () => {
+    const s = setup();
+    const c = await contact(s, 1);
+    const plain = await openWith(s, c, false, 'a');
+    expect(plain).toMatchObject({ accountCreated: true, cardCreated: false });
+    expect(await openWith(s, c, true, 'b')).toMatchObject({ accountId: plain['accountId'], accountCreated: false, cardCreated: false });
+    expect(await cards(s, PERDIEM)).toEqual([]);
+  });
+});
