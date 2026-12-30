@@ -124,11 +124,9 @@ async function school(funds = 10_000n, date = DATE): Promise<School> {
   return { id, scheduleId, home, wf: workflowId(scheduleId, date) };
 }
 
-async function student(s: School, withAccount = true): Promise<Student> {
+async function student(s: School, withAccount = true, status = 'active', party = uuidv7(NOW), enrolment = uuidv7(NOW)): Promise<Student> {
   n += 1;
-  const enrolment = uuidv7(NOW);
-  const party = uuidv7(NOW);
-  await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, s.id, party]);
+  await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, $4)`, [enrolment, s.id, party, status]);
   let account: string | undefined;
   if (withAccount) {
     const opened = await sim.openAccount({ subjectId: enrolment, homeRef: s.home, owner: { firstName: 'Test', lastName: 'Owner', email: 'owner@example.test', mobile: `+1415559${String(1000 + n)}` } }, `open-${enrolment}`);
@@ -242,9 +240,12 @@ describe('payMember on the per-diem rail (TST-INS-029)', () => {
   it('the flag off mid-run: a leg already at the bank finishes, a student with none is failed per_diem_off, nothing is on the ledger', async () => {
     const s = await school();
     const a = await student(s);
-    sim.pendingPayment(keyOf(s, a));
-    await go(s);
     const b = await student(s);
+    // The run started with both and ended after the first: a run that started is not given another member (T-2304).
+    const attempt = await acts.startRun(await preview(acts, s.scheduleId, DATE));
+    sim.pendingPayment(keyOf(s, a));
+    await expect(acts.payMember(s.wf, keyOf(s, a), a.party, usd(2_500n), attempt)).resolves.toEqual({ status: 'pending' });
+    clock = new Date(NOW.getTime() + 61 * 60_000);
     const j0 = await journals();
     sim.moves = [];
     flagOn = false;
@@ -252,6 +253,7 @@ describe('payMember on the per-diem rail (TST-INS-029)', () => {
       await go(s);
     } finally {
       flagOn = true;
+      clock = NOW;
     }
     expect(await payment(s, a)).toMatchObject({ status: 'paid' });
     expect(await payment(s, b)).toMatchObject({ status: 'failed', attempts: 1, error: 'per_diem_off' });
@@ -344,6 +346,115 @@ describe('payMember on the per-diem rail (TST-INS-029)', () => {
     const err = await bare.payMember(s.wf, keyOf(s, a), a.party, usd(2_500n)).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).name).not.toBe('PaymentRejected');
+  });
+});
+
+describe('who a per-diem run pays (T-2304, TST-INS-029, REQ-INS-029)', () => {
+  /** The run as the API runs it: a started date keeps its members. */
+  const ask = (s: School) => run(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE, uuidv7());
+  const parties = (xs: readonly { memberPartyId: string }[]) => xs.map((x) => x.memberPartyId).sort();
+
+  it('an active member and a verified one with an account are paid; a verified one without, an invited and a removed one are not in the run; the total equals the rows; a rerun pays nobody twice', async () => {
+    const s = await school();
+    const active = await student(s);
+    const verified = await student(s, true, 'verified');
+    const others = [await student(s, false, 'verified'), await student(s, true, 'invited'), await student(s, true, 'removed'), await student(s, true, 'declined')];
+    sim.moves = [];
+    const p = await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE);
+    expect(parties(p.members)).toEqual([active.party, verified.party].sort());
+    expect(p).toMatchObject({ memberCount: 2, total: usd(5_000n) });
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 2, failures: 0, total: usd(5_000n) });
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 2, failures: 0, total: usd(5_000n) });
+    expect(movesFor(s)).toHaveLength(2);
+    for (const st of [active, verified]) {
+      expect(await payment(s, st)).toMatchObject({ status: 'paid' });
+      expect(await bal(st.account!)).toBe(2_500n);
+    }
+    for (const st of others) expect(await payment(s, st)).toBeUndefined();
+    expect(sim.homeBalance(s.home).minor).toBe(5_000n);
+  });
+
+  it('an active member with no account stays in the run and is failed, as before', async () => {
+    const s = await school();
+    const a = await student(s, false);
+    expect(await ask(s)).toMatchObject({ status: 'failed', paid: 0, failures: 1 });
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', error: 'no_per_diem_account' });
+  });
+
+  it('a member verified at two institutions is paid by the one that runs, to the account held there', async () => {
+    const [s, other] = [await school(), await school()];
+    const here = await student(s, true, 'verified');
+    const there = await student(other, true, 'verified', here.party);
+    await ask(s);
+    expect(await bal(here.account!)).toBe(2_500n);
+    expect(await bal(there.account!)).toBe(0n);
+    expect(sim.homeBalance(other.home).minor).toBe(10_000n);
+  });
+
+  it('an account at another institution, or of another provider, does not put a verified member in the run', async () => {
+    const [s, other] = [await school(), await school()];
+    const here = await student(s, false, 'verified');
+    await student(other, true, 'verified', here.party);
+    await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: here.enrolment, provider: 'another', externalId: `x-${here.enrolment}` });
+    expect((await preview(acts, s.scheduleId, DATE)).members).toEqual([]);
+  });
+
+  it('two enrolments of one person at the institution are one payment, to the one that holds the account', async () => {
+    const s = await school();
+    // The one with no account has the lower id, so the id alone would choose it.
+    const [low, high] = [uuidv7(NOW), uuidv7(NOW)].sort() as [string, string];
+    const bare = await student(s, false, 'active', undefined, low);
+    const held = await student(s, true, 'verified', bare.party, high);
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 1, total: usd(2_500n) });
+    expect(await bal(held.account!)).toBe(2_500n);
+  });
+
+  it('a run that started keeps its members: one who becomes payable during it is not added, by the worker or by a second request; the next date pays them', async () => {
+    const s = await school();
+    const a = await student(s);
+    sim.pendingPayment(keyOf(s, a));
+    expect(await ask(s)).toMatchObject({ status: 'running', pending: 1 });
+    const late = await student(s, true, 'verified');
+    sim.moves = [];
+    expect((await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE)).members).toEqual([{ memberPartyId: a.party }]);
+    await resume();
+    expect(await payment(s, a)).toMatchObject({ status: 'paid' });
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 1, total: usd(2_500n) });
+    expect(await payment(s, late)).toBeUndefined();
+    expect(movesFor(s)).toHaveLength(0);
+    expect(parties((await preview(acts.forRun(s.scheduleId, '2026-12-17'), s.scheduleId, '2026-12-17')).members)).toEqual([a.party, late.party].sort());
+  });
+
+  it('a started run keeps a member it had not reached: the takeover pays them, with the flag of the listing off or on', async () => {
+    const s = await school();
+    const v = await student(s, true, 'verified');
+    await acts.startRun(await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE));
+    flagOn = false;
+    try {
+      expect((await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE)).members).toEqual([{ memberPartyId: v.party }]);
+    } finally {
+      flagOn = true;
+    }
+    clock = new Date(NOW.getTime() + 61 * 60_000);
+    try {
+      expect(await ask(s)).toMatchObject({ status: 'completed', paid: 1 });
+    } finally {
+      clock = NOW;
+    }
+    expect(await bal(v.account!)).toBe(2_500n);
+  });
+
+  it('a start whose list was read before the run started, and names someone else, is refused and writes nothing', async () => {
+    const s = await school();
+    const a = await student(s);
+    const p = await preview(acts, s.scheduleId, DATE);
+    await ask(s);
+    const late = await student(s, true, 'verified');
+    const wider = { ...p, members: [...p.members, { memberPartyId: late.party }], memberCount: 2, total: usd(5_000n) };
+    await expect(acts.startRun(wider)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await acts.latestAttempt(s.wf)).toBe(0);
+    expect(await payment(s, a)).toMatchObject({ status: 'paid' });
+    expect(await payment(s, late)).toBeUndefined();
   });
 });
 

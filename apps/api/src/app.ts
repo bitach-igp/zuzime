@@ -595,6 +595,8 @@ export function createApp(o: AppOptions): App {
   // T-1290: opens a student's per-diem. The home is built once here (T-1287 reuses it). The only `eligible` rule wired is T-1902's, for
   // enrolments named in configuration outside production; otherwise the default refusal stands (422 eligibilityRequired). Tests inject a rule through `memberAccountEligible`.
   const perDiemHomeOf = perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: accountBinding?.provider ?? 'none' });
+  // One set of allowance activities: the dashboard counts who a schedule pays with the runs' own query (T-2304).
+  const allowanceActivities = new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate });
   const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
@@ -681,7 +683,7 @@ export function createApp(o: AppOptions): App {
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
     ...achPullHandlers(new InstitutionAch({ db: o.db, loads: s.loads, transfers: s.transfers, accounts: s.accounts, flags: s.flags, kyb: s.kybGate, audit: s.audit }), s.stepUp, staffOf),
     ...feeBillingHandlers({ billing: new FeeBilling(o.db), flags: s.flags, staffOf }),
-    ...allowanceRunHandlers({ activities: new PostgresAllowanceActivities(o.db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, s.clock.now, { flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, kyb: s.kybGate }), perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffOf, db: o.db, identity: s.identity, stepUp: s.stepUp, audit: s.audit }),
+    ...allowanceRunHandlers({ activities: allowanceActivities, perDiemProvider: accountBinding?.provider ?? 'none', credit: s.institutionCredit, flags: s.flags, staffOf, db: o.db, identity: s.identity, stepUp: s.stepUp, audit: s.audit }),
     ...creditHandlers(s.institutionCredit),
     ...riskTierHandlers(new RiskTierChange({ db: o.db, approvals: s.approvals, audit: s.audit, limits: s.p2pLimits, flags: s.flags })),
     ...payoutAccountHandlers(s.payoutAccounts),
@@ -704,7 +706,7 @@ export function createApp(o: AppOptions): App {
     ...payPageHandlers({ links: s.payPageLinks, flags: s.flags, loads: s.loads, ...(o.paymentReturnOrigin ? { returnTo: paymentReturn(o.paymentReturnOrigin).done } : {}) }),
     ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit), { links: new StaffIdpLinks({ db: o.db, audit: s.audit }), identity: s.identity, tokens: s.tokens, audit: s.audit }),
     ...applicationHandlers(s.applications),
-    ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf })),
+    ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf, payable: allowanceActivities })),
     ...cohortHandlers(new Cohorts(o.db), staffOf),
     ...rosterListHandlers(new RosterList(o.db), staffOf),
     ...studentHandlers(new StudentDetail(o.db, new RosterList(o.db)), staffOf),

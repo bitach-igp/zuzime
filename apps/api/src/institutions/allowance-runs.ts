@@ -8,7 +8,7 @@
 // schedules with their cohort and next date, and the run history with who asked and who approved, by
 // display name only. Both answer 404 to anyone but the institution's own staff.
 // POST /institutions/{id}/allowance-schedules (T-0627) is how finance makes a schedule: an amount per member in
-// the institution's currency, a cadence, and every active member or a listed few. It takes a passkey step-up
+// the institution's currency, a cadence, and every member a run pays or a listed few. It takes a passkey step-up
 // (REQ-AUTH-006). Its Idempotency-Key is kept in org.allowance_schedule_request with the body's fingerprint, so
 // a retry answers the schedule it made.
 // POST /institutions/{id}/allowance-schedules/{scheduleId}/stop (T-1811) ends a schedule: it leaves the list and starts no
@@ -27,9 +27,8 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { endOpenPayments, lockSchedule, type AllowanceRail } from './allowance/activities.ts';
-import { preview, run, type AllowanceActivities, type Preview } from './allowance/workflow.ts';
-import { perDiemAccountOf } from '../wallet/member-accounts.ts';
+import { endOpenPayments, lockSchedule, perDiemEnrolments, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { preview, run } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
 
 export const INSTITUTIONS_MONEY_FLAG = 'institutions.money';
@@ -55,8 +54,8 @@ function parse(body: unknown): RunRequest {
 }
 
 export interface AllowanceRunDeps {
-  /** `railFor` (T-1287) is on the Postgres activities; without it every run is on the ledger rail. */
-  activities: AllowanceActivities & { railFor?(p: Preview): Promise<AllowanceRail> };
+  /** Who a schedule pays, on which rail, is the activities' own answer (T-2304): every count and check here asks them. */
+  activities: PostgresAllowanceActivities;
   /** The ops.external_ref provider of the per-diem binding, for the preview's `hasPerDiem` (T-1288); without it the rows carry none. */
   perDiemProvider?: string;
   /** The early answer for a run the institution cannot cover; the authoritative check runs when the run starts. */
@@ -84,7 +83,7 @@ interface ScheduleRequest {
   amountMinor: bigint;
   currency: Currency;
   cadence: Cadence;
-  /** Roster member ids; empty for every active member. */
+  /** Roster member ids; empty for every member a run pays. */
   memberIds: string[];
 }
 
@@ -149,35 +148,28 @@ interface ScheduleRow {
   last_run: string | Date | null;
 }
 
-/** The institution's active schedules, or the one asked for (stopped or not), with the active members each would pay today. */
-const readSchedules = async (db: Database, institutionId: string, scheduleId?: string): Promise<ScheduleRow[]> =>
-  (
-    await db.query<ScheduleRow>(
-      `select s.id, s.name, s.amount_minor::text, s.currency, s.cadence, s.member_filter,
-              (select count(*)::int from org.member m where m.institution_id = s.institution_id and m.status = 'active' and m.member_party_id is not null
-                 and (jsonb_array_length(s.member_filter) = 0 or s.member_filter ? m.member_party_id::text)) as member_count,
-              (select max(run_date) from org.allowance_run r where r.schedule_id = s.id and r.status <> 'preview') as last_run
-         from org.allowance_schedule s where s.institution_id = $1 and (s.id = $2::uuid or ($2::uuid is null and s.active)) order by s.created_at, s.id`,
-      [institutionId, scheduleId ?? null],
-    )
-  ).rows;
+/** The institution's active schedules, or the one asked for (stopped or not), with the number of members each would pay today. */
+async function readSchedules(d: Pick<AllowanceRunDeps, 'db' | 'activities'>, institutionId: string, scheduleId?: string): Promise<ScheduleRow[]> {
+  const r = await d.db.query<Omit<ScheduleRow, 'member_count'>>(
+    `select s.id, s.name, s.amount_minor::text, s.currency, s.cadence, s.member_filter,
+            (select max(run_date) from org.allowance_run r where r.schedule_id = s.id and r.status <> 'preview') as last_run
+       from org.allowance_schedule s where s.institution_id = $1 and (s.id = $2::uuid or ($2::uuid is null and s.active)) order by s.created_at, s.id`,
+    [institutionId, scheduleId ?? null],
+  );
+  const counts = await d.activities.payableCounts(institutionId, r.rows.map((x) => x.member_filter));
+  return r.rows.map((x, i) => ({ ...x, member_count: counts[i]! }));
+}
 
 function scheduleView(x: ScheduleRow, today: string) {
   const next = nextRunDate(x.cadence, x.last_run ? isoDate(new Date(x.last_run)) : undefined, today);
   return { id: x.id, name: x.name, amount: { minor: x.amount_minor, currency: x.currency }, cadence: x.cadence, cohort: { kind: x.member_filter.length === 0 ? ('all' as const) : ('listed' as const), memberCount: x.member_count }, ...(next ? { nextDate: next } : {}) };
 }
 
-/** Which of the parties has a stored per-diem account: the enrolment `payMember` would use (an active or verified one first), then its stored ref. */
+/** Which of the parties has a stored per-diem account, by the enrolment `payMember` would use. */
 async function perDiemRows(d: AllowanceRunDeps, institutionId: string, parties: string[]): Promise<Map<string, boolean> | undefined> {
   if (d.perDiemProvider === undefined) return undefined;
-  const r = await d.db.query<{ id: string; member_party_id: string }>(
-    `select distinct on (member_party_id) id, member_party_id from org.member where institution_id = $1 and member_party_id = any($2::uuid[])
-      order by member_party_id, (status in ('verified', 'active')) desc, id`,
-    [institutionId, parties],
-  );
-  const out = new Map<string, boolean>();
-  for (const x of r.rows) out.set(x.member_party_id, (await perDiemAccountOf(d.db, x.id, d.perDiemProvider)) !== undefined);
-  return out;
+  const r = await perDiemEnrolments(d.db, institutionId, parties, d.perDiemProvider);
+  return new Map([...r].map(([party, e]) => [party, e.hasAccount]));
 }
 
 export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance' | 'listAllowanceSchedules' | 'createAllowanceSchedule' | 'stopAllowanceSchedule' | 'listAllowanceRuns', Handler> {
@@ -185,7 +177,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
     listAllowanceSchedules: route(async (req) => {
       const { institutionId } = await ownInstitution(d, req);
       const today = isoDate(req.now);
-      return ok({ items: (await readSchedules(d.db, institutionId)).map((x) => scheduleView(x, today)) });
+      return ok({ items: (await readSchedules(d, institutionId)).map((x) => scheduleView(x, today)) });
     }),
 
     createAllowanceSchedule: route(async (req) => {
@@ -201,7 +193,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const market = (await d.db.query<{ market: string }>('select market from org.institution where id = $1', [institutionId])).rows[0]?.market ?? '';
       const body = parseSchedule(req.body, MARKET_CURRENCY[market] ?? 'ILS');
       const hash = fingerprint(body);
-      const answer = async (scheduleId: string) => ok(scheduleView((await readSchedules(d.db, institutionId, scheduleId))[0]!, isoDate(req.now)), 201);
+      const answer = async (scheduleId: string) => ok(scheduleView((await readSchedules(d, institutionId, scheduleId))[0]!, isoDate(req.now)), 201);
       const replay = async () => {
         const r = await d.db.query<{ schedule_id: string; request_hash: string; institution_id: string }>('select schedule_id, request_hash, institution_id from org.allowance_schedule_request where idempotency_key = $1', [key]);
         const prior = r.rows[0];
@@ -211,15 +203,15 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       };
       const earlier = await replay();
       if (earlier) return earlier;
-      // A listed cohort names active members of this institution only; the schedule keeps their parties.
+      // A listed cohort names members a run would pay (T-2304): active ones, and on the per-diem rail verified ones with an account. The schedule keeps their parties.
       let parties: string[] = [];
       if (body.memberIds.length > 0) {
-        const r = await d.db.query<{ id: string; member_party_id: string }>(`select id, member_party_id from org.member where institution_id = $1 and status = 'active' and member_party_id is not null and id = any($2::uuid[])`, [institutionId, body.memberIds]);
-        if (r.rows.length !== body.memberIds.length) {
-          const found = new Set(r.rows.map((x) => x.id));
+        const listed = new Set(body.memberIds);
+        const found = new Map((await d.activities.payable(institutionId, [])).filter((x) => listed.has(x.enrolmentId)).map((x) => [x.enrolmentId, x.partyId]));
+        if (found.size !== listed.size) {
           throw new DomainError('VALIDATION_FAILED', 'Every listed member must be an active member of this institution', { notActive: body.memberIds.filter((x) => !found.has(x)) });
         }
-        parties = r.rows.map((x) => x.member_party_id).sort();
+        parties = [...found.values()].sort();
       }
       const id = uuidv7(req.now);
       try {
@@ -323,8 +315,9 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         assertNotRestricted(p, 'payout', req.now);
       }
 
-      const planned = await preview(d.activities, b.scheduleId, b.date);
-      const rail = await d.activities.railFor?.(planned);
+      const activities = d.activities.forRun(b.scheduleId, b.date);
+      const planned = await preview(activities, b.scheduleId, b.date);
+      const rail = await activities.railFor(planned);
       if (rail === 'per_diem') {
         // The bank holds the money, not the ledger: no headroom refusal (REQ-INS-029). A schedule the rail cannot pay is refused here, before
         // any approval is asked for; `startRun` refuses it too, as the backstop.
@@ -333,7 +326,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         // A preview, or a first request, the account cannot cover is refused before any approval is asked for (REQ-INS-008).
         await d.credit.requireHeadroom(institutionId, await owedByRun(d.db, planned), planned.workflowId);
       }
-      const view = { workflowId: planned.workflowId, memberCount: planned.memberCount, total: toWire(planned.total), ...(rail ? { rail } : {}) };
+      const view = { workflowId: planned.workflowId, memberCount: planned.memberCount, total: toWire(planned.total), rail };
       if (b.dryRun) {
         // One row per member the run would pay, by roster name (staff-entered, untrusted text).
         const names = await d.db.query<{ member_party_id: string; member_name: string }>('select member_party_id, member_name from org.member where institution_id = $1 and member_party_id = any($2::uuid[])', [institutionId, planned.members.map((m) => m.memberPartyId)]);
@@ -345,7 +338,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       // The row again, directly before the run (its approval or second approval, then its payments): the run is not one transaction.
       await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone);
       try {
-        const done = await run(d.activities, b.scheduleId, b.date, p.partyId);
+        const done = await run(activities, b.scheduleId, b.date, p.partyId);
         return ok({ ...view, status: done.status, total: toWire(done.total), failures: done.failures, ...(done.status === 'running' ? { pending: done.pending } : {}) });
       } catch (e) {
         if (e instanceof DomainError && e.code === 'FORBIDDEN' && e.extra['workflowId'] === planned.workflowId) return ok({ ...view, status: 'awaiting_second_approval' });

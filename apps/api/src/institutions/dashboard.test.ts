@@ -10,7 +10,9 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import type { Dashboard } from './dashboard.ts';
+import { linkRef } from '../ops/external-ref.ts';
+import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { InstitutionDashboard, type Dashboard } from './dashboard.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -95,3 +97,21 @@ describe('the dashboard counts money set aside for a payout as the institution\'
   });
 });
 
+describe('the dashboard counts who a run pays (T-2304, TST-INS-029, TST-INS-003)', () => {
+  it('a verified member who holds a per-diem account is not counted at an institution on the ledger rail', async () => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Student V', $3, 'verified')`, [id, OHR, uuidv7(NOW)]);
+    await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: id, provider: 'simulator', externalId: `acct-${id}` });
+    expect(((await get('finance')).body as Dashboard).upcomingRuns.map((x) => x.memberCount)).toEqual([5, 5]);
+  });
+
+  it('each upcoming run shows the count the payer gives for its cohort', async () => {
+    const [a, b] = [uuidv7(NOW), uuidv7(NOW)];
+    const inst = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Count', 'US')`, [inst]);
+    await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $3, 'A', 100, 'USD', 'weekly', '[]', $4), ($2, $3, 'B', 100, 'USD', 'weekly', $5, $4)`, [a, b, inst, uuidv7(NOW), JSON.stringify(['one', 'two'])]);
+    const payable = { payableCounts: async (_i: string, filters: readonly (readonly string[])[]) => filters.map((f) => (f.length === 0 ? 7 : f.length)) };
+    const d = await new InstitutionDashboard({ db, accounts: app.services.accounts, staffOf: async () => undefined, payable }).read(inst, NOW);
+    expect(Object.fromEntries(d.upcomingRuns.map((x) => [x.scheduleId, x.memberCount]))).toEqual({ [a]: 7, [b]: 2 });
+  });
+});

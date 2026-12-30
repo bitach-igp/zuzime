@@ -7,15 +7,18 @@ import { ApprovalService } from '../../approvals/service.ts';
 import { AuditService } from '../../audit/service.ts';
 import { AccountService } from '../../ledger/accounts.ts';
 import { PostgresLedger } from '../../ledger/post.ts';
+import { linkRef } from '../../ops/external-ref.ts';
 import type * as marker from '../../ops/workflow-marker.ts';
+import { putMarker } from '../../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../../test-db.ts';
 import { decideKyb } from '../../test-institution.ts';
 import { TransferService } from '../../transfers/service.ts';
+import { PERDIEM_ACCOUNT_REF } from '../../wallet/member-accounts.ts';
 import { InstitutionCredit } from '../credit.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { PostgresAllowanceActivities, type AllowanceRailOptions } from './activities.ts';
-import { workflowId, type Preview } from './workflow.ts';
+import { preview, workflowId, type Preview } from './workflow.ts';
 
 // The attempt marker's write can be made to lose its seq once (a start that was beaten to it).
 const hook = vi.hoisted(() => ({ loseNextStarted: false }));
@@ -242,5 +245,60 @@ describe('the ledger rail meets a payment already started at the bank (TST-INS-0
     await expect(plain.payMember(s.p.workflowId, key, s.member, money(2500n, 'USD'))).rejects.toMatchObject({ name: 'PaymentRejected', reason: 'rail_conflict' });
     const j = await db.query('select 1 from ledger.journal where idempotency_key = $1', [`${key}:settle`]);
     expect(j.rowCount).toBe(0);
+  });
+});
+
+describe('who the ledger rail pays is unchanged (T-2304, TST-INS-029, TST-INS-003)', () => {
+  /** An institution with one member per status, each verified and active one holding a per-diem account, and a schedule over everyone. */
+  async function roster() {
+    const s = await setup();
+    await db.query(`update org.allowance_schedule set member_filter = '[]' where id = $1`, [s.scheduleId]);
+    const party: Record<string, string> = {};
+    for (const status of ['invited', 'verified', 'active', 'removed']) {
+      party[status] = uuidv7();
+      const enrolment = uuidv7();
+      await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, $4)`, [enrolment, s.id, party[status], status]);
+      await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: 'crowded', externalId: `acct-${enrolment}` });
+    }
+    return { ...s, party };
+  }
+
+  it('flag off, no home, no binding or no options: active members only, whoever holds an account; on the per-diem rail the verified one too', async () => {
+    const s = await roster();
+    const only = [{ memberPartyId: s.party['active'] }];
+    const both = [s.party['active'], s.party['verified']].sort().map((memberPartyId) => ({ memberPartyId }));
+    expect(await withRails.listMembers(s.id, [])).toEqual(both);
+    expect(await withRails.listMembers(s.id, [s.party['verified']!])).toEqual([{ memberPartyId: s.party['verified'] }]);
+    expect(await plain.listMembers(s.id, [])).toEqual(only);
+    expect(await plain.payableCounts(s.id, [[], [s.party['verified']!]])).toEqual([1, 0]);
+    perDiemOn = false;
+    expect(await withRails.listMembers(s.id, [])).toEqual(only);
+    perDiemOn = true;
+    hasHome = false;
+    expect(await withRails.listMembers(s.id, [])).toEqual(only);
+    hasHome = true;
+    port = {};
+    expect(await withRails.listMembers(s.id, [])).toEqual(only);
+    port = new MemberAccountSimulator();
+  });
+
+  it('a date that ran on the ledger lists active members only after the flag turns on', async () => {
+    const s = await roster();
+    await putMarker(db, { kind: 'allowance_rail', subjectId: s.scheduleId, seq: day('2026-12-10'), value: 'ledger' });
+    expect(await withRails.forRun(s.scheduleId, '2026-12-10').listMembers(s.id, [])).toEqual([{ memberPartyId: s.party['active'] }]);
+  });
+
+  it('a list made for the per-diem rail never starts on the ledger: the rail turned between the two, so it is refused with no marker', async () => {
+    const s = await roster();
+    const master = await accounts.institutionAccount(s.id, 'USD');
+    const partner = await accounts.systemAccount('partner_settlement', 'USD');
+    await ledger.post({ idempotencyKey: `fund-${s.id}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'USD', amountMinor: 9000n }, { accountId: master, currency: 'USD', amountMinor: -9000n }], metadata: { institutionId: s.id } });
+    const p = await preview(withRails, s.scheduleId, '2026-12-10');
+    expect(p.memberCount).toBe(2);
+    perDiemOn = false;
+    await expect(withRails.startRun(p)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await markers('allowance_rail', s.scheduleId)).toEqual([]);
+    await expect(withRails.startRun(await preview(withRails, s.scheduleId, '2026-12-10'))).resolves.toBe(0);
+    perDiemOn = true;
   });
 });

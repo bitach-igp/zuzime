@@ -420,6 +420,41 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect((await listPd(inst.id)).find((x) => x.workflowId === wf)).toMatchObject({ paid: 1, failed: 1, pending: 0 });
   });
 
+  it('the preview, the run, the schedule and the dashboard count the same people: active, and verified with an account (T-2304)', async () => {
+    const inst = await institution(true);
+    const s = await pdSchedule(inst, 'USD', [true, false, true, false]);
+    // Pupil 0 is active with an account, 1 active without, 2 verified with, 3 verified without.
+    await db.query(`update org.member set status = 'verified' where institution_id = $1 and member_name in ('Pupil 2', 'Pupil 3')`, [inst.id]);
+    const all = uuidv7();
+    await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Everyone', 2500, 'USD', 'weekly', '[]', $3)`, [all, inst.id, uuidv7()]);
+    const schedules = ((await read(pd, pdFinance, `/institutions/${inst.id}/allowance-schedules`)).body as { items: { id: string; cohort: { memberCount: number } }[] }).items;
+    const upcoming = ((await read(pd, pdFinance, `/institutions/${inst.id}/dashboard`)).body as { upcomingRuns: { scheduleId: string; memberCount: number }[] }).upcomingRuns;
+    for (const id of [s.id, all]) {
+      const dry = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: true })).body as { memberCount: number; total: { minor: string }; rows: { memberName: string }[] };
+      expect(dry.rows.map((x) => x.memberName).sort()).toEqual(['Pupil 0', 'Pupil 1', 'Pupil 2']);
+      expect(BigInt(dry.total.minor)).toBe(7_500n);
+      const ran = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: false })).body as { memberCount: number; failures: number };
+      expect(ran.failures).toBe(1);
+      const counts = [dry.memberCount, ran.memberCount, schedules.find((x) => x.id === id)!.cohort.memberCount, upcoming.find((x) => x.scheduleId === id)!.memberCount];
+      expect(counts).toEqual([3, 3, 3, 3]);
+    }
+    // A member who becomes payable now is not added to a date that ran.
+    await db.query(`update org.member set status = 'active' where institution_id = $1 and member_name = 'Pupil 3'`, [inst.id]);
+    expect((await runPd(inst.id, { scheduleId: all, date: PD_DATE, dryRun: false })).body).toMatchObject({ memberCount: 3 });
+    expect((await db.query('select 1 from org.allowance_payment where workflow_id = $1', [workflowId(all, PD_DATE)])).rowCount).toBe(3);
+  });
+
+  it('a listed cohort can name a verified member with an account; any other member that is not active is refused by id (T-2304)', async () => {
+    const inst = await institution(true);
+    await pdSchedule(inst, 'USD', [true, true, false, true, true]);
+    const ids = (await db.query<{ id: string }>('select id from org.member where institution_id = $1 order by member_name', [inst.id])).rows.map((x) => x.id) as [string, string, string, string, string];
+    for (const [i, status] of [[1, 'verified'], [2, 'verified'], [3, 'invited'], [4, 'removed']] as const) await db.query('update org.member set status = $2 where id = $1', [ids[i], status]);
+    const make = (memberIds: string[]) =>
+      dispatch(pd, { method: 'POST', url: `/v1/institutions/${inst.id}/allowance-schedules`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `sched-${uuidv7()}`, 'x-step-up': pdStepUp }, rawBody: JSON.stringify({ name: 'Listed', amount: { minor: '2500', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'listed', memberIds } }), now: NOW });
+    expect(await make([ids[0], ids[1]])).toMatchObject({ status: 201, body: { cohort: { kind: 'listed', memberCount: 2 } } });
+    for (const other of [ids[2], ids[3], ids[4]]) expect(await make([ids[0], ids[1], other])).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', notActive: [other] } });
+  });
+
   it('an ILS schedule on the per-diem rail is refused 422 on the dry run and on the run, and no approval is asked for', async () => {
     const inst = await institution(true);
     const s = await pdSchedule(inst, 'ILS', [true, true]);
