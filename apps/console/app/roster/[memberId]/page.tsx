@@ -4,12 +4,14 @@ import { redirect } from 'next/navigation';
 import { fmt } from '../../../src/allowances.ts';
 import { codeOf, institutionApi, memberApi } from '../../../src/api.ts';
 import { getConfig } from '../../../src/config.ts';
+import { showFund } from '../../../src/fund-member.ts';
 import { showCard } from '../../../src/funder-link.ts';
 import { t } from '../../../src/i18n.ts';
 import { requestContext } from '../../../src/request.ts';
 import { cardPill, showCard as showPerDiem } from '../../../src/per-diem.ts';
 import { owed, spendView } from '../../../src/student.ts';
 import { FunderLink } from './FunderLink.tsx';
+import { FundMember } from './FundMember.tsx';
 import { PerDiem } from './PerDiem.tsx';
 
 export default async function StudentPage({ params }: { params: Promise<{ memberId: string }> }) {
@@ -24,7 +26,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
     if (!code) throw e;
     return <div className="card" role="status" data-testid="student-unavailable">{t(code === 'NOT_FOUND' ? 'student.notFound' : 'dash.unavailable', locale)}</div>;
   }
-  // Cards for finance and admins while their flag is on (wallet.funderLink, wallet.perDiem); a capabilities answer that fails leaves them off.
+  // Cards for finance and admins while their flag is on (wallet.funderLink, wallet.perDiem), and for finance alone to send money (T-2307); a capabilities answer that fails leaves them off.
   let features: Record<string, boolean> = {};
   try {
     features = (await memberApi(getConfig().CONSOLE_API_URL, access).capabilities()).features;
@@ -64,6 +66,7 @@ export default async function StudentPage({ params }: { params: Promise<{ member
       </div>
       {showCard(landing.role, features) ? <FunderLink locale={locale} memberId={memberId} /> : null}
       {s.member.perDiem && showPerDiem(landing.role, features, s.member.status) ? <PerDiem key={memberId} locale={locale} memberId={memberId} state={s.member.perDiem} /> : null}
+      {showFund(landing.role, landing.institution.market, features, s.member) ? <FundMember key={`fund-${memberId}`} locale={locale} memberId={memberId} memberName={s.member.name} /> : null}
     </>
   );
 }
