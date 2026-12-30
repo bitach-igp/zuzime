@@ -6,28 +6,37 @@
 // - a recorded payment of the last 30 days that the provider now lists as declined or refunded, or as paid again after that: T-0652 records it and opens the fee's case (T-2018);
 // - a row with no provider payment (a payment recorded yesterday that the provider does not list);
 // - an amount mismatch between the provider's payment and our row;
-// - an outbound debit that no US funding request accounts for.
+// - an outbound debit that no US funding request and no per-diem allowance accounts for (T-2320, below).
 // Each break is one `recon_break` case keyed by the provider's reference and the reason, so a rerun opens none. An institution the provider
 // does not answer for is retried with back-off, then gets ONE case for the day, not one per row; the rest of the institutions still run.
 // Breaks are never corrected here. The run is late if it finishes after 06:00 Israel time, and a case says so (RUN-03).
 // Pooled platform accounts have no account of their own to read. A debit is known when it carries one of our provider payment references. The
 // institution's ZUZ- reference is public, so on its own it proves nothing: it explains a debit only for a request that went out, of exactly
 // that amount, and each request explains one debit (provisional until Crowded answers how a transaction names an ACH). Everything else the
-// bank reports going out is reported, as the card asks. A day lost to an outage is reconciled on the next run that can read the account.
+// bank reports going out is reported, as the card asks.
+// The feed lists every account of the institution (T-2320). A debit on one of its stored per-diem accounts is the member's own spending: no break, and it uses up
+// nothing. A debit on the home account is also explained by one per-diem allowance transfer (`creditPerDiem`) of the same amount whose payment ref or whole memo
+// the row carries. The pair is kept in ops.workflow_marker, first writer wins, so one transfer explains one debit on every night. A debit that names no account,
+// or one we do not know, takes no allowance and its case says which. The bank's text is only compared. A day lost to an outage is reconciled on the next run that can read the account.
 import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import type { UsCollections } from '@zuz/api/institutions/us-collections';
 import type { Database } from '@zuz/api/db';
 import { openCase } from '@zuz/api/ops/cases';
 import { hostedReconCovers } from '@zuz/api/wallet/load-recon';
+import { getMarker, putMarker } from '@zuz/api/ops/workflow-marker';
+import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
+import { legMemo, PAYMENT_REF } from '@zuz/api/wallet/per-diem-leg';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { toWire } from '@zuz/domain';
-import { InstitutionBankingError, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
+import { InstitutionBankingError, type BankTransaction, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
 import { israelClock } from '../scheduler.ts';
 import { deadlineFor } from './recon.ts';
 
 export const US_BANKING_RECON_FLAG = 'institutions.usBankingRecon';
 const INTENT_REF = 'fee_item_us_intent';
 const FUNDING_REF = 'institution_us_funding';
+/** ops.workflow_marker: the subject is the allowance transfer, the value and the claim are the ref of the one bank transaction it explains (T-2320). */
+const ALLOWANCE_PAIR = 'us_recon_allowance';
 const READ_BACK_MS = 30 * 86_400_000;
 /** Tries (with 1s, 2s back-off between them) before an institution's outage becomes its case. */
 const ATTEMPTS = 3;
@@ -47,6 +56,22 @@ interface Account {
   entity_ref: string;
   provider: string;
   market: Market;
+}
+
+/** A per-diem allowance that went out (T-2320). `pair` is the transaction it already explains. */
+interface Allowance {
+  id: string;
+  amount: bigint;
+  memo: string;
+  paymentRef: string | undefined;
+  pair: string | undefined;
+}
+
+/** Whether the bank's text holds the whole of `ref`: beside it stands no character that a key can have, so a ref inside a longer one is no match. */
+function holds(text: string, ref: string): boolean {
+  const inKey = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9._:-]/.test(c);
+  for (let i = text.indexOf(ref); i >= 0; i = text.indexOf(ref, i + 1)) if (!inKey(text[i - 1]) && !inKey(text[i + ref.length])) return true;
+  return false;
 }
 
 /** The instant an Israel calendar day starts (UTC+2 or UTC+3). */
@@ -210,10 +235,13 @@ export class UsBankingRecon {
       if (row && BigInt(row.amount_minor) !== p.amount.minor) await open(p.paymentRef, 'amount_mismatch', { provider: toWire(p.amount), recorded: { minor: row.amount_minor, currency: 'USD' } });
     }
 
-    // Outbound: every debit the bank reports must be one of our funding requests.
+    // Outbound: every debit the bank reports must be a member's own spending, one of our funding requests or one of our per-diem allowances.
     const known = await this.knownOutbound(a);
+    const perDiem = await this.perDiemAccounts(a);
+    const home: BankTransaction[] = [];
     for await (const t of port.transactions({ entityRef: a.entity_ref, from, to })) {
       if (t.kind !== 'debit' || t.postedAt < from || t.postedAt >= to) continue;
+      if (t.account && !t.account.home && perDiem.has(t.account.ref)) continue;
       if (known.paymentRefs.has(t.transactionRef) || [...known.paymentRefs].some((k) => k.length >= 6 && t.description.includes(k))) continue;
       // The ZUZ- reference is public: it explains a debit only for a request that went out, of exactly this amount, and one request explains one debit.
       const req = known.requests.find((r) => !r.used && r.amount === t.amount.minor && t.description.includes(r.reference));
@@ -221,9 +249,61 @@ export class UsBankingRecon {
         req.used = true;
         continue;
       }
-      await open(t.transactionRef, 'outbound_without_request', { amount: toWire(t.amount) });
+      if (t.account?.home) home.push(t);
+      else await open(t.transactionRef, 'outbound_without_request', { amount: toWire(t.amount), account: t.account ? 'not_known' : 'not_named' });
     }
+    for (const t of await this.withoutAllowance(a, home)) await open(t.transactionRef, 'outbound_without_request', { amount: toWire(t.amount) });
     return found;
+  }
+
+  /** The per-diem accounts stored for the institution's enrolments, under the provider of its link. */
+  private async perDiemAccounts(a: Account): Promise<Set<string>> {
+    const r = await this.db.query<{ ref: string }>(
+      `select x.external_id as ref from ops.external_ref x join org.member m on m.id = x.entity_id where x.entity_type = $1 and x.provider = $2 and m.institution_id = $3`,
+      [PERDIEM_ACCOUNT_REF, a.provider, a.institution_id],
+    );
+    return new Set(r.rows.map((x) => x.ref));
+  }
+
+  /** The debits of the home account that no allowance explains. One transfer takes one debit, now and on every later night. */
+  private async withoutAllowance(a: Account, debits: BankTransaction[]): Promise<BankTransaction[]> {
+    if (debits.length === 0) return [];
+    const allowances = await this.allowances(a);
+    const left: BankTransaction[] = [];
+    // The debit that the fewest transfers fit chooses first, so one that fits two never takes the only transfer of another.
+    const fits = debits.map((t) => {
+      // The payment ref where the row carries one, and otherwise the memo.
+      const byRef = allowances.filter((x) => x.paymentRef !== undefined && (t.transactionRef === x.paymentRef || holds(t.description, x.paymentRef)));
+      const named = byRef.length > 0 ? byRef : allowances.filter((x) => holds(t.description, x.memo));
+      return { t, by: named.filter((x) => t.amount.currency === 'USD' && x.amount === t.amount.minor) };
+    });
+    for (const { t, by } of fits.sort((p, q) => p.by.length - q.by.length)) {
+      let explained = by.some((x) => x.pair === t.transactionRef);
+      for (const x of by) {
+        if (explained) break;
+        if (x.pair !== undefined) continue;
+        // A lost race: another run holds this transfer or this debit. The pair that was kept says whether it is this one.
+        const kept = await putMarker(this.db, { kind: ALLOWANCE_PAIR, subjectId: x.id, value: t.transactionRef, claim: t.transactionRef });
+        x.pair = kept ? t.transactionRef : await getMarker(this.db, ALLOWANCE_PAIR, x.id);
+        explained = x.pair === t.transactionRef;
+      }
+      if (!explained) left.push(t);
+    }
+    return left;
+  }
+
+  /** The institution's own per-diem allowances that are with the bank or done, in the order they were made. */
+  private async allowances(a: Account): Promise<Allowance[]> {
+    const r = await this.db.query<{ id: string; key: string; amount_minor: string; payment_ref: string | null; pair: string | null }>(
+      `select t.id, t.idempotency_key as key, t.amount_minor::text, p.external_id as payment_ref, w.value as pair
+         from ops.transfer t
+         join org.member m on m.id::text = split_part(t.note, ':', 2) and m.institution_id = $1
+         left join ops.external_ref p on p.entity_type = $2 and p.entity_id = t.id and p.provider = $3
+         left join ops.workflow_marker w on w.kind = $4 and w.subject_id = t.id and w.seq = 0
+        where t.kind = 'allowance' and t.note like 'pda1:%' and t.state in ('submitted', 'settled') and t.currency = 'USD' order by t.created_at, t.id`,
+      [a.institution_id, PAYMENT_REF, a.provider, ALLOWANCE_PAIR],
+    );
+    return r.rows.map((x) => ({ id: x.id, amount: BigInt(x.amount_minor), memo: legMemo(x.key), paymentRef: x.payment_ref ?? undefined, pair: x.pair ?? undefined }));
   }
 
   /** Which of these provider payment refs have a recorded row of this kind. */

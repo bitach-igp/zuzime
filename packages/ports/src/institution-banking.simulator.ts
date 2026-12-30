@@ -290,13 +290,17 @@ export class InstitutionBankingSimulator implements InstitutionBankingPort {
     return a.status;
   }
 
-  /** Control hook: a transaction posts on the account (a credit adds to the balance, a debit takes from it). */
-  post(entityRef: string, kind: 'credit' | 'debit', amount: Money, description: string): BankTransaction {
+  /**
+   * Control hook: a transaction posts on the account (a credit adds to the balance, a debit takes from it). With `account` the row belongs to that other
+   * account of the entity, with null it names none; neither touches the balance (T-2320).
+   */
+  post(entityRef: string, kind: 'credit' | 'debit', amount: Money, description: string, account?: string | null): BankTransaction {
     requireUsd(amount);
     const e = this.entity(entityRef);
-    if (kind === 'debit' && e.balance < amount.minor) fail('VALIDATION_FAILED', 'Insufficient funds in the account');
-    e.balance += kind === 'credit' ? amount.minor : -amount.minor;
-    const t: BankTransaction & { entityRef: string } = { entityRef, transactionRef: this.ids.txn.next(), kind, amount, postedAt: this.clock.now(), description };
+    const home = account === undefined;
+    if (home && kind === 'debit' && e.balance < amount.minor) fail('VALIDATION_FAILED', 'Insufficient funds in the account');
+    if (home) e.balance += kind === 'credit' ? amount.minor : -amount.minor;
+    const t: BankTransaction & { entityRef: string } = { entityRef, transactionRef: this.ids.txn.next(), kind, amount, postedAt: this.clock.now(), description, ...(account === null ? {} : { account: { ref: account ?? e.accountRef, home } }) };
     this.ledger.push(t);
     const { entityRef: _e, ...out } = t;
     return out;
