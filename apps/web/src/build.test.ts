@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { APP_IDS } from './app-ids.ts';
 import { buildFixture, fixtureItems, type FixtureBuild } from './build-fixture.ts';
+import { COPY, offersIn } from './copy.ts';
+import { JOIN_COPY } from './join-copy.ts';
 import { DOC_KEYS, OPTIONAL_DOC_KEYS } from './legal.ts';
 import { auditCss, auditHtml, internalPaths, unresolvedPaths, webOriginPaths } from './static-audit.ts';
 
@@ -16,6 +18,16 @@ const PRODUCT_ORIGIN = new URL(String(LISTING.marketingUrl)).origin;
 
 /** The pages of a build: the html files, as the paths a browser asks for. */
 const pagesOf = (site: FixtureBuild) => site.files.filter((f) => f.endsWith('.html') && !f.startsWith('server/') && !f.startsWith('cache/'));
+
+/** A link can still reach these three, so they keep their words (T-2313). */
+const KEEP_THEIR_WORDS = ['r.html', 'payment/done.html', 'payment/not-completed.html'];
+
+/** What a page offers that phase 1 does not do: read in the markup (a description, a `data-` text) and in the text without its tags. */
+const offersOnPage = (html: string): string[] => {
+  // The join page says that the person does NOT add money: that exact line is the one exception.
+  const rest = [JOIN_COPY.en.noticeFunds, JOIN_COPY.he.noticeFunds].reduce((h, line) => h.replaceAll(line, ''), html);
+  return [...new Set([rest, rest.replace(/<[^>]*>/g, ' ')].flatMap(offersIn))];
+};
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 delete process.env.JOIN_NOTICE; // the fixture build inherits the environment, and these tests set their own
@@ -72,6 +84,31 @@ describe('the static site, built from a fixture legal API', () => {
     expect(landing).toContain('<section lang="he" dir="rtl"');
     expect(landing).toContain('href="/support"');
     expect(site.read('support.html')).toMatch(/href="mailto:support@zuzime\.com"/);
+  });
+
+  it('no built page offers what phase 1 does not do, in either language, and none names the banking partner or a wallet brand (T-2313)', () => {
+    const pages = pagesOf(site);
+    expect(pages).toEqual(expect.arrayContaining(['index.html', 'support.html', 'welcome.html', 'delete-account.html', 'legal.html', 'auth/social.html', ...KEEP_THEIR_WORDS]));
+    for (const f of pages) {
+      const html = site.read(f);
+      if (!KEEP_THEIR_WORDS.includes(f)) expect(offersOnPage(html), f).toEqual([]);
+      expect(html, f).not.toMatch(/crowded/i);
+      expect(html, f).not.toMatch(/(?:apple|google|samsung) (?:pay|wallet)/i);
+    }
+  });
+
+  it('the check of the built pages bites: a planted "send money" fails, in the text, across tags, and in the description (T-2313)', () => {
+    const html = site.read('index.html');
+    expect(offersOnPage(html.replace('</main>', '<p>Send money</p></main>'))).toEqual(['send money']);
+    expect(offersOnPage(html.replace('</main>', '<p><b>Send</b> money</p></main>'))).toEqual(['send money']);
+    expect(offersOnPage(html.replace('</main>', '<p>אפשר לשלוח כסף</p></main>'))).toEqual(['send money']);
+    expect(offersOnPage(html.replace(/(<meta name="description" content=")/, '$1Send money. '))).toEqual(['send money']);
+  });
+
+  it('the landing line is on the landing page in both languages, and the English one is the description for search (T-2313)', () => {
+    const html = site.read('index.html');
+    for (const lang of ['en', 'he'] as const) expect(html).toContain(`<p class="lead">${COPY[lang].tagline}</p>`);
+    expect(html).toContain(`<meta name="description" content="${COPY.en.tagline}"`);
   });
 
   it('the two association files parse as JSON and name the ids of the one config module', () => {
