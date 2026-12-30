@@ -1575,3 +1575,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
+| [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
