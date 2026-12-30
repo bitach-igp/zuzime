@@ -1608,5 +1608,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1731) |
 | [T-2317](T-2317.md) | INS | BLOCKED: the join page follows its flag in production (after T-2187, T-2280, T-2290, T-2291, T-2292, T-2297, T-2300, T-2302, T-2303, T-2316) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
-| [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (#PENDING) |
+| [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (#1736) |
 | [T-2320](T-2320.md) | INS | The nightly US reconciliation matches a per-diem credit to its transfer (after T-2298; reviewer-money) | REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1733) |
