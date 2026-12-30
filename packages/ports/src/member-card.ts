@@ -104,10 +104,11 @@ export interface MemberCardDetailsToken {
 
 export interface MemberCardDetailsPort {
   /**
-   * A new token for an active or a frozen card; it ends the one given before. A closed, lost or stolen card is `ILLEGAL_TRANSITION`, a ref that is not
-   * a card of this port `UNKNOWN_CARD`. Takes no key: each call is a new token.
+   * A new token for an active or a frozen card; it ends the one given before. The token is the holder's, so `ownerRef` (the owner ref `MemberAccountPort`
+   * answered when the account was opened) must name the contact that holds the card: any other card or owner is `UNKNOWN_CARD`. A closed, lost or stolen
+   * card is `ILLEGAL_TRANSITION`. Takes no key: each call is a new token.
    */
-  detailsToken(cardRef: string): Promise<MemberCardDetailsToken>;
+  detailsToken(cardRef: string, ownerRef: string): Promise<MemberCardDetailsToken>;
 }
 
 export type MemberCardErrorCode = 'VALIDATION_FAILED' | 'UNKNOWN_CARD' | 'ILLEGAL_TRANSITION' | 'IDEMPOTENCY_CONFLICT' | 'PROVIDER_UNAVAILABLE';

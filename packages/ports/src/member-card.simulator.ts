@@ -31,6 +31,8 @@ import {
 } from './member-card.ts';
 
 interface Card {
+  /** The contact that holds it, `o:<chapter>:<contact>`. */
+  owner: string;
   status: MemberCardStatus;
   /** Status changes applied through the port. */
   applied: number;
@@ -65,6 +67,7 @@ export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPor
   private readonly down = new Set<string>();
   private readonly lose = new Set<string>();
   private readonly ids = new Sequence('card');
+  private readonly contactIds = new Sequence('contact');
   private readonly authIds = new Sequence('auth');
   /** In the order made. */
   private readonly auths: Authorization[] = [];
@@ -96,8 +99,9 @@ export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPor
     return { status: this.cardOf(cardRef).status };
   }
 
-  async detailsToken(cardRef: string): Promise<MemberCardDetailsToken> {
-    const { status } = this.cardOf(cardRef);
+  async detailsToken(cardRef: string, ownerRef: string): Promise<MemberCardDetailsToken> {
+    const { status, owner } = this.cardOf(cardRef);
+    if (ownerRef !== owner) fail('UNKNOWN_CARD', 'Unknown card');
     if (status !== 'active' && status !== 'frozen') fail('ILLEGAL_TRANSITION', 'The card has ended');
     if (this.down.delete(cardRef)) fail('PROVIDER_UNAVAILABLE', 'The card provider is not available');
     const t = { token: `sim_details_${randomBytes(24).toString('hex')}`, expiresAt: new Date(this.clock.now().getTime() + DETAILS_TTL_MS).toISOString() };
@@ -146,6 +150,11 @@ export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPor
 
   // Controls: the vendor's side, for tests.
 
+  /** The owner ref of the contact that holds the card: each card has its own. */
+  ownerOf(cardRef: string): string {
+    return this.cardOf(cardRef).owner;
+  }
+
   detailsTokenLive(token: string): boolean {
     return [...this.details.values()].some((t) => t.token === token && Date.parse(t.expiresAt) > this.clock.now().getTime());
   }
@@ -154,7 +163,7 @@ export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPor
   addCard(chapter: string, status: MemberCardStatus = 'active'): string {
     if (typeof chapter !== 'string' || !CHAPTER.test(chapter)) fail('VALIDATION_FAILED', 'The chapter is not valid');
     const ref = `k:${chapter}:${this.ids.next()}`;
-    this.cards.set(ref, { status, applied: 0 });
+    this.cards.set(ref, { owner: `o:${chapter}:${this.contactIds.next()}`, status, applied: 0 });
     return ref;
   }
 

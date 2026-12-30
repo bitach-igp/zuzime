@@ -34,23 +34,25 @@ memberCardDetailsContract('simulator', () => new MemberCardSimulator(), {
   addCard: (p, status) => sim(p).addCard('chapter-one', status),
   setStatus: (p, ref, status) => sim(p).setStatus(ref, status),
   applied: (p, ref) => sim(p).applied(ref),
+  ownerOf: (p, ref) => sim(p).ownerOf(ref),
 });
 
 describe('MemberCardSimulator details token (T-2280, TST-CRD-002)', () => {
   it('a new token ends the one before it, a token expires on the clock, and an outage gives none', async () => {
     const clock = fixedClock('2026-12-30T09:00:00Z') as AdvanceableClock;
     const s = new MemberCardSimulator({ clock });
+    const ask = (ref: string) => s.detailsToken(ref, s.ownerOf(ref));
     const card = s.addCard('ch-1');
-    const other = await s.detailsToken(s.addCard('ch-1'));
-    const first = await s.detailsToken(card);
+    const other = await ask(s.addCard('ch-1'));
+    const first = await ask(card);
     expect(s.detailsTokenLive(first.token)).toBe(true);
-    const second = await s.detailsToken(card);
+    const second = await ask(card);
     expect([first, second, other].map((t) => s.detailsTokenLive(t.token))).toEqual([false, true, true]);
     clock.advance(Date.parse(second.expiresAt) - clock.now().getTime());
     expect(s.detailsTokenLive(second.token)).toBe(false);
     s.outage(card);
-    await expect(s.detailsToken(card)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
-    expect(s.detailsTokenLive((await s.detailsToken(card)).token)).toBe(true);
+    await expect(ask(card)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(s.detailsTokenLive((await ask(card)).token)).toBe(true);
   });
 
   it('is found by its own guard, and a card port without the method is not', () => {

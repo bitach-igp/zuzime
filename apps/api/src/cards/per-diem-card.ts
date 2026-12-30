@@ -9,8 +9,8 @@
 // (keyed `{portKey}:notify`, so a replay sends nothing new); a failed or missing notice never fails or undoes the action. Nothing here logs,
 // and no answer, error, audit payload or notice holds the card ref, a card number, a name or an email; the phone is only the notice's `to`.
 //
-// `detailsToken` (T-2280, REQ-CRD-002) passes on the bank partner's short-lived token for its own card component, for an active or frozen card; an ended
-// one is 422, as `cardDetailsToken` answers. The audit row says who asked and for which enrolment, never the token. No notice: nothing changed.
+// `detailsToken` (T-2280, REQ-CRD-002) passes on the bank partner's short-lived token for its own card component, for an active or frozen card; the
+// token is the bank contact's, so the card must be held by the contact stored when the enrolment's account was opened, else the one NOT_FOUND. An ended card is 422, as `cardDetailsToken` answers. The audit row says who asked and for which enrolment, never the token. No notice: nothing changed.
 import { createHash } from 'node:crypto';
 import { DomainError, guarded, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { isMemberCardDetailsPort, isMemberCardPort, MEMBER_CARD_DOMAIN_CODE, MemberCardError, type MemberCardDetailsToken, type MemberCardErrorCode, type MemberCardPort, type MemberCardResult, type MemberCardStatus, type NotifyPort } from '@zuz/ports';
@@ -21,7 +21,7 @@ import type { SqlClient } from '../db.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
 import { refOf } from '../ops/external-ref.ts';
 
-import { PER_DIEM_FLAG } from '../wallet/member-accounts.ts';
+import { PER_DIEM_FLAG, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
 export const PERDIEM_CARD_REF = 'perdiem_card';
 export const NOTICE_FROZEN = 'card.perdiem.frozen';
 export const NOTICE_UNFROZEN = 'card.perdiem.unfrozen';
@@ -74,9 +74,11 @@ export class PerDiemCardService {
     const port: unknown = await guard(this.d);
     if (!isMemberCardDetailsPort(port)) throw new DomainError('FEATURE_OFF', 'Per-diem card details are not enabled');
     const ref = await ownCard(this.d, partyId, enrolmentId);
+    const owner = await refOf(this.d.db, PERDIEM_OWNER_REF, enrolmentId, this.d.provider);
+    if (!owner) throw new DomainError('NOT_FOUND', NOT_FOUND);
     const t = await call(async () => {
       try {
-        return await port.detailsToken(ref);
+        return await port.detailsToken(ref, owner);
       } catch (e) {
         if (e instanceof MemberCardError && e.code === 'ILLEGAL_TRANSITION') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
         throw e;

@@ -30,10 +30,10 @@
 //   of another card or a timestamp that is not a date fails the read whole (`PROVIDER_UNAVAILABLE`, fixed text). Only `id`, `cardId`, `amount`, `status`,
 //   `recurring`, `createdAt` and `merchant.mcc` are read; the merchant's name and location and the decline reason are never read. The ref is `a:<chapter>:<card>:<id>`.
 // - `detailsToken` (T-2280) reads the card, as above, and for an Active or Frozen one sends `POST /chapters/{c}/contacts/{contactId}/embedded-token` (no body;
-//   api-inventory 4.13) for the `contactId` that read named: never a contact from a caller. Only `accessToken` and `expiresIn` (seconds) of the answer are
-//   read; the expiry is counted from before the call. An answer that is not a token in the bearer alphabet with a positive whole number of seconds is
-//   `PROVIDER_UNAVAILABLE`, and so is every failure of that call, a 404 included (the card was just read). Checked against the fake only: that the vendor's
-//   component takes this token is README question 69. The token is returned once and is in no ledger, log or error.
+//   api-inventory 4.13). The token is the contact's, so the `contactId` that the read named must be the one in the stored owner ref (`o:<chapter>:<contact>`)
+//   of the same chapter; otherwise `UNKNOWN_CARD`, and no token is asked for. Only `accessToken` and `expiresIn` (seconds) of the answer are read; the expiry
+//   is counted from before the call. An answer that is not a token in the bearer alphabet with a whole number of seconds from 1 to `MAX_TOKEN_SECONDS` is
+//   `PROVIDER_UNAVAILABLE`, and so is every failure of that call, a 404 included (the card was just read). The token is returned once and is in no ledger, log or error.
 import {
   authorizationWindow,
   cardTransition,
@@ -78,6 +78,8 @@ const STATUSES = new Set<string>(Object.values(STATUS));
 const AUTH_STATUS: Record<string, MemberCardAuthorizationStatus> = { authorized: 'authorized', completed: 'completed', canceled: 'canceled', declined: 'declined' };
 /** The characters of a bearer token (RFC 6750); a JWT is made of them. */
 const TOKEN = /^[A-Za-z0-9._~+/=-]{1,8192}$/;
+/** The longest life a details token may have: it is short-lived by contract, so a longer one is not believed. */
+const MAX_TOKEN_SECONDS = 3600;
 const VENDOR_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 interface Target {
@@ -120,18 +122,20 @@ export class CrowdedMemberCards implements MemberCardPort, MemberCardDetailsPort
     return { status: await this.read(this.target(cardRef)) };
   }
 
-  async detailsToken(cardRef: string): Promise<MemberCardDetailsToken> {
+  async detailsToken(cardRef: string, ownerRef: string): Promise<MemberCardDetailsToken> {
     const t = this.target(cardRef);
+    const owner = parsePerDiemRef('o', ownerRef);
+    if (!owner || owner.chapterId !== t.chapterId) return fail('UNKNOWN_CARD', 'Unknown card');
     const { status, contactId } = await this.card(t);
     if (status !== 'active' && status !== 'frozen') return fail('ILLEGAL_TRANSITION', 'The card has ended');
     if (typeof contactId !== 'string' || !VENDOR_ID.test(contactId)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+    if (contactId !== owner.id) return fail('UNKNOWN_CARD', 'Unknown card');
     const asked = this.now().getTime();
     try {
       const d = (await this.c.post(`/chapters/${t.chapterId}/contacts/${contactId}/embedded-token`)).data;
       const token = isRecord(d) ? d['accessToken'] : undefined;
       const seconds = isRecord(d) ? d['expiresIn'] : undefined;
-      if (typeof token === 'string' && TOKEN.test(token) && typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0) {
-        // A date out of range throws here, and is refused below.
+      if (typeof token === 'string' && TOKEN.test(token) && typeof seconds === 'number' && Number.isInteger(seconds) && seconds > 0 && seconds <= MAX_TOKEN_SECONDS) {
         return { token, expiresAt: new Date(asked + seconds * 1000).toISOString() };
       }
     } catch {
