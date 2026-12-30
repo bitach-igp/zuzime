@@ -1574,3 +1574,32 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
+| [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for a holder of 14 or older (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
+| [T-2293](T-2293.md) | DOCS | The store records and the privacy table say that a holder can be 14 (after T-2291) | — | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2295](T-2295.md) | ADM | In production the API takes a flag's switch-on only with its checklist signed off (after T-2294) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2296](T-2296.md) | ADM | The production flag page saves its checklist (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2297](T-2297.md) | INF | The join paths have a rate rule of their own at the edge | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2298](T-2298.md) | PLT | One market's worker looks after the institutions of the other | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2300](T-2300.md) | INS | BLOCKED: the join page shows the approved terms and privacy lines before a person sends their details (after T-2291) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
+| [T-2301](T-2301.md) | INS | A person who already has an account can take their place at an institution from the join request | REQ-INS-031, REQ-INS-002 | phase 1 · P2 · SLICED 2026-12-30 |
+| [T-2302](T-2302.md) | AUTH | The first sign-in of a person an institution approved is not a recovery (after T-2280) | REQ-AUTH-003, REQ-AUTH-001, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2303](T-2303.md) | APP | The app welcomes a person whose institution already made their account (after T-2302) | REQ-AUTH-003, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2304](T-2304.md) | INS | A per-diem run pays a verified beneficiary whose account is open | REQ-INS-029, REQ-INS-003 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2305](T-2305.md) | INS | Funding beneficiaries' per-diems has a flag of its own (after T-2304) | REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2306](T-2306.md) | INS | The member page and the roster say whether a per-diem account and its card are open (after T-2279) | REQ-INS-019, REQ-WAL-002 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2307](T-2307.md) | INS | Finance funds one beneficiary from their page (after T-2304, T-2305, T-2306) | REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2309](T-2309.md) | INS | NEEDS OWNER: a non-profit reads where to send money to its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · NEEDS OWNER 2026-12-30 |
+| [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2311](T-2311.md) | ADM | NEEDS OWNER: how a control person's identity check is recorded for the first institutions (after T-2310) | REQ-INS-011 | phase 1 · P0 · NEEDS OWNER 2026-12-30 |
+| [T-2312](T-2312.md) | ADM | The new institution form asks for the country and says which currency follows | REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2315](T-2315.md) | APP | With only the per-diem on, the app and the listing name nothing that is off (after T-2280) | REQ-WAL-013, REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2317](T-2317.md) | INS | BLOCKED: the join page follows its flag in production (after T-2290, T-2291, T-2292, T-2297, T-2300, T-2302, T-2303, T-2316, T-2187) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
+| [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
