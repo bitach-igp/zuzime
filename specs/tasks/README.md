@@ -1573,8 +1573,8 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2187](T-2187.md) | PLT | The API and the worker get the addresses their links open (infra; reviewer-money) | REQ-INS-002, REQ-AGT-001 | BUILT 2026-12-30 (#1718, plan read). |
 | [T-2273](T-2273.md) | ADM | The flag page's switch-on checklist is informational outside production (after T-1642; reviewer-money) | REQ-ADM-002 | phase 1 · CODED 2026-12-29 (PR #1717); the review is owed. |
 | [T-2274](T-2274.md) | ADM | The web site has its support address and its join link (after T-0048, T-1109) | — | phase 1 · CODED 2026-12-29; the review is owed. |
-| [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30 (#1737); the review is owed. |
-| [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30 (#1737); the review is owed. |
+| [T-2275](T-2275.md) | SETUP | The store listing file holds the company contact details | — | phase 1 · CODED 2026-12-30; the review is owed. |
+| [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
 | [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
 | [T-2279](T-2279.md) | WAL | A per-diem is opened with its digital card, and the member's card read finds it (after T-1161, T-1162, T-1221; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (PR #1727); the review is owed. |
