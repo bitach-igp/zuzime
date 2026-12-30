@@ -8,7 +8,7 @@ no cookies, no analytics, no third-party scripts, no web fonts. (The parent port
 
 | URL | What |
 |---|---|
-| `/` | Landing, English and Hebrew, links to support and the legal index |
+| `/` | Landing, English and Hebrew, links to support and the legal index. Its one line, also the description for search, says what phase 1 does: a US dollar account and a virtual card that a non-profit funds. `NOT_OFFERED` in `src/copy.ts` lists what no page may offer, and `src/build.test.ts` holds every built page to it except `/r` and the two `/payment` pages (T-2313) |
 | `/support` | `mailto:` link; the address is the constant `SUPPORT_EMAIL` in `src/site-config.ts` |
 | `/delete-account` | How to close the account in the app (the store listing links it); the support contact; no statement about data (the slot in `src/copy.ts`) |
 | `/auth/social` | The https return address of a browser sign-in (T-2128), for a phone where the app did not take the link: says to go back to the app and try again. No script of its own beyond `/lang.js`, `no-referrer`, `noindex`, nothing from the address is shown |

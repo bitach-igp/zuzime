@@ -6,7 +6,7 @@ export type { Lang };
 export const COPY = {
   en: {
     brand: 'Zuz',
-    tagline: 'A membership for students in Israel, funded by their families: a dollar and shekel wallet and card, and a help line at any hour.',
+    tagline: 'A US dollar account and a virtual card for the people a non-profit supports, funded by the non-profit. Zuz is the app for it.',
     support: 'Contact support',
     legal: 'Legal documents',
     legalIntro: 'The texts in force. Each page shows the version and the date it came into force.',
@@ -14,7 +14,7 @@ export const COPY = {
     inForce: 'In force from',
     fingerprint: 'Text fingerprint (SHA-256)',
     supportTitle: 'Support',
-    supportBody: 'Write to us and we will answer by email. For anything urgent, use the help line inside the app.',
+    supportBody: 'Write to us and we will answer by email.',
     skip: 'Skip to the content',
     home: 'Home',
     langName: 'English',
@@ -41,7 +41,7 @@ export const COPY = {
   },
   he: {
     brand: 'Zuz',
-    tagline: 'חברות לתלמידים בישראל, במימון המשפחה: ארנק וכרטיס בדולר ובשקל, וקו עזרה בכל שעה.',
+    tagline: 'חשבון בדולר אמריקאי וכרטיס וירטואלי לאנשים שעמותה תומכת בהם, במימון העמותה. Zuz היא האפליקציה לכך.',
     support: 'פנייה לתמיכה',
     legal: 'מסמכים משפטיים',
     legalIntro: 'הנוסחים שבתוקף. כל עמוד מציג את הגרסה ואת התאריך שבו נכנסה לתוקף.',
@@ -49,7 +49,7 @@ export const COPY = {
     inForce: 'בתוקף מתאריך',
     fingerprint: 'טביעת אצבע של הנוסח (SHA-256)',
     supportTitle: 'תמיכה',
-    supportBody: 'כתבו לנו ונענה בדואר אלקטרוני. בדבר דחוף, השתמשו בקו העזרה שבאפליקציה.',
+    supportBody: 'כתבו לנו ונענה בדואר אלקטרוני.',
     skip: 'דלג לתוכן',
     home: 'דף הבית',
     langName: 'עברית',
@@ -84,3 +84,29 @@ export const COPY = {
 export const DELETE_ACCOUNT_DATA_SLOT: Record<Lang, string> = { en: '', he: '' };
 
 export const DIR: Record<Lang, 'ltr' | 'rtl'> = { en: 'ltr', he: 'rtl' };
+
+/**
+ * What the site must not offer while phase 1 does not do it, in English and Hebrew (T-2313). Only the tests read it: they hold the copy and
+ * every built page to it. When one of these goes on for members, its card takes the entry out together with the new words.
+ */
+const NOT_OFFERED: Readonly<Record<string, readonly RegExp[]>> = {
+  'send money': [
+    /\b(?:send|transfer|wire|wiring|move|moving)(?:s|ing|ring)?\s+(?:\w+\s+){0,2}(?:money|cash|funds|dollars|payments?)\b/i,
+    /(?:שלח|שליח|לשלוח|שולח|העבר|להעביר|מעביר)[א-ת]*\s+(?:[א-ת]+\s+)?(?:ה?כסף|כספים|דולר)/,
+  ],
+  'add money': [
+    /\b(?:add|load|deposit)(?:s|ing)?\s+(?:\w+\s+){0,2}(?:money|cash|funds|dollars)\b|\btop(?:ping)?[ -]?ups?\b/i,
+    /(?:הוספ|להוסיף|הוסיפ|מוסיפ|הפקד|להפקיד|מפקיד)[א-ת]*\s+(?:[א-ת]+\s+)?(?:ה?כסף|כספים|דולר)|טעינת|לטעון|הטענת/,
+  ],
+  'convert currency': [/\bconver(?:t|ts|ting|sion|sions)\b|\bcurrenc(?:y|ies)\b|\bexchange rates?\b/i, /המר(?:ה|ת|ות)(?![א-ת])|להמיר|ממיר|מטבע|שער חליפין/],
+  shekels: [/\bshekels?\b|\bILS\b|\bNIS\b|₪/i, /שקל|ש"ח|ש״ח/],
+  'money to Israel': [/\bto Israel\b/i, /לישראל/],
+  membership: [/\bmemberships?\b/i, /חברות(?![א-ת])|דמי חבר|מנוי/],
+  'help line': [/\bhelp ?lines?\b|\bhotlines?\b|\b(?:any|every) hour\b|\baround the clock\b|24\/7/i, /קו ה?עזרה|קו חם|בכל שעה|מסביב לשעון/],
+};
+
+/** The names of what `text` offers from the list above; empty means clean. */
+export const offersIn = (text: string): string[] =>
+  Object.entries(NOT_OFFERED)
+    .filter(([, words]) => words.some((w) => w.test(text)))
+    .map(([offer]) => offer);
