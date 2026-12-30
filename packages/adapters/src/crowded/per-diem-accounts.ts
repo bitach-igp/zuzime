@@ -22,7 +22,8 @@
 // - The account create asks for a digital card with the account (T-2279; seen on the sandbox 2026-12-06 for a new account). The create's answer does not
 //   name the card, so it is found on the card list (`filter[depositProduct][]=perdiem`, a per-diem card is hidden without it) by its `accountId`,
 //   its type and, where the row carries one, its `contactId`: exactly one digital card on the account is `cardRef`. None, two, an unreadable list or
-//   one cut short (`CARD_BOUND`) is no `cardRef` and no error: the account is open. A frozen or closed account's cards are not read.
+//   one cut short (`CARD_BOUND`) is no `cardRef` and no error: the account is open. A frozen or closed account's cards are not read. `cardOf` (T-2319)
+//   makes the same match later, for a card listed after the open; there a list that cannot be read to its end is PROVIDER_UNAVAILABLE.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
 // - A move is ONE book item. Its wire key is `bookWireKey('perdiem:move:', key)`, derived, so a resend sends the same one and the vendor
@@ -375,7 +376,7 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       }
       const id = accountId;
       const view = await this.call(() => readAccount(scope, id));
-      const cardId = view.status === 'open' ? await this.cardOn(chapter, id, binding.contactId) : undefined;
+      const cardId = view.status === 'open' ? await this.cardOn(chapter, id, binding.contactId).catch(() => undefined) : undefined;
       return { ownerRef, accountRef: perDiemRef('d', chapter, accountId), status: view.status, ...(cardId ? { cardRef: perDiemRef('k', chapter, cardId) } : {}) };
     } catch (e) {
       // An account we just made reading as another product is not an unknown ref of a caller's: it is the vendor.
@@ -384,18 +385,24 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     }
   }
 
-  /** The id of the ONE digital card on the account (see the header). Never throws: the account is open whatever the card list does. */
+  /** The card of an account already open (T-2319): the same match as the open's, but a list that cannot be read to its end is an error. */
+  async cardOf(accountRef: string, ownerRef: string): Promise<string | undefined> {
+    const account = parsePerDiemRef('d', accountRef);
+    const owner = parsePerDiemRef('o', ownerRef);
+    if (!account || !owner || owner.chapterId !== account.chapterId) return fail('UNKNOWN_ACCOUNT', 'Unknown account');
+    if ((await this.account(accountRef)).status !== 'open') return undefined;
+    const cardId = await this.call(() => this.cardOn(account.chapterId, account.id, owner.id));
+    return cardId ? perDiemRef('k', account.chapterId, cardId) : undefined;
+  }
+
+  /** The id of the ONE digital card on the account (see the header). Throws when the list fails or is cut short; the open answers without a card then. */
   private async cardOn(chapter: string, accountId: string, contactId: string): Promise<string | undefined> {
     // By id: a list that shifts between two pages can show one card twice.
     const ids = new Set<string | undefined>();
-    try {
-      for await (const c of this.c.list(chapterPath(chapter, 'cards'), { 'filter[depositProduct][]': 'perdiem' }, 100, CARD_BOUND)) {
-        if (!isRecord(c) || low(c['depositProduct']) !== 'perdiem' || low(c['type']) !== 'digital' || idOf(c['accountId']) !== accountId) continue;
-        if (c['contactId'] !== undefined && c['contactId'] !== null && idOf(c['contactId']) !== contactId) continue;
-        ids.add(idOf(c['cardId']));
-      }
-    } catch {
-      return undefined;
+    for await (const c of this.c.list(chapterPath(chapter, 'cards'), { 'filter[depositProduct][]': 'perdiem' }, 100, CARD_BOUND)) {
+      if (!isRecord(c) || low(c['depositProduct']) !== 'perdiem' || low(c['type']) !== 'digital' || idOf(c['accountId']) !== accountId) continue;
+      if (c['contactId'] !== undefined && c['contactId'] !== null && idOf(c['contactId']) !== contactId) continue;
+      ids.add(idOf(c['cardId']));
     }
     return ids.size === 1 ? [...ids][0] : undefined;
   }

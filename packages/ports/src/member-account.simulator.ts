@@ -3,7 +3,7 @@
 // PROVIDER_UNAVAILABLE; they apply on the first create only. Refs mimic Crowded's (T-1161): `h:<chapter>` home, `o:<chapter>:<contact>`,
 // `d:<chapter>:<account>`, `p:<chapter>:<payment>`, `k:<chapter>:<card>` (the digital card named with an account; MemberCardSimulator does not know it). Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
 // random per-instance key (as the Crowded key ledger does), so the keys, mobile index and subjects hold only keyed hashes and no name, email, mobile or date of birth is kept. The memo IS kept in the rows (`transactions` returns it); the privacy rule covers errors, logs and keys.
-// Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, losePaymentAnswer, pendingPayment, advance; read-only:
+// Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, listCards, losePaymentAnswer, pendingPayment, advance; read-only:
 // homeBalance, homeRows. A move is applied the moment it is accepted (a `pending` one too); the hold is always zero. Nothing here logs.
 import { createHmac, randomBytes } from 'node:crypto';
 import { money } from '@zuz/domain';
@@ -25,7 +25,10 @@ import {
 
 interface Account {
   ref: string;
+  ownerRef: string;
   cardRef: string;
+  /** The digital cards the provider lists on the account: `cardRef` alone unless `listCards` says otherwise. */
+  listed: string[];
   chapter: string;
   status: MemberAccountStatus;
   balance: bigint;
@@ -49,6 +52,7 @@ type Bound = { mac: string; subject: string } | { mac: string; paymentRef: strin
 
 const ID = '[A-Za-z0-9_-]{1,64}';
 const HOME = new RegExp(`^h:(${ID})$`);
+const OWNER = new RegExp(`^o:(${ID}):(${ID})$`);
 const ACCOUNT = new RegExp(`^d:(${ID}):(${ID})$`);
 const PAYMENT = new RegExp(`^p:(${ID}):(${ID})$`);
 const E164 = /^\+[1-9]\d{7,14}$/;
@@ -68,6 +72,9 @@ function validDate(s: string): boolean {
 function fail(code: ConstructorParameters<typeof MemberAccountError>[0], message: string): never {
   throw new MemberAccountError(code, message);
 }
+
+/** The card an answer names: the one digital card listed on an open account. */
+const cardField = (a: Account): { cardRef?: string } => (a.status === 'open' && a.listed.length === 1 ? { cardRef: a.listed[0]! } : {});
 
 export class MemberAccountSimulator implements MemberAccountPort {
   private readonly macKey = randomBytes(32);
@@ -126,7 +133,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
         if (email === 'outage@example.test') fail('PROVIDER_UNAVAILABLE', 'Simulated funding vendor outage');
         const ownerRef = `o:${home}:${this.contactIds.next()}`;
         const account: Account | undefined =
-          email === 'ownerfail@example.test' ? undefined : { ref: `d:${home}:${this.accountIds.next()}`, cardRef: `k:${home}:${this.cardIds.next()}`, chapter: home, status: email === 'frozen@example.test' ? 'frozen' : 'open', balance: 0n, rows: [] };
+          email === 'ownerfail@example.test' ? undefined : this.newAccount(home, ownerRef, email === 'frozen@example.test' ? 'frozen' : 'open');
         this.subjects.set(subjectKey, { ownerRef, account });
         this.mobiles.set(mobileKey, subjectKey);
         if (account) this.accounts.set(account.ref, account);
@@ -136,7 +143,13 @@ export class MemberAccountSimulator implements MemberAccountPort {
       subjectKey = bound.subject;
     }
     const s = this.subjects.get(subjectKey)!;
-    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status, ...(s.account.status === 'open' ? { cardRef: s.account.cardRef } : {}) } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
+    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status, ...cardField(s.account) } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
+  }
+
+  async cardOf(accountRef: string, ownerRef: string): Promise<string | undefined> {
+    const a = this.accountOf(accountRef);
+    if (typeof ownerRef !== 'string' || OWNER.exec(ownerRef)?.[1] !== a.chapter) fail('UNKNOWN_ACCOUNT', 'Unknown account');
+    return ownerRef === a.ownerRef ? cardField(a).cardRef : undefined;
   }
 
   async account(accountRef: string): Promise<MemberAccountView> {
@@ -243,6 +256,12 @@ export class MemberAccountSimulator implements MemberAccountPort {
     a.balance += delta.minor;
   }
 
+  /** What the provider lists on the account from now on (T-2319): its own digital card, none, that one and a second, or a physical one alone. */
+  listCards(accountRef: string, cards: 'one' | 'none' | 'two' | 'physical'): void {
+    const a = this.accountOf(accountRef);
+    a.listed = cards === 'one' ? [a.cardRef] : cards === 'two' ? [a.cardRef, `k:${a.chapter}:${this.cardIds.next()}`] : [];
+  }
+
   setStatus(accountRef: string, status: MemberAccountStatus): void {
     this.accountOf(accountRef).status = status;
   }
@@ -271,6 +290,11 @@ export class MemberAccountSimulator implements MemberAccountPort {
 
   homeRows(homeRef: string): MemberAccountTransaction[] {
     return this.home(this.homeOrFail(homeRef)).rows.map((r) => ({ ...r, amount: { ...r.amount } }));
+  }
+
+  private newAccount(chapter: string, ownerRef: string, status: MemberAccountStatus): Account {
+    const cardRef = `k:${chapter}:${this.cardIds.next()}`;
+    return { ref: `d:${chapter}:${this.accountIds.next()}`, ownerRef, cardRef, listed: [cardRef], chapter, status, balance: 0n, rows: [] };
   }
 
   private answer(bound: Bound): MoveResult {
