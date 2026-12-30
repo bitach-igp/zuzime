@@ -571,7 +571,7 @@ export function createRegistry(
       return l ? { ledger: l } : {};
     };
     const accounts = new CrowdedPerDiemAccounts({ client, hmacKey, now: () => clock.now(), ...ledger() });
-    const cards = new CrowdedMemberCards({ client, hmacKey, ...ledger() });
+    const cards = new CrowdedMemberCards({ client, hmacKey, now: () => clock.now(), ...ledger() });
     const bindingMode = member.binding ?? 'sandbox';
     if (bindingMode === 'live') member.warn?.(LIVE_BINDING_WARNING);
     for (const [capability, adapter] of [['member-account', accounts], ['member-card', cards]] as const) {

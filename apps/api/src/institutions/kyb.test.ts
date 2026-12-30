@@ -8,6 +8,8 @@
 // - a high-risk approval waits for a second compliance reviewer, never the proposer;
 // - decisions, checks and dispositions are insert-only, and a replayed key answers the same decision.
 // T-2115 (REQ-INS-011): a person's decision ends an earlier proposal, and a key is bound to the whole request.
+// T-2310 (REQ-INS-011): a later, linked entry of the same person takes the place of an unlinked one; its hits still count.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
@@ -15,7 +17,10 @@ import { AuditService } from '../audit/service.ts';
 import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
+import type { HttpRequest } from '../http.ts';
+import type { KybChecks } from './kyb-checks.ts';
 import { KybGate } from './kyb-gate.ts';
+import { kybHandlers } from './kyb-handlers.ts';
 import { InstitutionKyb, KYB_SWEEP_ACTOR, lockCredit } from './kyb.ts';
 
 let db: TestDatabase;
@@ -30,9 +35,15 @@ async function institution(name: string): Promise<string> {
   await db.query(`insert into org.institution (id, name, market) values ($1, $2, 'IL')`, [id, name]);
   return id;
 }
+/** An account in `status`. */
+async function account(status: 'pending' | 'active' | 'restricted' | 'closed'): Promise<string> {
+  const party = uuidv7();
+  await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, $4, $5)`, [party, randomBytes(32), randomBytes(16), status, NOW]);
+  return party;
+}
 /** A member with an approved KYC session at `tier`. */
 async function member(tier: 'T1' | 'T2'): Promise<string> {
-  const party = uuidv7();
+  const party = await account('active');
   await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, $3, 'IL', 'simulator', 'approved', $4, $4::timestamptz + interval '1 day', $4)`, [`kyc-${party}`, party, tier, NOW]);
   return party;
 }
@@ -57,6 +68,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   audit = new AuditService(db);
   kyb = new InstitutionKyb(db, new ApprovalService(db), audit);
+  await db.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'Cleo Example', $2, $3, 'active', 'invite', $4, $4)`, [CLEO.partyId, randomBytes(16), randomBytes(32), NOW]);
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -626,5 +638,199 @@ describe('a KYB decision stands on the record as it is (T-2115, TST-INS-011, TST
     await add();
     expect((await kyb.peopleAndChecks(inst)).people).toHaveLength(1);
     expect((await audit.list(inst, 10)).map((e) => e.action)).toEqual(['institution.kyb.person_add']);
+  });
+});
+
+describe('a later, linked entry takes the place of an unlinked one (T-2310, TST-INS-011)', () => {
+  const at = (seconds: number) => new Date(NOW.getTime() + seconds * 1000);
+  let keys = 0;
+  const key = () => `t2310-kyb-${++keys}`;
+  const DOV = { fullName: 'Dov Control', roles: ['control', 'signatory'] };
+  const add = async (inst: string, input: { fullName: string; roles: string[]; partyId?: string }, seconds: number) => (await kyb.addPerson(inst, input, key(), CLEO, at(seconds))).id;
+  const screen = async (inst: string, person: string) => {
+    for (const k of ['sanctions', 'pep'] as const) await check(inst, k, 'clear', person);
+  };
+  const low = { status: 'approved', risk: 'low' };
+  const blocked = async (inst: string) => {
+    const codes = (await kyb.record(inst)).blocking;
+    expect((await refusal(kyb.decide(inst, low, key(), CLEO, at(60)))).extra['blocking']).toEqual(codes);
+    return codes;
+  };
+  /** A record that only the unlinked Dov, screened clear, keeps from an approval. */
+  async function unlinked(): Promise<{ inst: string; dov: string }> {
+    const { inst } = await readyAmuta();
+    const dov = await add(inst, DOV, 1);
+    await screen(inst, dov);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${dov}`]);
+    return { inst, dov };
+  }
+
+  it('an unlinked control person blocks; the same person linked later does not, once that entry is screened', async () => {
+    const { inst, dov } = await unlinked();
+    const linked = await add(inst, { fullName: ' Dov Control ', roles: ['signatory', 'control'], partyId: await member('T2') }, 2);
+    // The screening read is the later entry's own.
+    expect(await blocked(inst)).toEqual([`sanctions_not_screened:${linked}`, `pep_not_screened:${linked}`]);
+    await screen(inst, linked);
+    const record = await kyb.record(inst);
+    expect(record.blocking).toEqual([]);
+    expect(record.people.map((p) => p.id)).toEqual(expect.arrayContaining([dov, linked]));
+    expect((await kyb.decide(inst, low, key(), CLEO, at(60))).decision).toMatchObject({ status: 'approved' });
+  });
+
+  it('an unlinked entry that was never screened asks for no screening once it is replaced', async () => {
+    const { inst } = await readyAmuta();
+    await add(inst, DOV, 1);
+    await screen(inst, await add(inst, { ...DOV, partyId: await member('T2') }, 2));
+    expect((await kyb.record(inst)).blocking).toEqual([]);
+  });
+
+  it('the later entry is held to the same rule: linked below T2 it blocks, and it is the one named', async () => {
+    const { inst } = await unlinked();
+    const linked = await add(inst, { ...DOV, partyId: await member('T1') }, 2);
+    await screen(inst, linked);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${linked}`]);
+  });
+
+  it('another name, other roles, another institution, an unlinked entry and an earlier linked one replace nothing', async () => {
+    const other = (await readyAmuta()).inst;
+    const { inst, dov } = await unlinked();
+    for (const [where, input] of [
+      [inst, { ...DOV, fullName: 'Dov Controll', partyId: await member('T2') }],
+      [inst, { ...DOV, fullName: 'dov control', partyId: await member('T2') }],
+      [inst, { ...DOV, roles: ['control'], partyId: await member('T2') }],
+      [inst, { ...DOV, roles: ['control', 'signatory', 'board'], partyId: await member('T2') }],
+      [inst, { ...DOV, roles: ['control', 'board'], partyId: await member('T2') }],
+      [other, { ...DOV, partyId: await member('T2') }],
+    ] as const) await screen(where, await add(where, { ...input, roles: [...input.roles] }, 2));
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${dov}`]);
+    const again = await add(inst, DOV, 3);
+    await screen(inst, again);
+    expect(await blocked(inst)).toEqual([dov, again].map((id) => `control_person_not_t2:${id}`));
+
+    const { inst: before } = await readyAmuta();
+    await screen(before, await add(before, { ...DOV, partyId: await member('T2') }, 1));
+    const late = await add(before, DOV, 2);
+    await screen(before, late);
+    expect(await blocked(before)).toEqual([`control_person_not_t2:${late}`]);
+  });
+
+  it('a linked entry is never replaced: a later one with another account leaves the first to be checked', async () => {
+    const { inst } = await readyAmuta();
+    const first = await add(inst, { ...DOV, partyId: await member('T1') }, 1);
+    const second = await add(inst, { ...DOV, partyId: await member('T2') }, 2);
+    for (const person of [first, second]) await screen(inst, person);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${first}`]);
+  });
+
+  it('an open hit and a true match on the earlier entry still block, whatever the later one is screened', async () => {
+    const { inst, dov } = await unlinked();
+    const hit = await check(inst, 'sanctions', 'hit', dov);
+    const pep = await check(inst, 'pep', 'hit', dov);
+    await screen(inst, await add(inst, { ...DOV, partyId: await member('T2') }, 2));
+    expect(await blocked(inst)).toEqual([`sanctions_hit_undisposed:${hit.id}`, `pep_hit_undisposed:${pep.id}`]);
+    await kyb.dispose(hit.id, { outcome: 'true_match', note: 'Confirmed' }, CLEO, at(3));
+    await kyb.dispose(pep.id, { outcome: 'true_match', note: 'Sits on the council' }, CLEO, at(3));
+    const barred = async () => (await refusal(kyb.decide(inst, low, key(), CLEO, at(60)))).extra['blocking'];
+    expect(await barred()).toEqual([`sanctions_true_match:${hit.id}`, 'pep_requires_high_risk']);
+    expect(await kyb.openSanctionsMatches(inst)).toEqual([hit.id]);
+    // The provider's later clear of that entry lifts the sanctions match; the PEP match still asks for high risk.
+    await check(inst, 'sanctions', 'clear', dov);
+    expect(await barred()).toEqual(['pep_requires_high_risk']);
+  });
+
+  it('the second reviewer is held to it too: a hit found on the replaced entry refuses the approval', async () => {
+    const { inst, dov } = await unlinked();
+    await screen(inst, await add(inst, { ...DOV, partyId: await member('T2') }, 2));
+    const { approval } = await kyb.decide(inst, { status: 'approved', risk: 'high' }, key(), CLEO, at(3));
+    const hit = await check(inst, 'sanctions', 'hit', dov);
+    expect((await refusal(kyb.approveDecision(approval!.id, CARL, at(4)))).extra['blocking']).toEqual([`sanctions_hit_undisposed:${hit.id}`]);
+    await kyb.dispose(hit.id, { outcome: 'false_positive', note: 'Another person' }, CLEO, at(5));
+    expect((await kyb.approveDecision(approval!.id, CARL, at(6))).decision).toMatchObject({ status: 'approved' });
+  });
+
+  it('compliance alone links a person: a member, and staff with any other role, are refused and nothing is written', async () => {
+    const inst = await institution('Yeshivat Example');
+    const { addAdminKybPerson } = kybHandlers(kyb, {} as KybChecks);
+    const body = { ...DOV, partyId: await member('T2') };
+    const post = (kind: 'staff' | 'member', roles: string[]) =>
+      addAdminKybPerson({ params: { id: inst }, body, headers: { 'idempotency-key': key() }, now: NOW, traceId: 't2310', principal: { kind, partyId: uuidv7(), roles } } as unknown as HttpRequest);
+    for (const [kind, roles] of [['staff', ['admin']], ['staff', ['support', 'finance', 'ops', 'admin']], ['member', ['compliance']]] as const) {
+      expect(await post(kind, [...roles])).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
+    }
+    expect((await kyb.peopleAndChecks(inst)).people).toEqual([]);
+    expect(await audit.list(inst, 10)).toEqual([]);
+    expect(await post('staff', ['compliance'])).toMatchObject({ status: 201, body: { partyId: body.partyId } });
+  });
+
+  it('one linked entry takes one place: two people who share a name and roles each need their own, with its own check', async () => {
+    const { inst, dov } = await unlinked();
+    const namesake = await add(inst, DOV, 2);
+    await screen(inst, namesake);
+    const replaced = async () => (await kyb.record(inst)).people.filter((p) => p.replaced).map((p) => p.id);
+    await screen(inst, await add(inst, { ...DOV, partyId: await member('T2') }, 3));
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${namesake}`]);
+    expect(await replaced()).toEqual([dov]);
+    const second = await add(inst, { ...DOV, partyId: await member('T1') }, 4);
+    await screen(inst, second);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${second}`]);
+    expect(await replaced()).toEqual([dov, namesake]);
+    // An entry with no place left to take leaves a later unlinked one as it is.
+    await add(inst, { ...DOV, partyId: await member('T2') }, 5);
+    const later = await add(inst, DOV, 6);
+    expect(await replaced()).toEqual([dov, namesake]);
+    expect((await kyb.record(inst)).blocking).toContain(`control_person_not_t2:${later}`);
+  });
+
+  it('the audit entry of a linked person names the account by its id, and that of an unlinked one names none', async () => {
+    const inst = await institution('Yeshivat Example');
+    const partyId = await member('T2');
+    const linked = await add(inst, { ...DOV, partyId }, 1);
+    const plain = await add(inst, DOV, 2);
+    const payloads = (await audit.list(inst, 10)).map((e) => e.payload);
+    expect(payloads).toEqual(expect.arrayContaining([{ personId: linked, roles: DOV.roles, partyId }, { personId: plain, roles: DOV.roles }]));
+    expect(payloads).toHaveLength(2);
+  });
+
+  it('only an entry compliance added takes the place of another: one the applicant added replaces nothing', async () => {
+    const { inst, dov } = await unlinked();
+    const applicant = await member('T2');
+    const own = (await kyb.addPerson(inst, { ...DOV, partyId: applicant }, key(), { partyId: applicant, role: 'applicant' }, at(2))).id;
+    await screen(inst, own);
+    expect(await blocked(inst)).toEqual([`control_person_not_t2:${dov}`]);
+    expect((await kyb.record(inst)).people.filter((p) => p.replaced)).toEqual([]);
+    // Compliance linking the same person does, whoever added the unlinked entry.
+    await screen(inst, await add(inst, { ...DOV, partyId: applicant }, 3));
+    const record = await kyb.record(inst);
+    expect(record.blocking).toEqual([]);
+    expect(record.people.filter((p) => p.replaced).map((p) => p.id)).toEqual([dov]);
+
+    const { inst: another } = await readyAmuta();
+    const typed = (await kyb.addPerson(another, DOV, key(), { partyId: applicant, role: 'applicant' }, at(1))).id;
+    await add(another, { ...DOV, partyId: await member('T2') }, 2);
+    expect((await kyb.peopleAndChecks(another)).people.filter((p) => p.replaced).map((p) => p.id)).toEqual([typed]);
+  });
+
+  it('refuses an account that does not exist or is closed, naming the field, and writes nothing; a repeat of an earlier add still answers', async () => {
+    const inst = await institution('Yeshivat Example');
+    for (const partyId of [uuidv7(), CLEO.partyId, await account('closed')]) {
+      expect(await refusal(kyb.addPerson(inst, { ...DOV, partyId }, key(), CLEO, NOW))).toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'partyId' } });
+    }
+    expect((await kyb.peopleAndChecks(inst)).people).toEqual([]);
+    expect(await audit.list(inst, 10)).toEqual([]);
+    for (const status of ['pending', 'active', 'restricted'] as const) await kyb.addPerson(inst, { ...DOV, partyId: (await account(status)).toUpperCase() }, key(), CLEO, NOW);
+    const partyId = await account('active');
+    const k = key();
+    const first = await kyb.addPerson(inst, { ...DOV, partyId }, k, CLEO, NOW);
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [partyId]);
+    expect(await kyb.addPerson(inst, { ...DOV, partyId }, k, CLEO, NOW)).toEqual(first);
+    expect((await kyb.peopleAndChecks(inst)).people).toHaveLength(4);
+  });
+
+  it('a refused account id names its field and adds no one', async () => {
+    const inst = await institution('Yeshivat Example');
+    for (const partyId of ['not-a-uuid', '', 7, null]) {
+      expect(await refusal(kyb.addPerson(inst, { ...DOV, partyId }, key(), CLEO, NOW))).toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'partyId' } });
+    }
+    expect((await kyb.peopleAndChecks(inst)).people).toEqual([]);
   });
 });

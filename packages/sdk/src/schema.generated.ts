@@ -5500,6 +5500,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/per-diem/{id}/card/details-token": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Short-lived token for the bank partner's own component that shows my per-diem card
+         * @description REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the card number, expiry or code; the token is minted by the bank partner, which sets how long it lives, and a new one ends the one before. Given for an active or a frozen card; a closed, lost or stolen card answers 422 VALIDATION_FAILED. A member may ask five times a minute; the next answers 429 RATE_LIMITED with `retryAfterSeconds`. Another member's enrolment, an unknown id and an enrolment with no card all answer NOT_FOUND. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003) it answers 403 RECOVERY_HOLD with `restrictedUntil`. Behind wallet.perDiem.
+         */
+        readonly post: operations["perDiemCardDetailsToken"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/per-diem/{id}/card/status": {
         readonly parameters: {
             readonly query?: never;
@@ -7998,6 +8018,8 @@ export interface components {
             readonly kycTier?: "T1" | "T2";
             /** Format: uuid */
             readonly partyId?: string;
+            /** @description True when a later entry that compliance added, with the same name and roles and a linked account, took this unlinked one's place (T-2310; each such entry takes one place): an approval reads that entry, and a hit on this one still counts. Absent otherwise */
+            readonly replaced?: boolean;
             readonly roles: readonly ("board" | "control" | "signatory")[];
         };
         readonly KybRecord: {
@@ -11799,7 +11821,7 @@ export interface operations {
                     readonly fullName: string;
                     /**
                      * Format: uuid
-                     * @description The member, once they have signed up
+                     * @description The member, once they have signed up: an account that exists and is not closed, else 422 with field partyId
                      */
                     readonly partyId?: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];
@@ -18557,6 +18579,36 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["PerDiemCard"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly perDiemCardDetailsToken: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Details token */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** Format: date-time */
+                        readonly expiresAt: string;
+                        readonly token: string;
+                    };
                 };
             };
             readonly default: components["responses"]["Problem"];

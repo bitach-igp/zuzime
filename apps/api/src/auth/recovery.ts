@@ -23,11 +23,11 @@ import type { TokenPair, TokenService } from './tokens.ts';
 
 export const RECOVERY_HOLD_MS = 24 * 3_600_000;
 
-/** Actions blocked during the hold. Everything else (loads in, freezing or closing a card, lowering its limit, viewing, removing a sign-in method) stays open. */
-export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace' | 'card_physical_order' | 'card_activate';
+/** Actions blocked during the hold. Everything else (loads in, freezing or closing a card, lowering its limit, viewing (but not a per-diem card's number, T-2280), removing a sign-in method) stays open. */
+export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method' | 'card_unfreeze' | 'card_limit_raise' | 'card_replace' | 'card_physical_order' | 'card_activate' | 'card_details';
 export type OpenAction = 'load' | 'card_freeze' | 'view' | 'addon_purchase';
 
-const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace', 'card_physical_order', 'card_activate']);
+const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method', 'card_unfreeze', 'card_limit_raise', 'card_replace', 'card_physical_order', 'card_activate', 'card_details']);
 
 export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'>, action: RestrictedAction | OpenAction, now: Date): void {
   if (!RESTRICTED.has(action)) return;

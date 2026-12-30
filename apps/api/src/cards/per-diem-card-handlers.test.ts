@@ -1,6 +1,6 @@
 // TST-CRD-004 per-diem card routes (T-1222, REQ-CRD-004, REQ-CRD-005): list my per-diems, read my card, freeze and unfreeze (a fresh step-up to
 // unfreeze), behind `wallet.perDiem`, over dispatch(app), PGlite and the MemberCardSimulator.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberCardSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -9,10 +9,10 @@ import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
-import { linkRef } from '../ops/external-ref.ts';
+import { linkRef, refOf } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
 import { insertSend, mintSendIds, moveSend } from '../wallet/per-diem-send-store.ts';
 import { PERDIEM_CARD_REF } from './per-diem-card.ts';
 
@@ -59,7 +59,7 @@ async function person(app: App, phone: string): Promise<Person> {
 }
 
 /** An enrolment of `partyId` with a per-diem account and, unless `card` is false, an issued card. */
-async function enrol(partyId: string, o: { card?: boolean; account?: boolean; cardStatus?: 'active' | 'frozen'; institution?: string } = {}): Promise<{ enrolment: string; ref: string | undefined }> {
+async function enrol(partyId: string, o: { owner?: string | null; card?: boolean; account?: boolean; cardStatus?: 'active' | 'frozen'; institution?: string } = {}): Promise<{ enrolment: string; ref: string | undefined }> {
   const enrolment = uuidv7(NOW);
   await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, o.institution ?? institutionId, partyId]);
   if (o.account !== false) await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: PROVIDER, externalId: `a:${enrolment.slice(-12)}` });
@@ -67,6 +67,7 @@ async function enrol(partyId: string, o: { card?: boolean; account?: boolean; ca
   if (o.card !== false) {
     ref = sim.addCard('chapA', o.cardStatus ?? 'active');
     await linkRef(db, { entityType: PERDIEM_CARD_REF, entityId: enrolment, provider: PROVIDER, externalId: ref });
+    if (o.owner !== null) await linkRef(db, { entityType: PERDIEM_OWNER_REF, entityId: enrolment, provider: PROVIDER, externalId: o.owner ?? sim.ownerOf(ref) });
   }
   return { enrolment, ref };
 }
@@ -216,11 +217,15 @@ describe('per-diem card in the recovery hold (T-2122, TST-CRD-004)', () => {
     expect(await set('active', 'held-unfreeze-01')).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() } });
     expect(sim.applied(w.ref!)).toBe(1);
     expect((await read()).body).toEqual({ status: 'frozen' });
+    // T-2280: nor are the card's details shown.
+    const details = () => call(app, me, 'POST', `/v1/per-diem/${w.enrolment}/card/details-token`, { key: null, stepUp: true, now: clock.now() });
+    expect(await details()).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD' } });
 
     clock.advance(RECOVERY_HOLD_MS);
     tokens = await s.tokens.refresh(tokens.refreshToken, deviceId);
     me = await signedIn();
     expect(await set('active', 'held-unfreeze-01')).toMatchObject({ status: 200, body: { status: 'active' } });
+    expect((await details()).status).toBe(200);
   });
 });
 
@@ -324,5 +329,122 @@ describe('GET /per-diem: alsoSentFrom (TST-PAY-005, T-2048)', () => {
     expect(await elsewhere(caller)).toEqual([]);
     expect((await call(on, caller, 'GET', `/v1/per-diem/${w.enrolment}/sends`)).status).toBe(404);
     expect(await elsewhere(other)).toEqual([w.enrolment]);
+  });
+});
+
+// T-2280: the short-lived token that lets the bank partner's own component show the member their card (REQ-CRD-002).
+describe('POST /per-diem/{id}/card/details-token (T-2280, TST-CRD-002)', () => {
+  // Not `noa`: the recovery test above moves the shared store past the end of her step-up.
+  // One each test, as the calls of one member are counted.
+  let owner: Person;
+  let n = 0;
+  beforeEach(async () => {
+    owner = await person(on, `+9725012228${String(++n).padStart(2, '0')}`);
+  });
+  const details = (app: App, who: Person | undefined, enrolment: string, stepUp = true) => call(app, who, 'POST', `/v1/per-diem/${enrolment}/card/details-token`, { key: null, stepUp });
+  const codeOf = (r: { status: number; body?: unknown }) => [r.status, (r.body as { code: string }).code];
+  const trail = (enrolment: string) => db.query<{ actor_id: string; action: string; payload: unknown }>(`select actor_id, action, payload from audit.entry where subject = $1`, [enrolment]);
+
+  it.each(['active', 'frozen'] as const)('gives the holder of an open card (%s) a live token and its expiry, and records who asked without the token', async (cardStatus) => {
+    const w = await enrol(owner.partyId, { cardStatus });
+    const r = await details(on, owner, w.enrolment);
+    expect(r.status).toBe(200);
+    const body = r.body as { token: string; expiresAt: string };
+    expect(Object.keys(body).sort()).toEqual(['expiresAt', 'token']);
+    expect(sim.detailsTokenLive(body.token)).toBe(true);
+    expect(JSON.stringify(body)).not.toContain(w.ref!);
+    const rows = (await trail(w.enrolment)).rows;
+    expect(rows.map((x) => [x.actor_id, x.action])).toEqual([[owner.partyId, 'card.perdiem.details']]);
+    expect(JSON.stringify(rows)).not.toContain(body.token);
+    expect(JSON.stringify(rows)).not.toContain(w.ref!);
+  });
+
+  it('refuses without asking the bank: flag off (before the step-up), no bearer, no step-up', async () => {
+    const w = await enrol(owner.partyId);
+    const asked = vi.spyOn(sim, 'detailsToken');
+    try {
+      expect(codeOf(await details(off, owner, w.enrolment, false))).toEqual([404, 'FEATURE_OFF']);
+      expect(codeOf(await details(off, owner, w.enrolment))).toEqual([404, 'FEATURE_OFF']);
+      expect((await details(on, undefined, w.enrolment)).status).toBe(401);
+      expect(codeOf(await details(on, owner, w.enrolment, false))).toEqual([401, 'STEP_UP_REQUIRED']);
+      expect(asked).not.toHaveBeenCalled();
+    } finally {
+      asked.mockRestore();
+    }
+    expect((await trail(w.enrolment)).rows).toEqual([]);
+  });
+
+  it('answers one NOT_FOUND, without asking the bank, for another member\'s card, an unknown id, an ended enrolment and one with no card', async () => {
+    const theirs = await enrol(avi.partyId);
+    const none = await enrol(owner.partyId, { card: false });
+    const ended = await enrol(owner.partyId);
+    await db.query(`update org.member set status = 'removed' where id = $1`, [ended.enrolment]);
+    const asked = vi.spyOn(sim, 'detailsToken');
+    try {
+      const seen = new Set<unknown>();
+      for (const id of [theirs.enrolment, uuidv7(NOW), none.enrolment, ended.enrolment]) {
+        const r = await details(on, owner, id);
+        expect(codeOf(r)).toEqual([404, 'NOT_FOUND']);
+        seen.add((r.body as { detail?: string }).detail);
+      }
+      expect(seen.size).toBe(1);
+      expect(asked).not.toHaveBeenCalled();
+    } finally {
+      asked.mockRestore();
+    }
+  });
+
+  it.each(['closed', 'lost', 'stolen'] as const)('answers 422 for a %s card, as cardDetailsToken does', async (status) => {
+    const w = await enrol(owner.partyId);
+    sim.setStatus(w.ref!, status);
+    expect(codeOf(await details(on, owner, w.enrolment))).toEqual([422, 'VALIDATION_FAILED']);
+    expect((await trail(w.enrolment)).rows).toEqual([]);
+  });
+
+  it('answers 503 when the bank is out, and FEATURE_OFF for a binding that cannot give a token', async () => {
+    const w = await enrol(owner.partyId);
+    sim.outage(w.ref!);
+    const r = await details(on, owner, w.enrolment);
+    expect(codeOf(r)).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+    expect(JSON.stringify(r.body)).not.toContain(w.ref!);
+    Object.defineProperty(sim, 'detailsToken', { value: undefined, configurable: true });
+    try {
+      expect(codeOf(await details(on, owner, w.enrolment))).toEqual([404, 'FEATURE_OFF']);
+      expect((await call(on, owner, 'GET', `/v1/per-diem/${w.enrolment}/card`)).body).toEqual({ status: 'active' });
+    } finally {
+      delete (sim as unknown as Record<string, unknown>)['detailsToken'];
+    }
+  });
+
+  it('answers the same NOT_FOUND, with no audit row, for a card held by another contact than the enrolment\'s, or an enrolment with no contact on record', async () => {
+    const another = sim.ownerOf(sim.addCard('chapA'));
+    const swapped = await enrol(owner.partyId, { owner: another });
+    expect(await refOf(db, PERDIEM_OWNER_REF, swapped.enrolment, PROVIDER)).toBe(another);
+    const unbound = await enrol(owner.partyId, { owner: null });
+    for (const w of [swapped, unbound]) {
+      const r = await details(on, owner, w.enrolment);
+      expect(codeOf(r)).toEqual([404, 'NOT_FOUND']);
+      expect((r.body as { detail?: string }).detail).toBe('Card not found');
+      expect((await trail(w.enrolment)).rows).toEqual([]);
+    }
+  });
+
+  it('gives one member five tokens a minute, over all their cards; another member and the next minute are not held back', async () => {
+    const a = await enrol(owner.partyId);
+    const b = await enrol(owner.partyId);
+    const asked = vi.spyOn(sim, 'detailsToken');
+    try {
+      for (const w of [a, b, a, b, a]) expect((await details(on, owner, w.enrolment)).status).toBe(200);
+      const over = await details(on, owner, b.enrolment);
+      expect(codeOf(over)).toEqual([429, 'RATE_LIMITED']);
+      expect((over.body as { retryAfterSeconds?: number }).retryAfterSeconds).toBeGreaterThan(0);
+      expect(asked).toHaveBeenCalledTimes(5);
+    } finally {
+      asked.mockRestore();
+    }
+    const other = await person(on, '+972501222899');
+    expect((await details(on, other, (await enrol(other.partyId)).enrolment)).status).toBe(200);
+    const later = await call(on, owner, 'POST', `/v1/per-diem/${a.enrolment}/card/details-token`, { key: null, stepUp: true, now: new Date(NOW.getTime() + 60_000) });
+    expect(later.status).toBe(200);
   });
 });

@@ -9,6 +9,8 @@
 // Authorizations (T-1445): kept per card, listed by `authorizations` (window `[from, to)`, oldest first, ties in the order made). Hooks, the
 // vendor's side: `authorize(cardRef, amount, { mcc, status, recurring, at })` (`at` defaults to the clock; $0 is allowed; `declined` is
 // refused at once), `increase` (the held amount grows), `cancel` and `complete` (only from `authorized`). A misuse is VALIDATION_FAILED.
+// Details tokens (T-2280): `detailsToken` gives a random token for an active or frozen card, live for `DETAILS_TTL_MS` on the clock; a new one ends the
+// card's last. An `outage` armed on the card fails it too. `detailsTokenLive(token)` is the vendor's side: whether its component would take the token.
 import { createHmac, randomBytes } from 'node:crypto';
 import { money, type Money } from '@zuz/domain';
 import { fixedClock, Sequence, type Clock } from './base.ts';
@@ -20,6 +22,8 @@ import {
   type MemberCardAuthorization,
   type MemberCardAuthorizationStatus,
   type MemberCardAuthorizationWindow,
+  type MemberCardDetailsPort,
+  type MemberCardDetailsToken,
   type MemberCardErrorCode,
   type MemberCardPort,
   type MemberCardResult,
@@ -27,6 +31,8 @@ import {
 } from './member-card.ts';
 
 interface Card {
+  /** The contact that holds it, `o:<chapter>:<contact>`. */
+  owner: string;
   status: MemberCardStatus;
   /** Status changes applied through the port. */
   applied: number;
@@ -46,12 +52,14 @@ const ID = '[A-Za-z0-9_-]{1,64}';
 const CARD = new RegExp(`^k:(${ID}):(${ID})$`);
 const CHAPTER = new RegExp(`^${ID}$`);
 const KEY = { min: 8, max: 128 };
+/** The simulator's own choice; the vendor says how long each of its tokens lives. */
+const DETAILS_TTL_MS = 60_000;
 
 function fail(code: MemberCardErrorCode, message: string): never {
   throw new MemberCardError(code, message);
 }
 
-export class MemberCardSimulator implements MemberCardPort {
+export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPort {
   private readonly macKey = randomBytes(32);
   /** key -> the MAC of its input and the status it answered. */
   private readonly keys = new Map<string, { mac: string; status: MemberCardStatus }>();
@@ -59,9 +67,12 @@ export class MemberCardSimulator implements MemberCardPort {
   private readonly down = new Set<string>();
   private readonly lose = new Set<string>();
   private readonly ids = new Sequence('card');
+  private readonly contactIds = new Sequence('contact');
   private readonly authIds = new Sequence('auth');
   /** In the order made. */
   private readonly auths: Authorization[] = [];
+  /** cardRef -> its one live details token. */
+  private readonly details = new Map<string, MemberCardDetailsToken>();
   private readonly clock: Clock;
 
   constructor(opts: { clock?: Clock } = {}) {
@@ -86,6 +97,16 @@ export class MemberCardSimulator implements MemberCardPort {
 
   async cardStatus(cardRef: string): Promise<MemberCardResult> {
     return { status: this.cardOf(cardRef).status };
+  }
+
+  async detailsToken(cardRef: string, ownerRef: string): Promise<MemberCardDetailsToken> {
+    const { status, owner } = this.cardOf(cardRef);
+    if (ownerRef !== owner) fail('UNKNOWN_CARD', 'Unknown card');
+    if (status !== 'active' && status !== 'frozen') fail('ILLEGAL_TRANSITION', 'The card has ended');
+    if (this.down.delete(cardRef)) fail('PROVIDER_UNAVAILABLE', 'The card provider is not available');
+    const t = { token: `sim_details_${randomBytes(24).toString('hex')}`, expiresAt: new Date(this.clock.now().getTime() + DETAILS_TTL_MS).toISOString() };
+    this.details.set(cardRef, t);
+    return { ...t };
   }
 
   async *authorizations(input: MemberCardAuthorizationWindow): AsyncGenerator<MemberCardAuthorization> {
@@ -129,11 +150,20 @@ export class MemberCardSimulator implements MemberCardPort {
 
   // Controls: the vendor's side, for tests.
 
+  /** The owner ref of the contact that holds the card: each card has its own. */
+  ownerOf(cardRef: string): string {
+    return this.cardOf(cardRef).owner;
+  }
+
+  detailsTokenLive(token: string): boolean {
+    return [...this.details.values()].some((t) => t.token === token && Date.parse(t.expiresAt) > this.clock.now().getTime());
+  }
+
   /** A new per-diem card in a chapter (any `[A-Za-z0-9_-]{1,64}` name; chapters exist on first use). Returns its ref. */
   addCard(chapter: string, status: MemberCardStatus = 'active'): string {
     if (typeof chapter !== 'string' || !CHAPTER.test(chapter)) fail('VALIDATION_FAILED', 'The chapter is not valid');
     const ref = `k:${chapter}:${this.ids.next()}`;
-    this.cards.set(ref, { status, applied: 0 });
+    this.cards.set(ref, { owner: `o:${chapter}:${this.contactIds.next()}`, status, applied: 0 });
     return ref;
   }
 
