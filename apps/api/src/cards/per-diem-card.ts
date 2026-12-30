@@ -1,7 +1,7 @@
 // PerDiemCardService (T-1221, REQ-CRD-004, REQ-CRD-005, ADR-019 consequence (c)): a member reads, freezes and unfreezes their OWN per-diem
 // card through the MemberCardPort (T-1165), behind `wallet.perDiem`. Freeze is the only spend control (O3 option (ii)): the public surface is
 // exactly `card`, `freeze`, `unfreeze` and `detailsToken`; there is no limit, merchant block or category block. Service only: no route (T-1222), no binding
-// (T-1192). Issuing a card is T-1147: until a card is issued nobody has a card ref and every call answers NOT_FOUND.
+// (T-1192). The card is made with the account and its ref stored by `MemberAccountService.open` (T-2279); with no ref every call answers NOT_FOUND.
 //
 // Guard, in order, each before any port call: the flag and a port that passes `isMemberCardPort` (else FEATURE_OFF); the client key's length
 // (422); the caller is the enrolment's member and the row is `verified` or `active`, and a card exists (else ONE NOT_FOUND "Card not found",
@@ -21,8 +21,8 @@ import type { SqlClient } from '../db.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
 import { refOf } from '../ops/external-ref.ts';
 
-import { PER_DIEM_FLAG, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
-export const PERDIEM_CARD_REF = 'perdiem_card';
+import { PER_DIEM_FLAG, PERDIEM_CARD_REF, PERDIEM_OWNER_REF } from '../wallet/member-accounts.ts';
+export { PERDIEM_CARD_REF };
 export const NOTICE_FROZEN = 'card.perdiem.frozen';
 export const NOTICE_UNFROZEN = 'card.perdiem.unfrozen';
 
@@ -33,7 +33,7 @@ export interface PerDiemCardServiceDeps {
   port: MemberCardPort | undefined;
   /** The ops.external_ref provider name of the card binding. */
   provider: string;
-  /** How an issued card is found. T-1147 may replace the default (`perDiemCardReader`) without changing the service. */
+  /** How an issued card is found: `perDiemCardReader` by default. */
   cardOf: (enrolmentId: string) => Promise<string | undefined>;
   identity: Pick<IdentityRepository, 'findUser'>;
   notify: Pick<NotifyPort, 'send'>;

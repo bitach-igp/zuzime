@@ -19,6 +19,10 @@
 //   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. A bound
 //   enrolment claims its mobile too, where no claim is held (T-2050). Staff may release a claim the vendor holds no contact for, and a contact has one owner (T-2051). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
+// - The account create asks for a digital card with the account (T-2279; seen on the sandbox 2026-12-06 for a new account). The create's answer does not
+//   name the card, so it is found on the card list (`filter[depositProduct][]=perdiem`, a per-diem card is hidden without it) by its `accountId`,
+//   its type and, where the row carries one, its `contactId`: exactly one digital card on the account is `cardRef`. None, two, an unreadable list or
+//   one cut short (`CARD_BOUND`) is no `cardRef` and no error: the account is open. A frozen or closed account's cards are not read.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
 // - A move is ONE book item. Its wire key is `bookWireKey('perdiem:move:', key)`, derived, so a resend sends the same one and the vendor
@@ -72,7 +76,7 @@ import {
   type ReleaseMobileResult,
 } from '@zuz/ports';
 import { bookWireKey, checkingAccountId, getBookPayment, listBookPayments, postBookPayments, type BookAnswer, type BookRow } from './book.ts';
-import { CrowdedApiError, type CrowdedClient } from './client.ts';
+import { CrowdedApiError, type CrowdedClient, type ListBound } from './client.ts';
 import { callCrowded, chapterPath, createAccount, findOrCreateContact, readAccount, type AccountScope, type ContactErrors, type ContactFailureCode } from './contact-accounts.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
 import { claimMobile, contactIsFor, mobileState, ownContact, releaseTurn, vendorHoldsMobile } from './mobile-hold.ts';
@@ -176,6 +180,8 @@ export const SEND_WITHIN_MS = 60_000;
 export const RESEND_LIMIT_MS = 86_400_000;
 /** The codes by which the vendor says it has seen the key. */
 const KEY_USED = new Set(['duplicatepayment', 'duplicaterequest']);
+/** How far one read of a chapter's per-diem cards goes: it runs inside the open, whose caller waits. */
+const CARD_BOUND: ListBound = { maxPages: 20, maxMs: 15_000 };
 /** Rows of one `transactions` window read at most; a longer window fails whole rather than hand back a part. */
 const MAX_ROWS = 10_000;
 const UNAVAILABLE = 'The funding provider is not available';
@@ -363,18 +369,35 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       if (status !== 'active') return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       let accountId = binding.accountId ?? ((await this.ledger.get(accountK))?.result as string | undefined);
       if (!accountId) {
-        accountId = await this.call(async () => safe(await createAccount(scope, binding.contactId)));
+        accountId = await this.call(async () => safe(await createAccount(scope, binding.contactId, { withDigitalCard: true })));
         // The vendor's create is keyed by the contact, so a concurrent call has the same id to write.
         await this.claim(accountK, { body: '', result: accountId });
       }
       const id = accountId;
       const view = await this.call(() => readAccount(scope, id));
-      return { ownerRef, accountRef: perDiemRef('d', chapter, accountId), status: view.status };
+      const cardId = view.status === 'open' ? await this.cardOn(chapter, id, binding.contactId) : undefined;
+      return { ownerRef, accountRef: perDiemRef('d', chapter, accountId), status: view.status, ...(cardId ? { cardRef: perDiemRef('k', chapter, cardId) } : {}) };
     } catch (e) {
       // An account we just made reading as another product is not an unknown ref of a caller's: it is the vendor.
       if (e instanceof MemberAccountError && e.code === 'UNKNOWN_ACCOUNT') return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       throw e;
     }
+  }
+
+  /** The id of the ONE digital card on the account (see the header). Never throws: the account is open whatever the card list does. */
+  private async cardOn(chapter: string, accountId: string, contactId: string): Promise<string | undefined> {
+    // By id: a list that shifts between two pages can show one card twice.
+    const ids = new Set<string | undefined>();
+    try {
+      for await (const c of this.c.list(chapterPath(chapter, 'cards'), { 'filter[depositProduct][]': 'perdiem' }, 100, CARD_BOUND)) {
+        if (!isRecord(c) || low(c['depositProduct']) !== 'perdiem' || low(c['type']) !== 'digital' || idOf(c['accountId']) !== accountId) continue;
+        if (c['contactId'] !== undefined && c['contactId'] !== null && idOf(c['contactId']) !== contactId) continue;
+        ids.add(idOf(c['cardId']));
+      }
+    } catch {
+      return undefined;
+    }
+    return ids.size === 1 ? [...ids][0] : undefined;
   }
 
   // ---- account ------------------------------------------------------------------------------------------------

@@ -195,7 +195,7 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
 
     let accountId = binding.accountId ?? ((await this.ledger.get(accountK))?.result as string | undefined);
     if (!accountId) {
-      accountId = await createAccount(this.scope, binding.contactId);
+      accountId = await createAccount(this.scope, binding.contactId, { withDigitalCard: false });
       // The vendor's create is keyed by the contact, so a concurrent call has the same id to write.
       await this.ledger.put(accountK, { body: '', result: accountId });
     }

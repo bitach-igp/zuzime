@@ -100,10 +100,12 @@ export async function findContact(s: ContactScope, mobile: string): Promise<stri
 
 /**
  * The account of this product for the contact, creating it when there is none yet. The body `idempotencyKey` is derived from the
- * contact id (and the product), so a retry sends the same one; `accountCreated: false` is success.
+ * contact id, the product and whether a card is asked for, so a retry sends the same one and a key never carries another body;
+ * `accountCreated: false` is success. `withDigitalCard` asks for a digital card with the account (T-2279); the bank makes one only with a
+ * new account ("Bulk create accounts" in docs/vendors/crowded/postman-2sBYArTsS6.md). The answer's `cardCreated` is not read: a repeat says true as well.
  */
-export async function createAccount(s: AccountScope, contactId: string): Promise<string> {
-  const r = await s.client.post(chapterPath(s.chapterId, 'accounts'), { items: [{ contactId, product: s.product, withDigitalCard: false }], idempotencyKey: uuidFromKey(`funding-${s.product}:${contactId}`) });
+export async function createAccount(s: AccountScope, contactId: string, opts: { withDigitalCard: boolean }): Promise<string> {
+  const r = await s.client.post(chapterPath(s.chapterId, 'accounts'), { items: [{ contactId, product: s.product, withDigitalCard: opts.withDigitalCard }], idempotencyKey: uuidFromKey(`funding-${s.product}${opts.withDigitalCard ? '-card' : ''}:${contactId}`) });
   const res = isRecord(r.data) && Array.isArray(r.data['results']) ? r.data['results'][0] : undefined;
   if (!isRecord(res) || res['error'] === true) return failWith(s, 'PROVIDER_UNAVAILABLE', 'The funding provider could not provision the account');
   if (res['accountId'] !== undefined && res['accountId'] !== null) return str(res['accountId']);

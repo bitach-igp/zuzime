@@ -3,7 +3,7 @@
 // Approve as the second finance member. The decisions live in src/allowances.ts; this renders them.
 import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
-import { earlierRun, executeRun, fmt, needsSecondApprover, previewRun, type PreviewView, type RunDeps, type RunSummary, type RunView } from '../../src/allowances.ts';
+import { earlierRun, executeRun, fmt, needsSecondApprover, paidKey, previewRun, type PreviewView, type RunDeps, type RunSummary, type RunView } from '../../src/allowances.ts';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { passkeyStepUp } from '../step-up-flow.ts';
 import { previewAllowance, runAllowance } from './actions.ts';
@@ -31,7 +31,7 @@ const keepsPage = (view: RunView): boolean => view.kind === 'unknown' || (view.k
 function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
   switch (view.kind) {
     case 'completed':
-      return <p role="status" data-testid="run-done">{t('allowances.run.done', locale, { paid: view.run.memberCount, total: fmt(view.run.total, locale) })}</p>;
+      return <p role="status" data-testid="run-done">{t(paidKey('allowances.run.done', view.run.rail), locale, { paid: view.run.memberCount, total: fmt(view.run.total, locale) })}</p>;
     case 'failed':
       return <p role="status" className="error" data-testid="run-failed">{t('allowances.run.failed', locale, { failures: view.run.failures ?? 0 })}</p>;
     case 'waiting':
@@ -89,7 +89,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
         <>
           <div className="stats" data-testid="preview-stats">
             <div className="stat">
-              <div className="label">{t('allowances.preview.members', locale)}</div>
+              <div className="label">{t(paidKey('allowances.preview.members', preview.run.rail), locale)}</div>
               <div className="value">{preview.run.memberCount}</div>
             </div>
             <div className="stat">
@@ -109,8 +109,8 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
                 ))}
               </tbody>
             </table>
-          ) : <p className="muted">{t('allowances.preview.empty', locale)}</p>}
-          <p data-testid="preview-total"><strong>{t('allowances.preview.total', locale, { count: preview.run.memberCount, total: fmt(preview.run.total, locale) })}</strong></p>
+          ) : <p className="muted">{t(paidKey('allowances.preview.empty', preview.run.rail), locale)}</p>}
+          <p data-testid="preview-total"><strong>{t(paidKey('allowances.preview.total', preview.run.rail), locale, { count: preview.run.memberCount, total: fmt(preview.run.total, locale) })}</strong></p>
           {canRun && !already && preview.run.memberCount > 0 && !outcome && !unconfirmed.has(date) ? (
             <button className="primary" type="button" disabled={busy} onClick={() => void doRun()} data-testid="run-go">{t('allowances.run', locale)}</button>
           ) : null}

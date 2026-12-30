@@ -32,7 +32,7 @@ import { createSchedule as createAction, runAllowance } from '../app/allowances/
 import { NewSchedule } from '../app/allowances/Allowances.tsx';
 import { RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
-import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
+import { canApprove, checkSchedule, cohortText, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
 import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
 import type { Kept } from './keyed.ts';
 import { encodeLanding } from './session.ts';
@@ -554,5 +554,67 @@ describe('a run that is still paying (T-2223, REQ-INS-004, TST-INS-004)', () => 
 
   it('only a completed answer reads as paid', async () => {
     expect(await outcome(answered({ status: 'preview' }))).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('who a schedule pays, in words (T-2304, TST-INS-029, REQ-INS-029)', () => {
+  const schedule = (kind: 'all' | 'listed', rail?: 'per_diem' | 'ledger') => ({ id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly' as const, cohort: { kind, memberCount: 3 }, ...(rail ? { rail } : {}) });
+  const MEMBER = { en: /member/i, he: /חבר/ };
+  const BENEFICIARY = { en: /beneficiar/i, he: /מוטב/ };
+
+  it('the schedule says beneficiaries with the count on the per-diem rail; on the ledger rail, or with no rail in the answer, active members as before', () => {
+    expect(cohortText(schedule('all', 'per_diem'), 'en')).toBe('Beneficiaries (3)');
+    expect(cohortText(schedule('listed', 'per_diem'), 'en')).toBe('3 listed beneficiaries');
+    for (const rail of ['ledger', undefined] as const) {
+      expect(cohortText(schedule('all', rail), 'en')).toBe('Every active member (3)');
+      expect(cohortText(schedule('listed', rail), 'en')).toBe('3 listed members');
+    }
+    for (const kind of ['all', 'listed'] as const) {
+      expect(cohortText(schedule(kind, 'per_diem'), 'he')).toMatch(BENEFICIARY.he);
+      expect(cohortText(schedule(kind, 'per_diem'), 'he')).toContain('3');
+      expect(cohortText(schedule(kind, 'per_diem'), 'he')).not.toMatch(MEMBER.he);
+    }
+  });
+
+  describe('on the run panel', () => {
+    let body: RunResult;
+    beforeEach(() => {
+      vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+      vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
+      state.access = 'access-tok';
+      state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
+      vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => new Response(JSON.stringify(String(init?.body).includes('"dryRun":true') ? body : { ...body, status: 'completed' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    });
+    afterEach(() => {
+      cleanup();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
+    const press = (id: string) =>
+      act(async () => {
+        fireEvent.click(screen.getByTestId(id));
+      });
+
+    it.each([['en', 'per_diem'], ['he', 'per_diem'], ['en', 'ledger'], ['he', 'ledger']] as const)('the preview, its total and the result (%s, %s)', async (locale, rail) => {
+      const [says, not] = rail === 'per_diem' ? [BENEFICIARY[locale], MEMBER[locale]] : [MEMBER[locale], BENEFICIARY[locale]];
+      const check = (text: string | null) => {
+        expect(text).toMatch(says);
+        expect(text).not.toMatch(not);
+      };
+      body = { ...preview(['100', '200'], '300'), rail };
+      render(createElement(RunPanel, { scheduleId: SCHEDULE, defaultDate: '2026-11-20', locale, canRun: true, runs: [] }));
+      await press('run-preview');
+      check(screen.getByTestId('preview-stats').textContent);
+      check(screen.getByTestId('preview-total').textContent);
+      await press('run-go');
+      check(screen.getByTestId('run-done').textContent);
+    });
+
+    it.each([['en', 'per_diem'], ['he', 'per_diem'], ['en', 'ledger'], ['he', 'ledger']] as const)('a preview that pays nobody (%s, %s)', async (locale, rail) => {
+      body = { ...preview([], '0'), rail };
+      render(createElement(RunPanel, { scheduleId: SCHEDULE, defaultDate: '2026-11-20', locale, canRun: true, runs: [] }));
+      await press('run-preview');
+      expect(document.body.textContent).toContain(COPY[locale][rail === 'per_diem' ? 'allowances.preview.empty.perDiem' : 'allowances.preview.empty']);
+    });
   });
 });
