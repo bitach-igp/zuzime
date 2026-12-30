@@ -55,7 +55,7 @@ export interface OpenMemberAccountInput {
 
 /** An owner the vendor refuses comes back `owner_rejected` with no account (returned, never thrown). */
 export type OpenedMemberAccount =
-  /** `cardRef`: the account's one digital card, absent when the provider does not show exactly one. Never an error. */
+  /** `cardRef`: the account's one digital card, only on an open account, absent when the provider does not show exactly one. Never an error. */
   | { ownerRef: string; accountRef: string; status: MemberAccountStatus; cardRef?: string }
   | { ownerRef: string; status: 'owner_rejected' };
 

@@ -698,6 +698,7 @@ describe('the digital card made with a per-diem (T-2279)', () => {
       'no answer': async () => Promise.reject(new Error('cut')),
       'an odd card id': async (real) => new Response((await (await real()).text()).replace(/"cardId":"[^"]*"/g, '"cardId":"../1"'), { status: 200 }),
       'another account': async (real) => new Response((await (await real()).text()).replace(/"accountId":"[^"]*"/g, '"accountId":"999999"'), { status: 200 }),
+      'another contact': async (real) => new Response((await (await real()).text()).replace(/"contactId":"[^"]*"/g, '"contactId":"999999"'), { status: 200 }),
     };
     for (const [what, answer] of Object.entries(answers)) {
       let bad = true;
@@ -717,5 +718,46 @@ describe('the digital card made with a per-diem (T-2279)', () => {
     const one = await openIn(k);
     k.fake.putCardOn(k.fake.addCard(k.chapters[0]!, { type: 'physical' }), accountIdOf(one.accountRef));
     expect(await again(k)).toEqual(one);
+  });
+
+  it('a card row with no contact is matched by its account, product and type', async () => {
+    const h = harness({ wrap: (real) => async (input, init) => (isCards(input) ? new Response((await (await real(input, init)).text()).replace(/"contactId":"[^"]*",/g, ''), { status: 200 }) : real(input, init)) });
+    expect((await openIn(h)).cardRef).toMatch(/^k:/);
+  });
+
+  it('a card that two pages of a shifting list both show counts once', async () => {
+    let shift = false;
+    // Every page after the first starts one row early, so the last row of page one is also the first of page two.
+    const h = harness({ wrap: (real) => (input, init) => real(shift && isCards(input) ? String(input).replace(/(pagination\[offset\]=)([1-9]\d*)/, (_m, k: string, n: string) => `${k}${Number(n) - 1}`) : input, init) });
+    const all = [await openIn(h, 1), await openIn(h, 2), await openIn(h, 3)];
+    shift = true;
+    const before = h.fake.calls.length;
+    expect(await again(h, 2)).toEqual(all[1]);
+    expect(h.fake.calls.slice(before).filter((c) => c.path.endsWith('/cards'))).toHaveLength(2);
+  });
+
+  it('reads at most 20 pages of cards: a longer list names none, even with the card on its first page', async () => {
+    const h = harness();
+    const r = await openIn(h);
+    for (let i = 0; i < 39; i++) h.fake.addCard(h.chapters[0]!);
+    expect(await again(h)).toEqual(r); // 40 cards, two a page: the whole list
+    h.fake.addCard(h.chapters[0]!);
+    const before = h.fake.calls.length;
+    const cut = await again(h);
+    expect(cut).toMatchObject({ accountRef: r.accountRef, status: 'open' });
+    expect('cardRef' in cut).toBe(false);
+    expect(h.fake.calls.slice(before).filter((c) => c.path.endsWith('/cards'))).toHaveLength(20);
+  });
+
+  it('does not read the cards of an account that is frozen or closed', async () => {
+    const h = harness();
+    const cardReads = () => h.fake.calls.filter((c) => c.path.endsWith('/cards')).length;
+    const frozen = await h.adapter.openAccount({ subjectId: 'enrol-9', homeRef: h.homes[0], owner: owner(9, { email: 'frozen@example.test' }) }, keyOf(9));
+    expect([frozen.status, 'cardRef' in frozen, cardReads()]).toEqual(['frozen', false, 0]);
+    const r = await openIn(h);
+    const reads = cardReads();
+    h.fake.setAccountStatus(accountIdOf(r.accountRef), 'Closed');
+    const closed = await again(h);
+    expect([closed.status, 'cardRef' in closed, cardReads()]).toEqual(['closed', false, reads]);
   });
 });

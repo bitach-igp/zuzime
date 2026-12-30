@@ -136,7 +136,7 @@ export class MemberAccountSimulator implements MemberAccountPort {
       subjectKey = bound.subject;
     }
     const s = this.subjects.get(subjectKey)!;
-    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status, cardRef: s.account.cardRef } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
+    return s.account ? { ownerRef: s.ownerRef, accountRef: s.account.ref, status: s.account.status, ...(s.account.status === 'open' ? { cardRef: s.account.cardRef } : {}) } : { ownerRef: s.ownerRef, status: 'owner_rejected' };
   }
 
   async account(accountRef: string): Promise<MemberAccountView> {

@@ -65,8 +65,8 @@
 // `cardApplied`, and one-shot fixtures per card: `cardOutage` (the next action POST answers 503, nothing applied), `loseCardAnswer` (the next action POST is applied
 // and its answer dropped), `cardRaceBefore` (another actor sets a status just before the next action POST is judged).
 // A card with an account (T-2279; the sandbox probe of 2026-12-06, docs/vendors/crowded/README.md): `withDigitalCard: true` on the bulk account create
-// issues one Active digital card on a NEW account, `cardCreated: true`, listed under the product filter with its `accountId` and `contactId`. For an account that is
-// already there nothing is recorded: this fake issues none and answers `cardCreated: false`, and an adapter must not rely on it.
+// issues one Active digital card on a NEW account, `cardCreated: true`, listed under the product filter with its `accountId` and `contactId`. An account that
+// is already there answers `accountCreated: false` and gets no card: the docs make digital cards only with new accounts.
 // Card authorizations (T-1445; api-inventory lines 167, 168 and 276 to 278): `GET .../cards/{id}/authorizations` (`filter[createdAt][min|max]`, both
 // INCLUSIVE here so an adapter has to cut the window itself; `sort[direction]` asc or desc, default desc; pagination) answers `id`, `accountId`, `cardId`,
 // `amount`, `status`, `declineReason` (declined), `recurring`, `createdAt` and a `merchant` {name, mcc, location} on purpose (an adapter must never pass
@@ -195,7 +195,7 @@ export class FakeCrowded {
   private contactSeq = 0;
   private walletSeq = 0;
   private readonly cards: Card[] = [];
-  /** The account a card is on (T-2279); a card made by `addCard` alone is on none. */
+  /** The account a card is on (T-2279). */
   private readonly cardAccounts = new Map<string, number>();
   private readonly cardFixtures = new Map<string, CardFixture>();
   private readonly cardAuths: CardAuthorization[] = [];

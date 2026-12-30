@@ -20,9 +20,9 @@
 //   enrolment claims its mobile too, where no claim is held (T-2050). Staff may release a claim the vendor holds no contact for, and a contact has one owner (T-2051). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
 // - The account create asks for a digital card with the account (T-2279; seen on the sandbox 2026-12-06 for a new account). The create's answer does not
-//   name the card, so it is found on the card list (`filter[depositProduct][]=perdiem`, a per-diem card is hidden without it) by its `accountId`:
-//   exactly one digital card on the account is `cardRef`. None, two, an unreadable list or one cut short is no `cardRef` and no error: the account
-//   is open. Nothing here issues a card on an account that is already there.
+//   name the card, so it is found on the card list (`filter[depositProduct][]=perdiem`, a per-diem card is hidden without it) by its `accountId`,
+//   its type and, where the row carries one, its `contactId`: exactly one digital card on the account is `cardRef`. None, two, an unreadable list or
+//   one cut short (`CARD_BOUND`) is no `cardRef` and no error: the account is open. A frozen or closed account's cards are not read.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
 // - A move is ONE book item. Its wire key is `bookWireKey('perdiem:move:', key)`, derived, so a resend sends the same one and the vendor
@@ -375,7 +375,7 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       }
       const id = accountId;
       const view = await this.call(() => readAccount(scope, id));
-      const cardId = await this.cardOn(chapter, id);
+      const cardId = view.status === 'open' ? await this.cardOn(chapter, id, binding.contactId) : undefined;
       return { ownerRef, accountRef: perDiemRef('d', chapter, accountId), status: view.status, ...(cardId ? { cardRef: perDiemRef('k', chapter, cardId) } : {}) };
     } catch (e) {
       // An account we just made reading as another product is not an unknown ref of a caller's: it is the vendor.
@@ -385,16 +385,19 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
   }
 
   /** The id of the ONE digital card on the account (see the header). Never throws: the account is open whatever the card list does. */
-  private async cardOn(chapter: string, accountId: string): Promise<string | undefined> {
-    const ids: (string | undefined)[] = [];
+  private async cardOn(chapter: string, accountId: string, contactId: string): Promise<string | undefined> {
+    // By id: a list that shifts between two pages can show one card twice.
+    const ids = new Set<string | undefined>();
     try {
       for await (const c of this.c.list(chapterPath(chapter, 'cards'), { 'filter[depositProduct][]': 'perdiem' }, 100, CARD_BOUND)) {
-        if (isRecord(c) && low(c['depositProduct']) === 'perdiem' && low(c['type']) === 'digital' && idOf(c['accountId']) === accountId) ids.push(idOf(c['cardId']));
+        if (!isRecord(c) || low(c['depositProduct']) !== 'perdiem' || low(c['type']) !== 'digital' || idOf(c['accountId']) !== accountId) continue;
+        if (c['contactId'] !== undefined && c['contactId'] !== null && idOf(c['contactId']) !== contactId) continue;
+        ids.add(idOf(c['cardId']));
       }
     } catch {
       return undefined;
     }
-    return ids.length === 1 ? ids[0] : undefined;
+    return ids.size === 1 ? [...ids][0] : undefined;
   }
 
   // ---- account ------------------------------------------------------------------------------------------------

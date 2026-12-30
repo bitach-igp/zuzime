@@ -108,6 +108,8 @@ export function memberAccountContract(name: string, make: () => MemberAccountPor
       expect(cardOf(b)).not.toBe(cardOf(a));
       const refused = await port.openAccount(open('enrol-3', { mobile: mobile(3), email: opts.ownerFailEmail }), 'open-key-0004');
       expect('cardRef' in refused).toBe(false);
+      const frozen = await port.openAccount(open('enrol-4', { mobile: mobile(4), email: opts.frozenEmail }), 'open-key-0005');
+      expect([frozen.status, 'cardRef' in frozen]).toEqual(['frozen', false]);
     });
 
     it('refuses a reused key with different input and returns no refs', async () => {
@@ -146,8 +148,8 @@ export function memberAccountContract(name: string, make: () => MemberAccountPor
       const a = await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0002');
       if (!('accountRef' in a)) throw new Error('expected an account');
       c.setStatus(port, a.accountRef, 'closed');
-      expect(await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0002')).toEqual({ ...a, status: 'closed' });
-      expect(await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0003')).toEqual({ ...a, status: 'closed' });
+      expect(await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0002')).toEqual({ ownerRef: a.ownerRef, accountRef: a.accountRef, status: 'closed' });
+      expect(await port.openAccount(open('enrol-2', { mobile: mobile(2), email: 'two@example.test' }), 'open-key-0003')).toEqual({ ownerRef: a.ownerRef, accountRef: a.accountRef, status: 'closed' });
     });
 
     it('answers PROVIDER_UNAVAILABLE for an outage and claims no key', async () => {

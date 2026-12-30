@@ -101,8 +101,8 @@ export async function findContact(s: ContactScope, mobile: string): Promise<stri
 /**
  * The account of this product for the contact, creating it when there is none yet. The body `idempotencyKey` is derived from the
  * contact id, the product and whether a card is asked for, so a retry sends the same one and a key never carries another body;
- * `accountCreated: false` is success. `withDigitalCard` asks for a digital card with a NEW account (T-2279). What it does for an account
- * that is already there is not recorded, so nothing is read from the answer's `cardCreated`.
+ * `accountCreated: false` is success. `withDigitalCard` asks for a digital card with the account (T-2279); the bank makes one only with a
+ * new account ("Bulk create accounts" in docs/vendors/crowded/postman-2sBYArTsS6.md). The answer's `cardCreated` is not read: a repeat says true as well.
  */
 export async function createAccount(s: AccountScope, contactId: string, opts: { withDigitalCard: boolean }): Promise<string> {
   const r = await s.client.post(chapterPath(s.chapterId, 'accounts'), { items: [{ contactId, product: s.product, withDigitalCard: opts.withDigitalCard }], idempotencyKey: uuidFromKey(`funding-${s.product}${opts.withDigitalCard ? '-card' : ''}:${contactId}`) });
