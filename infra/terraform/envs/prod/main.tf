@@ -136,6 +136,22 @@ locals {
   # config takes whole or not at all, so it is passed only with that choice, to the api and worker (never jit: it has no auth routes).
   social_env = { for k, v in { SOCIAL_CALLBACK_URL = "https://${local.hosts.api}/auth/social/callback" } : k => v if var.provider_federated_idp == "oidc" }
 
+  # T-2186: the in-house events adapter on the api and worker, never jit. With `sim` no key is passed, so no task changes. AWS_REGION is in common_env.
+  events_env = { for k, v in { PROVIDER_EVENTS = var.provider_events, EVENTS_SECRET_PREFIX = local.events_secret_prefix, EVENTS_SECRET_KMS_KEY_ID = module.kms_secrets.key_arn } : k => v if var.provider_events == "in-house" }
+  # EVENTS_SECRET_KMS_KEY_ID is the key the task roles may use (module.secrets events_statements), so each secret is created under it.
+  # One signing secret per endpoint, <prefix>/<endpoint id>. The task roles' grant and the permission boundary name this one pattern.
+  events_secret_prefix = "zuz/${local.env}/webhooks"
+  events_secret_arn    = "arn:${data.aws_partition.current.partition}:secretsmanager:${var.region}:${var.account_id}:secret:${local.events_secret_prefix}/*"
+  secret_write_actions = [
+    "secretsmanager:Create*", "secretsmanager:Delete*", "secretsmanager:Put*", "secretsmanager:Update*", "secretsmanager:Restore*", "secretsmanager:Rotate*",
+    "secretsmanager:Cancel*", "secretsmanager:Replicate*", "secretsmanager:Remove*", "secretsmanager:Stop*", "secretsmanager:Tag*", "secretsmanager:Untag*",
+  ]
+  # The api and worker task roles' one inline policy: the send statements, and with `in-house` the events statements.
+  task_policy_json = var.provider_events == "in-house" ? jsonencode({
+    Version   = "2012-10-17"
+    Statement = concat(flatten([for p in module.ses[*].task_policy_json : jsondecode(p).Statement]), module.secrets.events_statements)
+  }) : one(module.ses[*].task_policy_json)
+
   common_secrets = {
     PGPASSWORD      = module.secrets.arns["db-app-password"]
     JWT_SIGNING_KEY = module.secrets.arns["jwt-signing-key"]
@@ -501,10 +517,11 @@ resource "aws_acm_certificate_validation" "edge" {
 # ---- secrets and database ----------------------------------------------------------------------
 
 module "secrets" {
-  source      = "../../modules/secrets"
-  prefix      = "zuz/${local.env}"
-  kms_key_arn = module.kms_secrets.key_arn
-  region      = var.region
+  source            = "../../modules/secrets"
+  prefix            = "zuz/${local.env}"
+  kms_key_arn       = module.kms_secrets.key_arn
+  region            = var.region
+  events_secret_arn = var.provider_events == "in-house" ? local.events_secret_arn : null
   names = [
     "db-app-password",
     "db-jit-password",
@@ -773,12 +790,12 @@ module "api" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 8
-  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "api", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, { PROVIDER_WEBHOOK_SECRETS = module.secrets.arns["provider-webhook-secrets"] }, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
   database_security_group_id = module.rds.security_group_id
-  task_policy_json           = one(module.ses[*].task_policy_json)
+  task_policy_json           = local.task_policy_json
   log_kms_key_arn            = module.kms_logs.key_arn
   ingress = {
     listener_arn          = module.alb.https_listener_arn
@@ -898,12 +915,12 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.events_env, local.staff_auth_env, local.staff_alert_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
   database_security_group_id = module.rds.security_group_id
-  task_policy_json           = one(module.ses[*].task_policy_json)
+  task_policy_json           = local.task_policy_json
   log_kms_key_arn            = module.kms_logs.key_arn
 
   permissions_boundary_arn = aws_iam_policy.deploy_boundary.arn # T-1314
@@ -1526,6 +1543,8 @@ locals {
       },
       { sid = "LegacySecrets", effect = "Deny", actions = ["secretsmanager:*"], not_resources = local.boundary_secret_names },
       { sid = "RdsSecretsReadOnly", effect = "Deny", not_actions = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"], resources = [local.boundary_rds_secret] },
+      # T-2186: a secret is written under the events prefix only.
+      { sid = "SecretWrites", effect = "Deny", actions = local.secret_write_actions, not_resources = [local.events_secret_arn] },
       { sid = "LegacyLogs", effect = "Deny", actions = ["logs:*"], not_resources = local.legacy_fence_zuz_names.logs },
       { sid = "SendFenceAll", effect = "Deny", actions = ["ses:*", "sms-voice:*"], not_resources = local.send_fence_allowed },
     ],

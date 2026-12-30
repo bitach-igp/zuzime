@@ -1770,8 +1770,8 @@ run "boundary_plan" {
   }
 
   assert {
-    condition     = length(replace(output.deploy_boundary_document, "/\\s/", "")) <= 4000
-    error_message = "the boundary is at most 4,000 characters here too (this file's inputs: the shared identity, two SMS ARNs, an extra configuration set)"
+    condition     = length(replace(output.deploy_boundary_document, "/\\s/", "")) <= 4400
+    error_message = "the boundary is at most 4,400 characters here too (this file's inputs: the shared identity, two SMS ARNs, an extra configuration set)"
   }
 }
 
