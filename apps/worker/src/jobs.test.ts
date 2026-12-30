@@ -121,6 +121,7 @@ describe('buildJobs (T-0022)', () => {
       'per-diem-notices': 300,
       'allowance-pending': 300,
       'per-diem-moves': 300,
+      'per-diem-card-link': 300,
       'projection-backfill': 600,
       'projection-card-sweep': 21_600,
       'esim-usage': 3600,
@@ -138,7 +139,7 @@ describe('buildJobs (T-0022)', () => {
 
   it('gives every job a scope: market jobs sweep their own market\'s rows, club jobs run one at a time in the club (T-0028)', () => {
     const byScope = (scope: string) => jobs.filter((j) => j.scope === scope).map((j) => j.name).sort();
-    expect(byScope('market')).toEqual(['ach-release-holds', 'addon-fulfil', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
+    expect(byScope('market')).toEqual(['ach-release-holds', 'addon-fulfil', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-card-link', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
     expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'join-expire-requests', 'kyb-refresh', 'metrics-recon', 'monitoring', 'notice-release', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
     expect(jobs.every((j) => j.scope === 'market' || j.scope === 'club')).toBe(true);
   });

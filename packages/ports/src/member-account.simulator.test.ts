@@ -13,6 +13,7 @@ memberAccountContract('simulator', () => new MemberAccountSimulator(), {
   frozenEmail: 'frozen@example.test',
   outageEmail: 'outage@example.test',
   homes: ['h:chapter-one', 'h:chapter-two'],
+  listCards: (p, ref, cards) => sim(p).listCards(ref, cards),
   controls: {
     fundHome: (p, home, amount) => sim(p).fundHome(home, amount),
     credit: (p, ref, amount) => sim(p).credit(ref, amount),

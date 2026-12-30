@@ -62,6 +62,7 @@ import { SWEEP_CYCLE_MS as PAYOUT_SWEEP_CYCLE_MS, PayoutWorkflow } from './payou
 import { cycle, type CycleLog, daily, israelClock, type Job, type RunLog } from './scheduler.ts';
 import { AUTO_RELOAD_CYCLE_MS, AutoReloadJob } from './wallet/auto-reload-job.ts';
 import { CLOSURE_MEND_CYCLE_MS, ClosureMendJob } from './wallet/closure-mend-job.ts';
+import { PER_DIEM_CARD_LINK_CYCLE_MS, PerDiemCardLinkJob } from './wallet/per-diem-card-link-job.ts';
 import { PER_DIEM_MOVES_CYCLE_MS, PerDiemMovesJob } from './wallet/per-diem-moves-job.ts';
 import { PER_DIEM_NOTICES_CYCLE_MS, PerDiemNoticesJob } from './wallet/per-diem-notices-job.ts';
 import { LoadNoticesStep, type NoticeTime } from './wallet/load-notices.ts';
@@ -318,6 +319,17 @@ export function buildJobs({ app, db, registry, market, institutionMarkets = [mar
     identity: s.identity,
     clock,
   });
+  // Per-diem cards listed only after the open (T-2319): each market's `member-account` binding is read when the run starts, and only with `wallet.perDiem` on.
+  const perDiemCardLink = new PerDiemCardLinkJob({
+    db,
+    flags: s.flags,
+    markets: institutionMarkets,
+    bindingFor: (m) => {
+      const b = registry.bindingFor('member-account', m);
+      return b ? { port: registry.resolve<MemberAccountPort>('member-account', m), provider: b.provider } : undefined;
+    },
+    clock,
+  });
   // Card authorizations (T-1459): the last 31 days of each per-diem card re-listed, so a capture or cancel days after the authorization is recorded. The `member-card`
   // binding and its provider name are read when the run starts, and only with `ledger.projection` and `ledger.projection.cardAuthorizations` on.
   // Club scope (T-1463): the sweep covers every projection account, not one market's rows, so the club lock keeps two runs from going at once (never two at once across the club). It does not make it run once per cycle: each worker keeps its own timer, so the job registers through `cycle()` below (T-1465).
@@ -479,6 +491,7 @@ export function buildJobs({ app, db, registry, market, institutionMarkets = [mar
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: noticesAndMails },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: allowanceAndFees },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
+    { name: 'per-diem-card-link', scope: 'market', everyMs: PER_DIEM_CARD_LINK_CYCLE_MS, run: () => perDiemCardLink.run() },
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
     cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
     { name: 'projection-backfill', scope: 'market', everyMs: PROJECTION_BACKFILL_CYCLE_MS, run: () => projectionBackfill.run() },
