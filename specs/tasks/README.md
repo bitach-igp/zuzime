@@ -1583,7 +1583,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · CODED 2026-12-30 (PR #1738); the review is owed. |
 | [T-2292](T-2292.md) | INS | BLOCKED: a parent or guardian consents before an account opens for a holder of 14 to 17 (after T-2290, T-2291) | REQ-INS-031, REQ-WAL-002 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2293](T-2293.md) | DOCS | The store records and the privacy table say that a holder can be 14 (after T-2291) | — | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (PR pending); the review is owed. |
+| [T-2294](T-2294.md) | ADM | The sign-offs of a flag's switch-on checklist are stored by the API | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1743); the review is owed. |
 | [T-2295](T-2295.md) | ADM | The switch-on checklist holds at the proposal and at the approval of a flip (after T-2294) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
