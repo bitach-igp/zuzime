@@ -34,6 +34,7 @@ locals {
     "per-diem-notices"      = { cycle_s = 300, money = false }
     "allowance-pending"     = { cycle_s = 300, money = true }
     "per-diem-moves"        = { cycle_s = 300, money = true }
+    "per-diem-card-link"    = { cycle_s = 300, money = false }
     "p2p-expire-requests"   = { cycle_s = 900, money = false }
     "p2p-expire-invites"    = { cycle_s = 900, money = false }
     "join-expire-requests"  = { cycle_s = 900, money = false }
