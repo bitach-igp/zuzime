@@ -10,6 +10,7 @@
 // Lock order: the Idempotency-Key, then `PayoutService.lockForEndByHand`'s, the request's row, the case's row, the balance rows, the audit chain.
 import { DomainError, isUuidShape, toWire } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { iso } from '../dates.ts';
@@ -204,7 +205,7 @@ export class PayoutEnds {
     const { req, payout } = await this.named(payoutId, proposalId);
     const { outcome } = req.payload as unknown as Stored;
     if (req.status === 'approved') {
-      if (by.role !== 'finance' || by.partyId === req.requestedBy) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (by.role !== 'finance' || (by.partyId === req.requestedBy && !this.approvals.mayApproveOwn(req, by))) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
     } else {
       // An expiry is written on its own, so that the refusal below does not roll it back.
       if (new Date(req.expiresAt).getTime() <= now.getTime()) await this.approvals.expire(req.id, now);
@@ -248,7 +249,7 @@ export class PayoutEnds {
   private async written(what: 'propose' | 'approve' | 'reject', req: ApprovalRequest, by: FinanceActor, reason: string, now: Date, tx: SqlClient): Promise<void> {
     const stored = req.payload as unknown as Stored;
     const inTransaction: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `payout_end.${what}`, subject: `transfer:${stored.transferId}`, reason, payload: { approvalId: req.id, ...stored, status: req.status, requestedBy: req.requestedBy } }, now, inTransaction);
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `payout_end.${what}`, subject: `transfer:${stored.transferId}`, reason, payload: { approvalId: req.id, ...stored, status: req.status, requestedBy: req.requestedBy, ...(what === 'approve' ? ownApprovalNote(req.requestedBy, by) : {}) } }, now, inTransaction);
   }
 
   /** This market's payout. */

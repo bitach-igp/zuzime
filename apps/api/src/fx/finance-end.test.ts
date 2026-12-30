@@ -14,6 +14,7 @@ import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { FX_UNCLEAR_CASE_AFTER_MS, FxService, reserveKey, settleKey, STALE_CONVERSION_MS } from './service.ts';
 import { FxConversionEnds } from './finance-end.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -714,5 +715,15 @@ describe('a settlement reversed while the amount is still set aside (T-1970)', (
     expect((await call('POST', `/v1/admin/cases/${first.id}/decisions`, { decision: 'dismissed', note: 'closed by hand' }, 'fin-2')).status).toBe(200);
     await sweepAll();
     expect((await caseRow(c.id, 'settlement_reversed')).status).toBe('open');
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it ends the conversion on one approval, and the audit says so', async () => {
+    const c = await returned();
+    const id = body(await ask(c.id))['id'] as string;
+    const own = await approveOwn(app, db, () => approve(id, 'fin-1'));
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { status: 'approved', ended: { state: 'failed' } } }, audited: ['fx_conversion.approve', 'fx_conversion.end'] });
+    expect(await stateOf(c.key)).toBe('failed');
   });
 });

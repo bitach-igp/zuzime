@@ -9,6 +9,7 @@ import { actionsHref, doneWords, errorWords, REASON_MAX, refundHref, refundModel
 import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError, type ClosureRefundDetail } from '../../../src/data/types.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere } from '../../../src/ui/own-approval.ts';
 
 function Facts({ facts }: { facts: Fact[] }) {
   return (
@@ -40,7 +41,7 @@ export default async function ClosureRefundPage({ params, searchParams }: { para
   const resend = resendOf(sp);
   const error = errorWords(one('error'));
   const done = doneWords(one('done'));
-  const model = refund ? refundModel(refund, actor, new Date(), resend) : undefined;
+  const model = refund ? refundModel(refund, actor, new Date(), resend, ownApprovalHere()) : undefined;
   const action = actionsHref(refundId);
   // A reload keeps the query of a lost answer, and with it the key.
   const query = resend ? `?${new URLSearchParams({ error: `${resend.action}_unknown`, key: resend.key, ...(resend.proposalId ? { proposalId: resend.proposalId } : {}) }).toString()}` : '';

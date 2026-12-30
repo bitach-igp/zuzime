@@ -2,7 +2,7 @@
 // legal.document_version, so no one calls it directly over HTTP: an admin proposes a version (an ops.approval_request of
 // kind 'legal_publish' holding the whole draft), and a second, different admin approves it; only then does the version
 // publish, once, with an audit entry, in the one transaction that records the approval. The proposer is the first of the
-// two approvers (as for plan versions, T-0932) and so cannot approve again (409). A request left unapproved for the
+// two approvers (as for plan versions, T-0932) and so cannot approve again (409), except where one person may (T-2322). A request left unapproved for the
 // approvals service's seven days expires and publishes nothing.
 //
 // Every proposal is its own request (subject `legal_publish:{docKey}:{uuid}`), so a corrected draft, or the same text again
@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import { ApprovalService, type ApprovalRequest, type Approver } from '../approvals/service.ts';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import { roleStanding } from '../approvals/standing.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -73,7 +74,7 @@ export class LegalAdmin {
     const hash = draftHash(draft);
     return this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const approvals = new ApprovalService(txDb, roleStanding);
+      const approvals = new ApprovalService(txDb, roleStanding, this.approvals.appEnv);
       await tx.query(`select pg_advisory_xact_lock(hashtextextended('legal-propose:' || $1::text, 0))`, [hash]);
       const open = await tx.query<{ id: string }>(
         `select id from ops.approval_request where kind = 'legal_publish' and status = any($1::text[]) and expires_at > $2 and payload->>'draftHash' = $3 order by created_at desc limit 1`,
@@ -115,7 +116,7 @@ export class LegalAdmin {
     }
     return this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const approval = await new ApprovalService(txDb, roleStanding).decide(requestId, by, 'approve', now, { expectedKind: 'legal_publish' });
+      const approval = await new ApprovalService(txDb, roleStanding, this.approvals.appEnv).decide(requestId, by, 'approve', now, { expectedKind: 'legal_publish' });
       if (approval.status !== 'approved') return toProposal(approval);
       const draft = toDraft(approval.payload);
       // Lock order: the approval row (decide), the document, the audit chain. A refusal below rolls the decision back too.
@@ -124,7 +125,7 @@ export class LegalAdmin {
       // The decision row and this publish commit together, and a second approval is refused above, so a text publishes once.
       const published = await new LegalService(txDb).publish({ ...draft, publishedBy: approval.requestedBy });
       await this.audit.record(
-        { actorId: by.partyId, actorRole: by.role, action: 'legal_document.publish', subject: `${published.docKey}:${published.version}`, reason: draft.changeSummary?.en ?? `Approved ${published.docKey} version ${published.version}`, before: null, after: { hash: published.hash, material: published.material, effectiveAt: published.effectiveAt }, payload: { approvalId: approval.id, proposedBy: approval.requestedBy } },
+        { actorId: by.partyId, actorRole: by.role, action: 'legal_document.publish', subject: `${published.docKey}:${published.version}`, reason: draft.changeSummary?.en ?? `Approved ${published.docKey} version ${published.version}`, before: null, after: { hash: published.hash, material: published.material, effectiveAt: published.effectiveAt }, payload: { approvalId: approval.id, proposedBy: approval.requestedBy, ...ownApprovalNote(approval.requestedBy, by) } },
         now,
         txDb,
       );

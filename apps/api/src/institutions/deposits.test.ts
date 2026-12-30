@@ -26,6 +26,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { normalizeReference, paymentReference, type InstitutionDeposit } from './deposits.ts';
 import { monthlyExport } from './export.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -302,5 +303,15 @@ describe('paymentReference (T-0614)', () => {
 
   it('ignores the case of the id', () => {
     expect(paymentReference('0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B')).toBe('ZUZ-XFYC83XZ');
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it posts the deposit once, and the audit says so', async () => {
+    const d = (await record(A, INST, { bankReference: 'T2322-OWN' }, 'dep-own-2322')).body as InstitutionDeposit;
+    const before = await balance();
+    const own = await approveOwn(app, db, () => call(app, A, 'POST', `/v1/admin/deposits/${d.id}/approve`));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { status: 'posted' } }, audited: ['institution.deposit.post'] });
+    expect(await balance()).toBe(before + 2_000_000n);
   });
 });

@@ -13,6 +13,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -141,5 +142,16 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect((await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'X', roles: ['board'] })).status).toBe(422);
     expect((await call(CLEO, 'GET', `/v1/admin/institutions/${uuidv7()}/kyb`)).status).toBe(404);
     expect((await call(CLEO, 'POST', `/v1/admin/kyb/checks/${uuidv7()}/dispose`, { outcome: 'false_positive', note: 'x' })).status).toBe(404);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it approves the institution, and the audit says so', async () => {
+    const inst = await institution();
+    await ready(inst);
+    const made = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'high', reasons: ['T-2322'] }, `decide-${inst}-own`);
+    const id = (made.body as { approval: { id: string } }).approval.id;
+    const own = await approveOwn(app, db, () => call(CLEO, 'POST', `/v1/admin/kyb/decisions/${id}/approve`));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { decision: { status: 'approved' } } }, audited: ['institution.kyb.decide'] });
   });
 });

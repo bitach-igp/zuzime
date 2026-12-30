@@ -6,6 +6,7 @@ import type { AdminActor, FxConversionEndRow } from '../../../src/data/types.ts'
 import { money$ } from '../../../src/institutions/view.ts';
 import type { KnownFill } from '../../../src/ops/view.ts';
 import { NOTE_MAX } from '../../../src/ops/view.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../src/ui/own-approval.ts';
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const stateWords = (e: FxConversionEndRow, now: Date): string => {
@@ -38,9 +39,10 @@ export function ConversionEnd({ action, transferId, open, ends, actor, fill }: {
               <span className="tag">{state}</span> {e.approvals} of {e.required} approvals. Asked by {own ? 'you' : e.requestedBy}. The vendor {e.vendorFilled ? 'filled it' : 'did not fill it'}; statement <bdi>{e.statementReference}</bdi>: <bdi>{e.reason}</bdi>
             </p>
             {state === 'approved, not ended' ? <p className="muted">It was approved, but the conversion could not be ended on it. It cannot be withdrawn and changes nothing by waiting: approve it again once what stopped it is put right, or ask with a new request.</p> : null}
-            {open && ((waiting && !own) || (state === 'approved, not ended' && !own)) ? (
+            {open && (waiting || state === 'approved, not ended') && (!own || ownApprovalHere()) ? (
               <form method="post" action={action} aria-label="Approve ending this conversion">
                 <input type="hidden" name="action" value="fx_end_approve" />
+                {own ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
                 <input type="hidden" name="id" value={e.id} />
                 <button type="submit" className="primary">
                   Approve

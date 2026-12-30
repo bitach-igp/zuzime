@@ -1,7 +1,8 @@
 // TST-ADM-002: flipping a money flag or provider binding needs two distinct admins. Given one
 // approval, the flag is unchanged.
 import fs from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SimulatorHost } from '@zuz/simulators';
 import { gatesFor, MONEY_FLAG as DOMAIN_MONEY_FLAG, uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
@@ -581,5 +582,44 @@ describe('the switch-on checklist holds a flip (T-2295, TST-ADM-002)', () => {
     const req = await prod().propose(key, true, admin1, 'T-2295', T0);
     await expect(guarded.approve(req.id, admin2, T0)).rejects.toMatchObject({ message: 'its port is still a simulator' });
     expect(await written(key, req.id)).toEqual(OPEN);
+  });
+});
+
+describe('one admin flips a flag alone outside production (T-2322)', () => {
+  // A flag that is on by default: a flip to off waits for no checklist, in any deployment.
+  const key = 'auth.passkey.primary';
+  const by = { partyId: uuidv7(), role: 'admin' };
+  let own: TestDatabase;
+  beforeEach(async () => {
+    own = await createTestDatabase();
+  }, 60_000);
+  afterEach(async () => own.close());
+  const flagsIn = (appEnv: string | undefined) => new FlagService(own, new ApprovalService(own, undefined, appEnv), new AuditService(own), appEnv);
+  const flips = async () => (await own.query<{ payload: Record<string, unknown> }>(`select payload from audit.entry where action = 'flag.flip' order by seq`)).rows.map((r) => r.payload);
+
+  it('staging: the proposal flips nothing, proposing again flips nothing, and the approval flips it once with an entry that says so', async () => {
+    const f = flagsIn('staging');
+    const r = await f.propose(key, false, by, 'T-2322', now);
+    expect((await f.propose(key, false, by, 'T-2322', now)).id).toBe(r.id);
+    expect([r.status, await f.isOn(key)]).toEqual(['awaiting_second_approval', true]);
+    expect((await f.approve(r.id, by, now)).status).toBe('approved');
+    expect([await f.isOn(key), await flips()]).toEqual([false, [{ approvalId: r.id, approvedOwnProposal: true }]]);
+    await expect(f.approve(r.id, by, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it.each(['prod', 'development', undefined])('%s: refused; a second admin flips it, and the entry does not say the proposer did', async (appEnv) => {
+    const f = flagsIn(appEnv);
+    const r = await f.propose(key, false, by, 'T-2322', now);
+    await expect(f.approve(r.id, by, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await f.isOn(key)).toBe(true);
+    await f.approve(r.id, { partyId: uuidv7(), role: 'admin' }, now);
+    expect([await f.isOn(key), await flips()]).toEqual([false, [{ approvalId: r.id }]]);
+  });
+
+  it('an app reads the deployment it states: unstated, its approval service allows nobody\'s own', async () => {
+    const opts = { db: own, registry: new SimulatorHost().registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example' };
+    expect(createApp(opts).services.approvals.appEnv).toBeUndefined();
+    const stated = createApp({ ...opts, appEnv: 'test' }).services;
+    expect([stated.approvals.appEnv, (stated.payoutAccounts as unknown as { appEnv?: string }).appEnv]).toEqual(['test', 'test']);
   });
 });

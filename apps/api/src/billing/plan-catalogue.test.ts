@@ -13,7 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { approvalSubject, parseVersion, PlanCatalogue, type PlanVersionView } from './plan-catalogue.ts';
 import { PlanService } from './plans.ts';
-import { approvalsAsGiven } from '../test-approvals.ts';
+import { approvalsAsGiven, approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -220,5 +220,13 @@ describe('a proposal is written whole (T-1990)', () => {
     expect(approval).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
     expect((await db.query('select approval_id from billing.plan_version where plan_code = $1', [planCode])).rows).toEqual([{ approval_id: approval.id }]);
     expect(await left()).toEqual({ plans: before.plans + 1, versions: before.versions + 1, requests: before.requests + 1, decisions: before.decisions + 1 });
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it offers the version, and the audit says so', async () => {
+    const v = (await call(A, 'POST', '/admin/plans', proposal({ planCode: 'club-t2322' }))).body as PlanVersionView;
+    const own = await approveOwn(app, db, () => call(A, 'POST', `/admin/plans/club-t2322/versions/${v.version}/approve`));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { state: 'active' } }, audited: ['plan_version.activate'] });
   });
 });

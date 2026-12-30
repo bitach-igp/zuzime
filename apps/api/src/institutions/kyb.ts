@@ -20,6 +20,7 @@
 // Keeping it current (T-0624): an approval is reviewed again every 12, 24 or 36 months by risk, and one past
 // that date drops to approved with limits; an open sanctions match suspends payouts and credit (the gate).
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -431,7 +432,7 @@ export class InstitutionKyb {
     );
     if (!done.rowCount) return undefined;
     await this.audit.record(
-      { actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.decide', subject: institutionId, reason: d.reasons.join('; ') || d.status, payload: { from: before.status, to: d.status, ...(d.risk ? { risk: d.risk } : {}), ...(approval ?? {}) } },
+      { actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.decide', subject: institutionId, reason: d.reasons.join('; ') || d.status, payload: { from: before.status, to: d.status, ...(d.risk ? { risk: d.risk } : {}), ...(approval ? { ...approval, ...ownApprovalNote(approval.proposedBy, actor) } : {}) } },
       now,
       onTx(tx),
     );

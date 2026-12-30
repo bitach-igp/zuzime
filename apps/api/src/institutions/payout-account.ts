@@ -5,12 +5,13 @@
 //   that letter. It is refused unless that name matches the registered name the identifier check recorded
 //   (T-0622).
 // - The account takes effect only when a different compliance member approves it: changing where an
-//   institution's money goes is the classic fraud, so it is never one person's call.
+//   institution's money goes is the classic fraud, so in production it is never one person's call (`approvals/own-approval.ts`).
 // - A replacement waits the same way, and payouts stop until it is approved. A replaced record is not approved.
 // - The second approval counts only while the member who recorded the account is still in compliance (T-2125).
 // - A payout to any other account is refused and opens a compliance case.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, type Currency } from '@zuz/domain';
+import { ownApprovalIn, ownApprovalNote } from '../approvals/own-approval.ts';
 import type { Approver } from '../approvals/service.ts';
 import type { Standing } from '../approvals/standing.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -66,11 +67,13 @@ export class PayoutAccounts {
   private readonly db: Database;
   private readonly audit: AuditService;
   private readonly standing: Standing | undefined;
-  /** `standing` says who still holds a role (T-2124); without it nothing is approved. */
-  constructor(db: Database, audit: AuditService, standing?: Standing) {
+  private readonly appEnv: string | undefined;
+  /** `standing` says who still holds a role (T-2124); without it nothing is approved. `appEnv`: the deployment as stated, never defaulted (T-2322). */
+  constructor(db: Database, audit: AuditService, standing?: Standing, appEnv?: string) {
     this.db = db;
     this.audit = audit;
     this.standing = standing;
+    this.appEnv = appEnv;
   }
 
   async list(institutionId: string): Promise<PayoutAccount[]> {
@@ -109,7 +112,7 @@ export class PayoutAccounts {
     const r = isUuidShape(accountId) ? (await this.db.query<Row>(`${SELECT} where a.id = $1`, [accountId])).rows[0] : undefined;
     if (!r) throw new DomainError('NOT_FOUND', 'Payout account not found');
     if (r.approved_by) return (await this.list(r.institution_id)).find((a) => a.id === accountId)!;
-    if (r.recorded_by === actor.partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member who recorded the account cannot approve it');
+    if (r.recorded_by === actor.partyId && !ownApprovalIn(this.appEnv)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member who recorded the account cannot approve it');
     const wrote = await this.db.transaction(async (tx) => {
       // A record's insert takes a key-share lock on its institution's row (the foreign key), which this lock excludes: the record read
       // as the latest stays the latest until the approval commits.
@@ -123,7 +126,7 @@ export class PayoutAccounts {
       await tx.query('insert into org.payout_account_approval (account_id, approved_by, approved_at) values ($1, $2, $3)', [accountId, actor.partyId, now]);
       return true;
     });
-    if (wrote) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.payout_account.approve', subject: r.institution_id, reason: `Payout account ••••${r.iban.slice(-4)} approved`, payload: { accountId, recordedBy: r.recorded_by, approvedBy: actor.partyId } }, now);
+    if (wrote) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.payout_account.approve', subject: r.institution_id, reason: `Payout account ••••${r.iban.slice(-4)} approved`, payload: { accountId, recordedBy: r.recorded_by, approvedBy: actor.partyId, ...ownApprovalNote(r.recorded_by, actor) } }, now);
     return (await this.list(r.institution_id)).find((a) => a.id === accountId)!;
   }
 

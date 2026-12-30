@@ -11,6 +11,7 @@ import { isMoneyFlag } from '../../../src/providers/money-flags.ts';
 import { APPROVALS_REQUIRED, CHECKLIST_INFO_COPY, checklistEnforced, evaluateFlip, gatesFor, type ReleaseGate } from '../../../src/providers/release-gates.ts';
 import { jerusalem } from '../../../src/team/audit-view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../src/ui/own-approval.ts';
 
 const OUTCOME_WORDS: Record<GateOutcome, string> = { met: 'Done', not_applicable: 'Does not apply', withdrawn: 'Withdrawn' };
 
@@ -64,6 +65,8 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
   const actor = await currentActor();
   const gates = gatesFor(key);
   const pending = flag.pendingFlip;
+  const mine = pending !== undefined && pending.approvals.includes(actor.subject);
+  const ownApproval = ownApprovalHere();
   const enforced = checklistEnforced(getConfig().ADMIN_ENVIRONMENT);
   const evaluation = evaluateFlip(key, flag.gatesTicked, pending?.approvals ?? [], pending?.to ?? true, enforced);
   const error = flagErrorWords(typeof sp['error'] === 'string' ? sp['error'] : undefined);
@@ -102,7 +105,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
           )}
           <p>
             <span className="muted">Last gate: </span>
-            {APPROVALS_REQUIRED} admins approve the flip in this console.
+            {ownApproval ? 'an admin proposes the flip in this console, and the same or another admin approves it.' : `${APPROVALS_REQUIRED} admins approve the flip in this console.`}
           </p>
         </div>
         <div className="card">
@@ -112,11 +115,12 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
               <p>
                 Proposed <strong>{pending.to ? 'on' : 'off'}</strong> by {pending.requestedBy} at {pending.requestedAt.slice(0, 16).replace('T', ' ')} · approvals {pending.approvals.length}/{APPROVALS_REQUIRED}
               </p>
-              {pending.approvals.includes(actor.subject) ? (
+              {mine && !ownApproval ? (
                 <p className="muted">You proposed this. A different admin must give the second approval.</p>
               ) : (
                 <form method="post" action={`${base}/flip`}>
                   <input type="hidden" name="action" value="approve" />
+                  {mine ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
                   <button className="primary" type="submit" disabled={!evaluation.gatesComplete}>
                     Approve and apply
                   </button>

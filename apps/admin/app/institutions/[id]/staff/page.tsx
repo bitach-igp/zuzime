@@ -7,6 +7,7 @@ import { getAdminData } from '../../../../src/data/index.ts';
 import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, LEAVE_NO_ADMIN_REMOVE_WORDS, LEAVE_NO_ADMIN_ROLE_WORDS, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 export default async function InstitutionStaffPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
@@ -68,10 +69,11 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
                 : 'This is the only active admin, and this grant did not ask to leave the institution with no admin: approving is refused. To go ahead, add the role again below and tick the box.'}
             </p>
           ) : null}
-          {canApprove(g, actor, now) ? (
+          {canApprove(g, actor, now, ownApprovalHere()) ? (
             <form method="post" action={action} aria-label="Approve this grant">
               <input type="hidden" name="action" value="approve" />
               <input type="hidden" name="grantId" value={g.id} />
+              {askedBy(g, inst.staff, actor) === 'you' ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
               <button type="submit" className="primary">
                 Approve
               </button>

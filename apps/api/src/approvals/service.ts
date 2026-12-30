@@ -2,9 +2,10 @@
 // admin console. A request names how many distinct approvers it needs; a person decides once;
 // the requester cannot be an approver of their own money request; over-threshold amounts and
 // money flags always need two. An approval counts only while its approver holds the role it was given in (T-2124, `standing.ts`).
-// A requester takes a request back only through `withdraw` (T-2178).
+// A requester takes a request back only through `withdraw` (T-2178). Outside production a Zuz person may approve their own proposal (T-2322, `own-approval.ts`).
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
+import { mayApproveOwn } from './own-approval.ts';
 import type { Standing } from './standing.ts';
 
 
@@ -78,10 +79,18 @@ export interface DecideOptions {
 export class ApprovalService {
   private readonly db: Database;
   private readonly standing: Standing | undefined;
+  /** The deployment as stated (T-2322), `undefined` where it is not: never a default here or at a caller, so that two people are then needed. */
+  readonly appEnv: string | undefined;
   /** `standing` says whose approvals count; every place that runs the service passes one (`standing.test.ts` holds that). */
-  constructor(db: Database, standing?: Standing) {
+  constructor(db: Database, standing?: Standing, appEnv?: string) {
     this.db = db;
     this.standing = standing;
+    this.appEnv = appEnv;
+  }
+
+  /** Whether `by` proposed this request and may approve it as well, in this deployment (T-2322). */
+  mayApproveOwn(request: Pick<ApprovalRequest, 'kind' | 'scope' | 'requestedBy'>, by: Approver): boolean {
+    return mayApproveOwn(this.appEnv, request, by);
   }
 
   /**
@@ -143,6 +152,7 @@ export class ApprovalService {
     const reason = opts.reason;
     return this.onOpenRequest(requestId, kinds, now, opts.tx, async (tx, r) => {
       // Distinct approvers are guaranteed by unique (request_id, decided_by): one person decides once.
+      const own = decision === 'approve' && this.mayApproveOwn(toRequest(r), by);
       if ((r.kind === 'flag_flip' || r.kind === 'provider_binding') && by.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only admins approve flag and binding changes');
       // Zuz admins, or (T-0643) an admin of the grant's own institution; the team service checks which institution.
       if (r.kind === 'staff_grant' && by.role !== 'admin' && by.role !== 'org_admin') throw new DomainError('FORBIDDEN', 'Only admins approve institution staff grants');
@@ -150,19 +160,19 @@ export class ApprovalService {
       if (r.kind === 'kyb_decision' && by.role !== 'compliance') throw new DomainError('FORBIDDEN', 'Only compliance approves an institution\'s KYB');
       if (r.kind === 'ledger_correction' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves ledger corrections');
       // The proposer may withdraw a correction (reject) but never approve their own: the two approvals are two other people's (T-0685).
-      if (r.kind === 'ledger_correction' && decision === 'approve' && by.partyId === r.requested_by) throw new DomainError('FORBIDDEN', 'The proposer cannot approve their own ledger correction');
+      if (r.kind === 'ledger_correction' && decision === 'approve' && by.partyId === r.requested_by && !own) throw new DomainError('FORBIDDEN', 'The proposer cannot approve their own ledger correction');
       // T-1970: as a ledger correction: finance decides, and the two approvals are two other people's.
       if (r.kind === 'fx_conversion_end' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance ends a conversion');
-      if (r.kind === 'fx_conversion_end' && decision === 'approve' && by.partyId === r.requested_by) throw new DomainError('FORBIDDEN', 'The proposer cannot approve their own request');
+      if (r.kind === 'fx_conversion_end' && decision === 'approve' && by.partyId === r.requested_by && !own) throw new DomainError('FORBIDDEN', 'The proposer cannot approve their own request');
       // T-1840: finance proposes, and a different finance person decides, to approve or to reject.
       if (r.kind === 'addon_resolution' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance settles an eSIM order');
-      if (r.kind === 'addon_resolution' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (r.kind === 'addon_resolution' && by.partyId === r.requested_by && !own && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
       // T-2133: as an eSIM settlement: finance proposes, and a different finance person decides.
       if (r.kind === 'closure_refund' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance settles a refund paid by hand');
-      if (r.kind === 'closure_refund' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (r.kind === 'closure_refund' && by.partyId === r.requested_by && !own && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
       // T-2163: as a closure refund: finance proposes the outcome of a held payout, and a different finance person decides.
       if (r.kind === 'payout_end' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance ends a held payout');
-      if (r.kind === 'payout_end' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (r.kind === 'payout_end' && by.partyId === r.requested_by && !own && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
       if (r.kind === 'fx_rate' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves club rates');
       if (r.kind === 'price_rule' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves add-on price rules');
       if (r.kind === 'plan_version' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves plan versions');
@@ -172,24 +182,30 @@ export class ApprovalService {
       // Two compliance people, neither of them the member (T-1911). The proposer's approval is the first of the two; after it, or to
       // reject, only another person decides.
       if (r.kind === 'risk_tier_change' && (by.role !== 'compliance' || by.partyId === r.payload['partyId'])) throw new DomainError('FORBIDDEN', 'Only compliance, and never the member concerned, decides a risk level change');
-      if (r.kind === 'risk_tier_change' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different compliance person decides a risk level change');
+      if (r.kind === 'risk_tier_change' && by.partyId === r.requested_by && !own && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different compliance person decides a risk level change');
       // Whose approvals count is read only when this one could complete the request, and after the rules above, which read every decision.
       let earlier = r.approvals;
-      let own = 1;
-      if (this.standing && decision === 'approve' && r.required >= 2 && r.approvals + 1 >= r.required) {
+      let mine = 1;
+      // T-2322: the proposer's approval of their own request is enough. For the two kinds whose proposal is no approval that is their first
+      // decision; for the others it comes after the one their proposal recorded, which stays their only row.
+      const alone = own && (r.kind === 'ledger_correction' || r.kind === 'fx_conversion_end' || (await tx.query('select 1 from ops.approval_decision where request_id = $1 and decided_by = $2', [requestId, by.partyId])).rows.length > 0);
+      if (alone) {
+        if (this.standing && (await this.standing(tx, toRequest(r), [by])).length === 0) throw new DomainError('FORBIDDEN', 'The role this approval needs is no longer held');
+        earlier = Math.max(earlier, r.required - 1);
+      } else if (this.standing && decision === 'approve' && r.required >= 2 && r.approvals + 1 >= r.required) {
         const given = await tx.query<{ decided_by: string; role: string }>(`select decided_by, role from ops.approval_decision where request_id = $1 and decision = 'approve'`, [requestId]);
         const held = await this.standing(tx, toRequest(r), [...given.rows.map((d) => ({ partyId: d.decided_by, role: d.role })), by]);
-        own = held.includes(by) ? 1 : 0;
-        earlier = held.length - own;
+        mine = held.includes(by) ? 1 : 0;
+        earlier = held.length - mine;
       }
       if (opts.check) await opts.check({ ...toRequest(r), approvals: earlier }, tx);
       // `on conflict`, not a caught unique violation: a Postgres error would abort the caller's transaction.
       const inserted = await tx.query('insert into ops.approval_decision (id, request_id, decided_by, role, decision, reason, at) values ($1, $2, $3, $4, $5, $6, $7) on conflict (request_id, decided_by) do nothing returning id', [uuidv7(now), requestId, by.partyId, by.role, decision, reason ?? null, now]);
-      if (inserted.rows.length === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This person already decided');
+      if (inserted.rows.length === 0 && !alone) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This person already decided');
       if (decision === 'reject') {
         await tx.query(`update ops.approval_request set status = 'rejected', decided_at = $2 where id = $1`, [requestId, now]);
       } else {
-        const status: ApprovalStatus = earlier + own >= r.required ? 'approved' : 'awaiting_second_approval';
+        const status: ApprovalStatus = earlier + mine >= r.required ? 'approved' : 'awaiting_second_approval';
         await tx.query(`update ops.approval_request set status = $2, decided_at = case when $2 = 'approved' then $3 else decided_at end where id = $1`, [requestId, status, now]);
       }
       const after = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1', [requestId, 'approve']);

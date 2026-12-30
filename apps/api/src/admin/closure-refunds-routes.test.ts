@@ -16,6 +16,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, type TestStaff } from '../test-staff.ts';
 import { refundKey } from '../wallet/closure.ts';
 import { runLoad } from '../wallet/loads.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 const NOW = new Date('2026-11-02T09:00:00Z');
 const DAY = '2026-11-02';
@@ -397,5 +398,14 @@ describe('TST-WAL-005: a refund returned by hand that the provider may still pay
     expect(alerts.status).toBe(200);
     const mine = (bodyOf(alerts)['items'] as Body[]).filter((a) => (a['summary'] as string).includes(id));
     expect(mine).toEqual([expect.objectContaining({ kind: 'recon_break', severity: 'high', status: 'open', summary: expect.stringContaining('refund_ended_by_hand') })]);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it ends the refund, a repeat finishes it, and the audit says so', async () => {
+    const r = (await waiting()).refunds[0]!;
+    const p = await proposed(r.id);
+    const own = await approveOwn(app, db, () => approve(r.id, p, { who: finA }));
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { status: 'approved', refundState: 'settled' } }, audited: ['closure_refund.approve'] });
   });
 });

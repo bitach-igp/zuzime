@@ -19,6 +19,7 @@
 // the line recorded; and when the second approver posts it, the case resolves naming the deposit.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { BankError, type BankPort, type IncomingCredit } from '@zuz/ports';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { Approver, ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { requireStaff, staffActor } from '../admin/staff-token.ts';
@@ -402,7 +403,7 @@ export class InstitutionDeposits {
       await this.onPosted?.({ id: r.id, institutionId: r.institution_id, amountMinor: amount.minor, currency: r.currency }, now).catch(() => undefined);
     }
     if (updated.rowCount > 0) {
-      await this.d.audit.record({ actorId: approver.partyId, actorRole: approver.role, action: 'institution.deposit.post', subject: r.institution_id, reason: `Deposit ${r.rail} ${r.bank_reference} approved`, after: { amount: toWire(amount), journalId: journal.id }, payload: { depositId: r.id, recordedBy: r.recorded_by, approvedBy: approver.partyId } }, now);
+      await this.d.audit.record({ actorId: approver.partyId, actorRole: approver.role, action: 'institution.deposit.post', subject: r.institution_id, reason: `Deposit ${r.rail} ${r.bank_reference} approved`, after: { amount: toWire(amount), journalId: journal.id }, payload: { depositId: r.id, recordedBy: r.recorded_by, approvedBy: approver.partyId, ...ownApprovalNote(r.recorded_by, approver) } }, now);
     }
     // The suspense case it was recorded from (T-0631) closes, naming the deposit; keyed by status, so a repeat closes nothing.
     const resolution = `Recorded as deposit ${r.id}`;

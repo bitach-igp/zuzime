@@ -14,6 +14,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { LegalService } from './service.ts';
 import { signedUp } from '../test-accounts.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -338,5 +339,14 @@ describe('legal documents: list the open proposals (TST-ADM-001, T-1621)', () =>
     expect(got.body.he).toBe(he);
     expect(Buffer.from(got.body.he).equals(Buffer.from(he))).toBe(true);
     expect([...got.body.he]).toHaveLength(200_000);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it publishes the version, and the audit says so', async () => {
+    const { id } = (await post(A, draft('terms v1'))).body as Proposal;
+    const own = await approveOwn(app, db, () => approve(A, id));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { status: 'approved', published: { version: 1 } } }, audited: ['legal_document.publish'] });
+    expect(await versions()).toEqual([1]);
   });
 });

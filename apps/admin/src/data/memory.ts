@@ -93,8 +93,9 @@ const seedBindings = (): ProviderBinding[] =>
 
 const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [], signoffs: [] }));
 
-/** `checklistEnforced: false` (T-2273): a flip to on does not wait on the release gates. `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
-export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[]; checklistEnforced?: boolean } = {}): AdminData {
+/** `checklistEnforced: false` (T-2273): a flip to on does not wait on the release gates. `ownApproval: true` (T-2322): a person may approve their own proposal, Zuz staff changes aside. `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
+export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[]; checklistEnforced?: boolean; ownApproval?: boolean } = {}): AdminData {
+  const ownApproval = seed.ownApproval === true;
   const customers = seedCustomers();
   const alerts = seedAlerts(customers);
   const pendingQualifications = [{ partyId: customers[0]!.partyId, revision: 1, requestedAt: T0, category: 'yeshiva_student', program: 'Mir', israelConnection: 'My brother serves in the army and I study in Jerusalem.' }];
@@ -294,7 +295,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const end = Number(cursor ?? 0) + CALL_PAGE;
       return { items: calls.slice(end - CALL_PAGE, end), ...(calls.length > end ? { nextCursor: String(end) } : {}) };
     },
-    ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log),
+    ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log, ownApproval),
     async listAlerts() {
       return structuredClone(alerts);
     },
@@ -407,10 +408,10 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const f = flag(key);
       const p = f.pendingFlip;
       if (!p) throw new AdminDataError('NOT_FOUND', 'No pending flip');
-      if (p.approvals.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'The second approval must come from a different admin');
+      if (p.approvals.includes(by.subject) && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The second approval must come from a different admin');
       p.approvals.push(by.subject);
       const v = evaluateFlip(key, f.gatesTicked, p.approvals, true, seed.checklistEnforced);
-      if (p.to && !v.ready) throw new AdminDataError('GATES_INCOMPLETE', missingGateWords(key, v.missing));
+      if (p.to && !(ownApproval ? v.gatesComplete : v.ready)) throw new AdminDataError('GATES_INCOMPLETE', missingGateWords(key, v.missing));
       Object.assign(f, { on: p.to, signoffs: [], gatesTicked: p.to ? gatesFor(key).map((g) => g.id) : [], pendingFlip: undefined, lastChangedAt: now.toISOString(), lastChangedBy: `${p.requestedBy}+${by.subject}` });
       log(by, 'flag.flip.applied', key, now, String(p.to));
       return structuredClone(f);
@@ -494,7 +495,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (g.row.status !== 'awaiting_second_approval') throw new AdminDataError('CONFLICT', `Request already ${g.row.status}`, 'decided');
       if (g.row.expiresAt <= now.toISOString()) throw new AdminDataError('CONFLICT', 'Request expired', 'expired');
       requireAssignable(g.institutionId, g.row.partyId);
-      if (g.row.requestedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+      if (g.row.requestedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
       if (g.row.role !== 'admin') requireSaidIfLast(institutionOf(g.institutionId), g.row.partyId, g.row.leavesNoAdmin);
       g.row.status = 'approved';
       applyRole(institutionOf(g.institutionId), g.row.partyId, g.row.role);
@@ -520,7 +521,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (!d) throw new AdminDataError('NOT_FOUND', 'Deposit not found');
       if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance decides deposits');
       if (d.status !== 'pending') throw new AdminDataError('CONFLICT', `This deposit is already ${d.status}`);
-      if (recorders.get(id) === by.subject) throw new AdminDataError('SAME_APPROVER', 'The recorder cannot approve or reject their own deposit');
+      if (recorders.get(id) === by.subject && !(ownApproval && decision === 'approve')) throw new AdminDataError('SAME_APPROVER', 'The recorder cannot approve or reject their own deposit');
       if (decision === 'reject') {
         if (!reason?.trim()) throw new AdminDataError('INVALID', 'A reason is required');
         Object.assign(d, { status: 'rejected', decidedAt: now.toISOString() });
@@ -538,7 +539,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       return depositView(d, by);
     },
 
-    ...memoryFx(log),
+    ...memoryFx(log, ownApproval),
     async listPlanVersions() {
       return structuredClone(planVersions);
     },
@@ -555,7 +556,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (!v) throw new AdminDataError('NOT_FOUND', 'Plan version not found');
       if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance decides plan versions');
       if (v.state !== 'proposed') throw new AdminDataError('CONFLICT', `This version is already ${v.state}`);
-      if (decision === 'approve' && v.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own version');
+      if (decision === 'approve' && v.proposedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own version');
       if (decision === 'reject' && !reason?.trim()) throw new AdminDataError('INVALID', 'A reason is required');
       Object.assign(v, { state: decision === 'approve' ? 'active' : 'rejected', decidedAt: now.toISOString() });
       reoffer(planCode, now);
@@ -577,7 +578,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (!r) throw new AdminDataError('NOT_FOUND', 'Price rule not found');
       if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance decides price rules');
       if (r.state !== 'proposed') throw new AdminDataError('CONFLICT', `This rule is already ${r.state}`);
-      if (decision === 'approve' && r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own rule');
+      if (decision === 'approve' && r.proposedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own rule');
       if (decision === 'reject' && !reason?.trim()) throw new AdminDataError('INVALID', 'A reason is required');
       Object.assign(r, decision === 'approve' ? { state: 'active', activatedAt: now.toISOString() } : { state: 'rejected' });
       log(by, `price_rule.${decision}`, `${r.kind}:${r.provider}`, now, reason);
@@ -682,7 +683,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     async approveKybDecision(approvalId, by, now) {
       requireCompliance(by);
       if (!pending || pending.id !== approvalId) throw new AdminDataError('NOT_FOUND', 'KYB approval not found');
-      if (pending.proposer === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own decision');
+      if (pending.proposer === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own decision');
       if (blocking().length) throw new AdminDataError('INVALID', 'The KYB record no longer supports this approval');
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
@@ -717,7 +718,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const a = payoutAccounts.find((x) => x.id === accountId);
       if (!a) throw new AdminDataError('NOT_FOUND', 'Payout account not found');
       if (a.approvedBy) return structuredClone(a);
-      if (a.recordedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The member who recorded the account cannot approve it');
+      if (a.recordedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The member who recorded the account cannot approve it');
       Object.assign(a, { approvedBy: by.subject, approvedAt: now.toISOString(), ...(a.status === 'pending' ? { status: 'active' } : {}) });
       log(by, 'institution.payout_account.approve', yeshiva.id, now, a.id);
       return structuredClone(a);
@@ -747,7 +748,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only Zuz admins approve a credit limit');
       const p = creditProposals.find((x) => x.id === requestId);
       if (!p) throw new AdminDataError('NOT_FOUND', 'Credit limit proposal not found');
-      if (p.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own limit');
+      if (p.proposedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own limit');
       if (p.status !== 'awaiting_second_approval' || p.expiresAt <= now.toISOString()) throw new AdminDataError('CONFLICT', 'This proposal is no longer open');
       p.status = 'approved';
       const limit = { currency: p.limit.currency, limit: p.limit, setAt: now.toISOString() };
@@ -759,12 +760,12 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...memoryTeam(log),
     ...memoryWebhooks(log),
     ...memoryAssistants(log),
-    ...memoryAddons(customers[0]!.partyId, opsCases, log),
-    ...memoryClosureRefunds(customers[0]!.partyId, opsCases, log),
-    ...memoryHeldPayouts(log),
-    ...memoryLegal(log),
-    ...memoryFxEnds(opsCases, log),
-    ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
+    ...memoryAddons(customers[0]!.partyId, opsCases, log, ownApproval),
+    ...memoryClosureRefunds(customers[0]!.partyId, opsCases, log, ownApproval),
+    ...memoryHeldPayouts(log, ownApproval),
+    ...memoryLegal(log, ownApproval),
+    ...memoryFxEnds(opsCases, log, ownApproval),
+    ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log, ownApproval),
 
     async staffAudit(staffId, by) {
       requireAuditReader(by);
@@ -791,6 +792,7 @@ function memoryRiskTiers(
   isMember: (partyId: string) => boolean,
   tiers: Map<string, { tier: RiskTierName; setBy: string; reason: string; setAt: string }>,
   log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+  ownApproval: boolean,
 ): Pick<AdminData, 'getRiskTier' | 'listRiskTierProposals' | 'proposeRiskTier' | 'approveRiskTier' | 'rejectRiskTier'> {
   const proposals: (RiskTierProposalRow & { key: string })[] = [];
   const row = (p: RiskTierProposalRow & { key: string }): RiskTierProposalRow => {
@@ -803,12 +805,12 @@ function memoryRiskTiers(
     if (!on()) throw new AdminDataError('CONFLICT', 'Risk level changes are not enabled', 'off');
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance changes a risk level');
   };
-  const decide = (id: string, by: AdminActor, now: Date): RiskTierProposalRow & { key: string } => {
+  const decide = (id: string, by: AdminActor, now: Date, approving = false): RiskTierProposalRow & { key: string } => {
     guard(by);
     const p = proposals.find((x) => x.id === id);
     if (!p) throw new AdminDataError('NOT_FOUND', 'Risk level proposal not found');
     if (!isOpen(p, now.toISOString())) throw new AdminDataError('CONFLICT', 'This proposal is no longer open');
-    if (p.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'A different compliance person decides a risk level change');
+    if (p.proposedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('SAME_APPROVER', 'A different compliance person decides a risk level change');
     return p;
   };
   return {
@@ -838,7 +840,7 @@ function memoryRiskTiers(
       return row(p);
     },
     async approveRiskTier(id, by, now) {
-      const p = decide(id, by, now);
+      const p = decide(id, by, now, true);
       p.status = 'approved';
       tiers.set(p.partyId, { tier: p.to, setBy: by.subject, reason: p.reason, setAt: now.toISOString() });
       log(by, 'risk_tier.approved', p.partyId, now, p.reason);
@@ -1006,7 +1008,7 @@ function memoryTeam(log: (actor: AdminActor, action: string, subject: string, no
 // approve again (409, as IDEMPOTENCY_CONFLICT maps); an approval after the effective instant is refused (409); the version publishes on the second approval.
 export const MEMORY_LEGAL = { eliTerms: '01932e5a-0000-7000-8000-00000000f101', danaPrivacy: '01932e5a-0000-7000-8000-00000000f102' } as const;
 
-function memoryLegal(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listLegalProposals' | 'proposeLegalDocument' | 'approveLegalDocument'> {
+function memoryLegal(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listLegalProposals' | 'proposeLegalDocument' | 'approveLegalDocument'> {
   const inForce: LegalInForce[] = [
     { docKey: 'terms', version: 3, title: { en: 'Terms of service', he: 'תנאי שימוש' }, effectiveAt: '2026-09-01T00:00:00Z' },
     { docKey: 'privacy', version: 2, title: { en: 'Privacy notice', he: 'הודעת פרטיות' }, effectiveAt: '2026-06-01T00:00:00Z' },
@@ -1041,7 +1043,7 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
       if (!p) throw new AdminDataError('NOT_FOUND', 'Legal document proposal not found');
       if (!open(p) || Date.parse(p.expiresAt) <= now.getTime()) throw new AdminDataError('CONFLICT', 'Request expired');
       if (Date.parse(p.effectiveAt) < now.getTime()) throw new AdminDataError('CONFLICT', 'The effective date has passed; propose the document again with a new effective date');
-      if (p.requestedBy === by.subject) throw new AdminDataError('CONFLICT', 'The proposer cannot approve their own proposal');
+      if (p.requestedBy === by.subject && !ownApproval) throw new AdminDataError('CONFLICT', 'The proposer cannot approve their own proposal');
       if (scheduledAfter(p.docKey, p.effectiveAt)) throw new AdminDataError('CONFLICT', 'A later version is already scheduled');
       const version = Math.max(0, ...inForce.filter((v) => v.docKey === p.docKey).map((v) => v.version)) + 1;
       p.status = 'approved';
@@ -1059,7 +1061,7 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
 
 // A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer cannot
 // approve it and their reject withdraws it (T-2178); an approval puts the rate in force for 24 hours and supersedes the one before.
-function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
+function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
   const day = 24 * 60 * 60_000;
   const seeded = new Date();
   const rates: FxRateRow[] = [
@@ -1091,7 +1093,7 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
     },
     async approveFxRate(id, by, now) {
       const r = decidable(id, by);
-      if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+      if (r.proposedBy === by.subject && !ownApproval) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
       for (const x of rates) if (x.status === 'active') x.status = 'superseded';
       Object.assign(r, { status: 'active', validFrom: now.toISOString(), validUntil: new Date(now.getTime() + day).toISOString() });
       log(by, 'fx_rate.activate', r.pair, now);
@@ -1112,6 +1114,7 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
 function memoryFxEnds(
   cases: { status: OpsCase['status']; payload: OpsCase['payload'] }[],
   log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+  ownApproval: boolean,
 ): Pick<AdminData, 'listFxConversionEnds' | 'proposeFxConversionEnd' | 'approveFxConversionEnd' | 'rejectFxConversionEnd'> {
   const made: { row: FxConversionEndRow; key: string; deciders: string[] }[] = [];
   const requireFinance = (by: AdminActor) => {
@@ -1147,10 +1150,10 @@ function memoryFxEnds(
     },
     async approveFxConversionEnd(id, by, now) {
       const x = decidable(id, by);
-      if (x.row.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own request');
+      if (x.row.requestedBy === by.subject && !ownApproval) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own request');
       x.deciders.push(by.subject);
       x.row.approvals = x.deciders.length;
-      if (x.row.approvals >= x.row.required) {
+      if (x.row.approvals >= x.row.required || x.row.requestedBy === by.subject) {
         const c = caseOf(x.row.transferId);
         if (!c || made.some((m) => m.row.transferId === x.row.transferId && m.row.ended)) throw new AdminDataError('CONFLICT', 'This conversion has already ended; nothing was changed');
         Object.assign(x.row, { status: 'approved', ended: { state: 'failed', at: now.toISOString() } });
@@ -1172,6 +1175,7 @@ function memoryLedger(
   noa: string,
   dana: string,
   log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+  ownApproval: boolean,
 ): Pick<AdminData, 'getLedgerJournal' | 'listLedgerJournals' | 'listLedgerCorrections' | 'proposeLedgerCorrection' | 'approveLedgerCorrection' | 'rejectLedgerCorrection'> {
   const PAGE = 50;
   const uuid = (tail: string) => `01932e5a-0000-7000-8000-${tail.padStart(12, '0')}`;
@@ -1238,12 +1242,12 @@ function memoryLedger(
     },
     async approveLedgerCorrection(id, by, now) {
       const c = decidable(id, by, now);
-      if (c.row.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own ledger correction', 'own');
+      if (c.row.requestedBy === by.subject && !ownApproval) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own ledger correction', 'own');
       if (c.row.status !== 'approved') {
         if (c.approvers.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
         c.approvers.push(by.subject);
         c.row.approvals = c.approvers.length;
-        if (c.row.approvals >= c.row.required) c.row.status = 'approved';
+        if (c.row.approvals >= c.row.required || c.row.requestedBy === by.subject) c.row.status = 'approved';
       }
       if (c.row.status === 'approved') post(c, by, now);
       return shown(c, now);
@@ -1357,7 +1361,7 @@ function memoryAssistants(log: (actor: AdminActor, action: string, subject: stri
 }
 
 // Add-on orders (T-1841): the rules of T-1839 and T-1840 that the pages show. The activation code is taken and not kept.
-function memoryAddons(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listAddonOrders' | 'getAddonOrder' | 'proposeAddonResolution' | 'approveAddonResolution' | 'rejectAddonResolution'> {
+function memoryAddons(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listAddonOrders' | 'getAddonOrder' | 'proposeAddonResolution' | 'approveAddonResolution' | 'rejectAddonResolution'> {
   const at = '2026-10-29T04:00:00Z';
   const base = { memberPartyId: member, sku: 'IL-10GB-30D', kind: 'esim' as const, provider: 'airalo', quantity: 1, price: money(1_299n, 'USD'), creditApplied: money(500n, 'USD'), cost: money(950n, 'USD'), createdAt: at, updatedAt: at, market: 'IL' as const, chargeJournalId: '01932e5a-0000-7000-8000-0000000e0001' };
   const orders: AddonOrderDetail[] = [
@@ -1380,13 +1384,13 @@ function memoryAddons(member: string, cases: { id: string; status: OpsCase['stat
     }
     return copy;
   };
-  const decide = (orderId: string, proposalId: string, by: AdminActor) => {
+  const decide = (orderId: string, proposalId: string, by: AdminActor, approving = false) => {
     requireRole(by, 'finance');
     const o = find(orderId);
     const row = made.get(proposalId);
     if (!o || !row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
     if (o.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
-    if (o.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    if (o.proposal.requestedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
     return { o, row, proposal: o.proposal };
   };
   return {
@@ -1422,7 +1426,7 @@ function memoryAddons(member: string, cases: { id: string; status: OpsCase['stat
       return { ...made.get(id)! };
     },
     async approveAddonResolution({ orderId, proposalId }, by, now) {
-      const { o, row, proposal } = decide(orderId, proposalId, by);
+      const { o, row, proposal } = decide(orderId, proposalId, by, true);
       const sold = proposal.outcome === 'purchased';
       Object.assign(o, { state: sold ? 'fulfilled' : 'refunded', updatedAt: now.toISOString(), ...(sold ? { vendorOrderId: proposal.vendorOrderId, iccidLast4: proposal.iccidLast4 } : { refundJournalId: '01932e5a-0000-7000-8000-0000000e0002', failureCode: 'ESIM_NOT_PURCHASED' }) });
       o.events.push({ from: 'fulfilling', to: o.state, at: now.toISOString() });
@@ -1445,18 +1449,18 @@ function memoryAddons(member: string, cases: { id: string; status: OpsCase['stat
 }
 
 // A closure refund paid by hand (T-2135): the rules of T-2134 that the page shows.
-function memoryClosureRefunds(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'getClosureRefund' | 'proposeClosureRefundResolution' | 'approveClosureRefundResolution' | 'rejectClosureRefundResolution'> {
+function memoryClosureRefunds(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'getClosureRefund' | 'proposeClosureRefundResolution' | 'approveClosureRefundResolution' | 'rejectClosureRefundResolution'> {
   const refund: ClosureRefundDetail = { id: '01932e5a-0000-7000-8000-00000000cf01', market: 'IL', partyId: member, loadTransferId: '01932e5a-0000-7000-8000-00000000cf02', amount: money(36_500n, 'ILS'), sourceAmount: money(10_000n, 'USD'), state: 'submitted', waitsByHand: true, createdAt: '2026-10-29T04:00:00Z' };
   const keys = new Map<string, { id: string; asked: string }>();
   const made = new Map<string, ClosureRefundResolutionRow>();
   const requireFinance = (by: AdminActor) => {
     if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Needs one of: finance');
   };
-  const decide = (proposalId: string, by: AdminActor) => {
+  const decide = (proposalId: string, by: AdminActor, approving = false) => {
     const row = made.get(proposalId);
     if (!row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
     if (refund.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
-    if (refund.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    if (refund.proposal.requestedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
     return { row, proposal: refund.proposal };
   };
   return {
@@ -1487,7 +1491,7 @@ function memoryClosureRefunds(member: string, cases: { id: string; status: OpsCa
       const done = made.get(proposalId);
       // A repeat of an approval writes nothing more.
       if (done?.status === 'approved') return { ...done };
-      const { row, proposal } = decide(proposalId, by);
+      const { row, proposal } = decide(proposalId, by, true);
       Object.assign(refund, { waitsByHand: false, ...(proposal.outcome === 'paid' ? { state: 'settled' } : { state: 'failed', failureCode: 'NOT_PAID_BY_HAND' }) });
       delete refund.proposal;
       const open = cases.find((c) => c.id === '01932e5a-0000-7000-8000-0000000c5005');
@@ -1508,7 +1512,7 @@ function memoryClosureRefunds(member: string, cases: { id: string; status: OpsCa
 }
 
 // A payout held as unconfirmed (T-2165): the rules of T-2163 that the page shows.
-function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listHeldPayouts' | 'proposePayoutEnd' | 'approvePayoutEnd' | 'rejectPayoutEnd'> {
+function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listHeldPayouts' | 'proposePayoutEnd' | 'approvePayoutEnd' | 'rejectPayoutEnd'> {
   const payout: HeldPayout = { id: '01932e5a-0000-7000-8000-00000000fa01', market: 'IL', payerKind: 'member', amount: money(120_000n, 'ILS'), ibanLast4: '4321', state: 'processing', createdAt: '2026-10-28T09:00:00Z', heldAt: '2026-10-28T09:30:00Z', payoutKey: 'demo-payout-key-1' };
   let ended = false;
   const keys = new Map<string, { id: string; asked: string }>();
@@ -1516,11 +1520,11 @@ function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: str
   const requireRole = (by: AdminActor, ...roles: string[]) => {
     if (!roles.some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', `Needs one of: ${roles.join(', ')}`);
   };
-  const decide = (proposalId: string, by: AdminActor) => {
+  const decide = (proposalId: string, by: AdminActor, approving = false) => {
     const row = made.get(proposalId);
     if (!row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
     if (payout.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
-    if (payout.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    if (payout.proposal.requestedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
     return { row, proposal: payout.proposal };
   };
   return {
@@ -1552,7 +1556,7 @@ function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: str
       const done = made.get(proposalId);
       // A repeat of an approval writes nothing more.
       if (done?.status === 'approved') return { ...done };
-      const { row, proposal } = decide(proposalId, by);
+      const { row, proposal } = decide(proposalId, by, true);
       ended = true;
       delete payout.proposal;
       Object.assign(row, { status: 'approved', payoutState: proposal.outcome === 'paid' ? 'settled' : 'failed' });

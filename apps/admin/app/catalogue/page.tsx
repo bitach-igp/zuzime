@@ -2,10 +2,11 @@
 // price each would charge for a sample cost. Zuz finance proposes a rule; a different finance member approves
 // it (it prices the next catalogue sync) or rejects it with a reason. Support reads and changes nothing.
 import { money } from '@zuz/domain';
-import { canDecide, errorWords, isFinance, KINDS, problemWords, ruleProblem, workedPrice } from '../../src/catalogue/view.ts';
+import { canApproveOwn, canDecide, errorWords, isFinance, KINDS, problemWords, ruleProblem, workedPrice } from '../../src/catalogue/view.ts';
 import { getAdminData } from '../../src/data/index.ts';
 import { money$ } from '../../src/institutions/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../src/ui/own-approval.ts';
 
 /** A sample vendor cost for the worked price: the simulator's smallest Israel eSIM. */
 const SAMPLE_COST_MINOR = 950n;
@@ -84,6 +85,14 @@ export default async function CataloguePage({ searchParams }: { searchParams: Pr
                         <button type="submit">Reject</button>
                       </form>
                     </>
+                  ) : canApproveOwn(r, actor, ownApprovalHere()) ? (
+                    <form method="post" action={`/catalogue/rules/${encodeURIComponent(r.id)}`} style={{ display: 'inline' }}>
+                      <input type="hidden" name="decision" value="approve" />
+                      <button type="submit" className="primary" data-testid={`approve-${r.id}`}>
+                        Approve
+                      </button>{' '}
+                      <span className="muted">{OWN_APPROVAL_WORDS}</span>
+                    </form>
                   ) : r.state === 'proposed' && r.proposedBy === actor.subject ? (
                     <span className="muted">Yours: a different finance member decides it.</span>
                   ) : null}

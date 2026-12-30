@@ -6,6 +6,7 @@ import { at, MARKETS, type Fact } from '../addons/view.ts';
 import { SIGN_IN_REASON_TEXT } from '../auth/guard.ts';
 import { PayoutEndOutcomeUnknownError, type AdminActor, type AdminDataError, type HeldPayout, type HeldPayoutState, type PayoutEndDecisionInput, type PayoutEndOutcome, type PayoutEndProposalInput, type PayoutEndRow } from '../data/types.ts';
 import { money$ } from '../institutions/view.ts';
+import { OWN_APPROVAL_WORDS } from '../ui/own-approval.ts';
 
 export const HELD_HREF = '/payouts/held';
 export const ACTIONS_HREF = `${HELD_HREF}/actions`;
@@ -49,12 +50,13 @@ export interface HeldModel {
 const fact = (label: string, value: string | undefined): Fact[] => (value ? [{ label, value }] : []);
 
 /** A convenience for the screen: the API's role and two-person checks are the gate. `blocked`: an outcome of this payout is unknown, so nothing is offered. */
-export function heldModel(h: HeldPayout, actor: AdminActor, now: Date, blocked = false): HeldModel {
+export function heldModel(h: HeldPayout, actor: AdminActor, now: Date, blocked = false, ownApproval = false): HeldModel {
   const finance = actor.roles.includes('finance');
   const p = h.proposal;
   const own = p !== undefined && p.requestedBy.toLowerCase() === actor.subject.toLowerCase();
-  const decides = !blocked && finance && !own && p !== undefined && Date.parse(p.expiresAt) > now.getTime();
-  const waiting = !finance ? 'A second finance member decides this proposal.' : own ? 'You proposed this. A different finance member decides it.' : 'Check the status above, the bank reference and the bank’s written answer, then approve or reject. Rejecting posts nothing.';
+  const open = !blocked && finance && p !== undefined && Date.parse(p.expiresAt) > now.getTime();
+  const decides = open && !own;
+  const waiting = !finance ? 'A second finance member decides this proposal.' : own ? (ownApproval ? OWN_APPROVAL_WORDS : 'You proposed this. A different finance member decides it.') : 'Check the status above, the bank reference and the bank’s written answer, then approve or reject. Rejecting posts nothing.';
   return {
     facts: [
       ...fact('Amount', money$(h.amount)),
@@ -74,7 +76,7 @@ export function heldModel(h: HeldPayout, actor: AdminActor, now: Date, blocked =
             id: p.id,
             outcome: p.outcome,
             facts: [...fact('Outcome', OUTCOME_WORDS[p.outcome]), ...fact('Bank payment reference', p.reference), ...fact('Paid on', p.paidOn), ...fact('Proposed by', p.requestedBy), ...fact('Expires', at(p.expiresAt))],
-            canApprove: decides,
+            canApprove: open && (!own || ownApproval),
             canReject: decides,
             waiting,
           },

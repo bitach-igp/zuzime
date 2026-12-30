@@ -15,7 +15,7 @@ import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatRate, invert, MANUAL_RATE_MAX_MS, MAX_RATE_MOVE_BPS, parseRate, PORT_RATE_TTL_MS, type RateService } from './rates.ts';
-import { approvalsAsGiven } from '../test-approvals.ts';
+import { approvalsAsGiven, approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -546,5 +546,13 @@ describe('TST-ADM-003, TST-FX-003: every open proposal is listed, and its propos
     expect(out.map((r) => r.status).sort()).toEqual([200, 409]);
     const after = await state(id);
     expect(after).toEqual(out[0]!.status === 200 ? { rate: 'rejected', request: 'rejected', decisions: ['approve'], withdrawals: 1 } : { rate: 'active', request: 'approved', decisions: ['approve', 'approve'], withdrawals: 0 });
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it activates the rate, and the audit says so', async () => {
+    const { id } = (await call('POST', '/v1/admin/fx/rates', finA, { mid: '3.7100', reason: 'T-2322' })).body as { id: string };
+    const own = await approveOwn(app, db, () => call('POST', `/v1/admin/fx/rates/${id}/approve`, finA));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { status: 'active' } }, audited: ['fx_rate.activate'] });
   });
 });

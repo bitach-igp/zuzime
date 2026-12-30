@@ -7,6 +7,7 @@
 // disagree. Money never flows through a float here.
 import { DomainError, uuidv7, type Currency } from '@zuz/domain';
 import { RATE_SCALE } from '@zuz/ports';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -256,7 +257,7 @@ export class RateService {
       const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate', tx });
       if (approval.status !== 'approved') return { rate, approval };
       const p = approval.payload as { reason?: string };
-      return { rate: await this.activate(tx, rate, approval.id, by, p.reason ?? 'approved', now), approval };
+      return { rate: await this.activate(tx, rate, approval, by, p.reason ?? 'approved', now), approval };
     });
   }
 
@@ -300,7 +301,7 @@ export class RateService {
     }
   }
 
-  private async activate(tx: SqlClient, rate: ClubRate, approvalId: string, by: Approver, reason: string, now: Date): Promise<ClubRate> {
+  private async activate(tx: SqlClient, rate: ClubRate, approval: ApprovalRequest, by: Approver, reason: string, now: Date): Promise<ClubRate> {
     await lockPair(tx, rate.pair);
     const previous = await tx.query<Row>(`select * from ops.fx_rate where pair = $1 and status = 'active' for update`, [rate.pair]);
     const before = previous.rows[0] ? { version: previous.rows[0].version, mid: formatRate(BigInt(previous.rows[0].mid_scaled)), source: previous.rows[0].source } : null;
@@ -309,7 +310,7 @@ export class RateService {
     const until = new Date(now.getTime() + MANUAL_RATE_MAX_MS);
     const done = await tx.query(`update ops.fx_rate set status = 'active', valid_from = $2, valid_until = $3, activated_at = $2 where id = $1 and status = 'proposed'`, [rate.id, now, until]);
     if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rate is no longer proposed');
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId, rateId: rate.id } }, now, onTransaction(tx));
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId: approval.id, rateId: rate.id, ...ownApprovalNote(approval.requestedBy, by) } }, now, onTransaction(tx));
     return { ...rate, status: 'active', validFrom: now.toISOString(), validUntil: until.toISOString() };
   }
 

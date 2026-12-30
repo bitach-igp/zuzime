@@ -315,8 +315,8 @@ describe('the seeded data of a local or preview console', () => {
     const seeded = await getAdminData();
     if (!through) return void (await expect(seeded.proposeFlip(KEY, true, FIRST, now)).rejects.toMatchObject({ code: 'GATES_INCOMPLETE' }));
     await seeded.proposeFlip(KEY, true, FIRST, now);
-    await expect(seeded.approveFlip(KEY, FIRST, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
-    expect(await seeded.approveFlip(KEY, SECOND, now)).toMatchObject({ on: true });
+    // T-2322: here the proposer may approve as well.
+    expect(await seeded.approveFlip(KEY, FIRST, now)).toMatchObject({ on: true });
   });
 
   it('keeps a sign-off as the API does: an admin, one per key, the latest counts, and a change of the flag starts the list again', async () => {

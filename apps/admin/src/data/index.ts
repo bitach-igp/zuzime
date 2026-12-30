@@ -6,6 +6,7 @@ import { cookieName } from '../auth/staff-session.ts';
 import { getConfig } from '../config.ts';
 import { checklistEnforced } from '../providers/release-gates.ts';
 import { currentActor } from '../ui/actor.ts';
+import { ownApprovalAllowed } from '../ui/own-approval.ts';
 import { staffSigner } from '../auth/staff-token.ts';
 import { httpAdminData, panelClock } from './http.ts';
 import { memoryAdminData } from './memory.ts';
@@ -23,7 +24,7 @@ export function getAdminData(): Promise<AdminData> {
 
 async function build(): Promise<AdminData> {
   const cfg = getConfig();
-  if (cfg.ADMIN_DATA === 'memory') return memoryAdminData({ checklistEnforced: checklistEnforced(cfg.ADMIN_ENVIRONMENT) });
+  if (cfg.ADMIN_DATA === 'memory') return memoryAdminData({ checklistEnforced: checklistEnforced(cfg.ADMIN_ENVIRONMENT), ownApproval: ownApprovalAllowed(cfg.ADMIN_ENVIRONMENT, cfg.ADMIN_DATA) });
   const signer = await staffSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID);
   return httpAdminData({ apis: { IL: cfg.ADMIN_API_URL_IL, ...(cfg.ADMIN_API_URL_US ? { US: cfg.ADMIN_API_URL_US } : {}) }, signer, actor: currentActor, stepUpToken: async () => (await cookies()).get(stepUpCookieName(cfg.ADMIN_ENVIRONMENT))?.value, ...(cfg.ADMIN_CLOCK_URL ? { clock: panelClock(cfg.ADMIN_CLOCK_URL) } : {}) });
 }

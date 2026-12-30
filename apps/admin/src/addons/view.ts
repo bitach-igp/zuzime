@@ -7,6 +7,7 @@ import type { Market } from '@zuz/ports';
 import { SIGN_IN_REASON_TEXT } from '../auth/guard.ts';
 import { AddonResolutionOutcomeUnknownError, type AddonDecisionInput, type AddonKind, type AddonOrderDetail, type AddonOrderFilter, type AddonOrderPage, type AddonOrderState, type AddonOutcome, type AddonProposalInput, type AddonResolutionRow, type AdminActor, type AdminDataError, type OpsCase } from '../data/types.ts';
 import { money$ } from '../institutions/view.ts';
+import { OWN_APPROVAL_WORDS } from '../ui/own-approval.ts';
 
 export const ADDON_ORDERS_HREF = '/addon-orders';
 export const orderHref = (id: string): string => `${ADDON_ORDERS_HREF}/${encodeURIComponent(id)}`;
@@ -43,7 +44,7 @@ export interface Fact {
 export interface OrderModel {
   facts: Fact[];
   events: { at: string; words: string; reason?: string | undefined }[];
-  proposal?: { id: string; facts: Fact[]; canDecide: boolean; waiting: string } | undefined;
+  proposal?: { id: string; facts: Fact[]; canApprove: boolean; canDecide: boolean; waiting: string } | undefined;
   forms: typeof PROPOSAL_FORMS;
   /** Why no form is offered on an order that waits to be settled, or that waits for its case. */
   settling?: string | undefined;
@@ -53,13 +54,14 @@ const fact = (label: string, value: string | undefined, href?: string): Fact[] =
 const last4 = (v: string | undefined): string | undefined => (v ? `•••• ${v}` : undefined);
 
 /** A convenience for the screen: the API's role and two-person checks are the gate. */
-export function orderModel(o: AddonOrderDetail, actor: AdminActor, now: Date): OrderModel {
+export function orderModel(o: AddonOrderDetail, actor: AdminActor, now: Date, ownApproval = false): OrderModel {
   const finance = actor.roles.includes('finance');
   const unknown = isUnknownOutcome(o);
   const journal = (label: string, id: string | undefined) => fact(label, id, finance && id ? `/ledger/${encodeURIComponent(id)}` : undefined);
   const p = o.proposal;
   const own = p !== undefined && p.requestedBy.toLowerCase() === actor.subject.toLowerCase();
-  const waiting = !unknown ? 'This order is no longer waiting to be settled, so there is nothing to decide here.' : !finance ? 'A second finance member decides this proposal.' : own ? 'You proposed this. A different finance member decides it.' : 'Check the vendor’s own list, then approve or reject. Approving moves the order.';
+  const waiting = !unknown ? 'This order is no longer waiting to be settled, so there is nothing to decide here.' : !finance ? 'A second finance member decides this proposal.' : own ? (ownApproval ? OWN_APPROVAL_WORDS : 'You proposed this. A different finance member decides it.') : 'Check the vendor’s own list, then approve or reject. Approving moves the order.';
+  const open = finance && unknown && p !== undefined && Date.parse(p.expiresAt) > now.getTime();
   const settling = !unknown
     ? o.kind === 'esim' && o.state === 'fulfilling'
       ? 'No case is open for this order yet: it is still being asked of the vendor.'
@@ -93,7 +95,8 @@ export function orderModel(o: AddonOrderDetail, actor: AdminActor, now: Date): O
           proposal: {
             id: p.id,
             facts: [...fact('Outcome', OUTCOME_WORDS[p.outcome]), ...fact('Note', p.note), ...fact('Vendor order id', p.vendorOrderId), ...fact('eSIM ICCID', last4(p.iccidLast4)), ...fact('Proposed by', p.requestedBy), ...fact('Proposed', at(p.requestedAt)), ...fact('Expires', at(p.expiresAt))],
-            canDecide: finance && unknown && !own && Date.parse(p.expiresAt) > now.getTime(),
+            canApprove: open && (!own || ownApproval),
+            canDecide: open && !own,
             waiting,
           },
         }

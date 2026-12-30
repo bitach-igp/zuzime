@@ -8,6 +8,7 @@
 import { DomainError, isUuidShape } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, type AddonOrderService, type OrderState } from '../addons/orders.ts';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
@@ -159,7 +160,7 @@ export class AddonResolutions {
     const req = await this.named(orderId, proposalId);
     const { outcome } = req.payload as unknown as Stored;
     if (req.status === 'approved') {
-      if (by.partyId === req.requestedBy) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
+      if (by.partyId === req.requestedBy && !this.approvals.mayApproveOwn(req, by)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
     } else {
       // An expiry is written on its own, so that the refusal below does not roll it back.
       if (new Date(req.expiresAt).getTime() <= now.getTime()) await this.approvals.expire(req.id, now);
@@ -207,7 +208,7 @@ export class AddonResolutions {
 
   private async written(what: 'propose' | 'approve' | 'reject', req: ApprovalRequest, by: ResolutionActor, reason: string, now: Date, tx: SqlClient): Promise<void> {
     const { orderId, outcome } = req.payload as unknown as Stored;
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `addon_resolution.${what}`, subject: `addon_order:${orderId}`, reason, payload: { approvalId: req.id, orderId, outcome, status: req.status, requestedBy: req.requestedBy } }, now, inTransaction(tx));
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `addon_resolution.${what}`, subject: `addon_order:${orderId}`, reason, payload: { approvalId: req.id, orderId, outcome, status: req.status, requestedBy: req.requestedBy, ...(what === 'approve' ? ownApprovalNote(req.requestedBy, by) : {}) } }, now, inTransaction(tx));
   }
 
   /** This market's order, its row held to the end of the transaction. */

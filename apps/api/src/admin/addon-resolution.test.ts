@@ -17,6 +17,7 @@ import { putMarker } from '../ops/workflow-marker.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { staffFor, type TestStaff } from '../test-staff.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 const T = new Date('2026-11-10T09:00:00Z');
 const SKU = 'esim:airalo:IL-10GB-30D';
@@ -627,5 +628,15 @@ describe('the case, the audit and the activation code', () => {
       expect(text).not.toContain('LPA:1');
     }
     expect(await stateOf(id)).toBe('fulfilled');
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it settles the order, and the audit says so', async () => {
+    const { id } = await unknown();
+    await propose(id, notPurchased());
+    const own = await approveOwn(app, db, () => approve(id, { who: finA }));
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200 }, audited: ['addon_resolution.approve'] });
+    expect(await stateOf(id)).toBe('refunded');
   });
 });

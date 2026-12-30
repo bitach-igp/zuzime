@@ -18,6 +18,7 @@ import { AuditService } from '../audit/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { PayoutAccounts, sameHolder, type PayoutAccount } from './payout-account.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -193,5 +194,14 @@ describe('own-name payout accounts (T-0623, TST-INS-012)', () => {
     const bare = new PayoutAccounts(db, new AuditService(db));
     expect((await refusal(bare.approve(acct.id, { partyId: uuidv7(), role: 'compliance' }, NOW))).extra).toMatchObject({ reason: 'recorder_not_in_compliance' });
     expect(await approvalsOf(inst)).toEqual([]);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it makes the account active, and the audit says so', async () => {
+    const inst = await institution();
+    const acct = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-own`)).body as PayoutAccount;
+    const own = await approveOwn(app, db, () => call(CLEO, 'POST', `/v1/admin/payout-accounts/${acct.id}/approve`));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { status: 'active' } }, audited: ['institution.payout_account.approve'] });
   });
 });

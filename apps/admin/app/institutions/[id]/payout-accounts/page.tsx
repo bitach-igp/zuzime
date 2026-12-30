@@ -9,6 +9,7 @@ import type { PayoutAccountRow } from '../../../../src/data/types.ts';
 import { canApprove, canRecord, payoutDoneWords, payoutErrorWords, payoutProblem, payoutProblemWords } from '../../../../src/institutions/payout-accounts.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
+import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 const when = (at: string): string => at.slice(0, 16).replace('T', ' ');
 
@@ -65,10 +66,11 @@ export default async function PayoutAccountsPage({ params, searchParams }: { par
                 {who(a.recordedBy)} · {when(a.recordedAt)}
               </dd>
             </dl>
-            {canApprove(a, actor) ? (
+            {canApprove(a, actor, ownApprovalHere()) ? (
               <form method="post" action={action} aria-label="Approve this account">
                 <input type="hidden" name="action" value="approve" />
                 <input type="hidden" name="accountId" value={a.id} />
+                {a.recordedBy === actor.subject ? <p className="muted">{OWN_APPROVAL_WORDS}</p> : null}
                 <p>
                   Check the holder name and the number against the ownership letter. Approving sends payouts to {a.ibanMasked}.
                 </p>

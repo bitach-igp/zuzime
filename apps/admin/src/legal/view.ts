@@ -2,6 +2,7 @@
 // API's own limits (counted in code points, as the API counts) so a refusal names its field before anything travels; the API stays the gate and
 // its refusals come back on the redirect as a code, put in words below. Every text is plain text from staff or counsel: shown as text, never as markup.
 import { AdminDataError, LEGAL_DOC_KEYS, type AdminActor, type LegalDocKey, type LegalInForce, type LegalOverview, type LegalProposalInput, type LegalProposalRow, type LegalText } from '../data/types.ts';
+import { OWN_APPROVAL_WORDS } from '../ui/own-approval.ts';
 
 export const LEGAL_LIMITS = { title: 200, body: 200_000, summary: 2_000 } as const;
 export const FORBIDDEN_COPY = 'Only Zuz admins manage the legal documents';
@@ -132,9 +133,9 @@ export function parseLegalForm(raw: LegalFormFields, now: Date): LegalParse {
 }
 
 export interface ProposalView extends LegalProposalRow {
-  /** "Approve and publish" is offered: the proposal is open and the viewer did not propose it. */
+  /** "Approve and publish" is offered: the proposal is open, and the viewer did not propose it or may approve their own here. */
   canApprove: boolean;
-  /** Why not, for the proposer's own. */
+  /** Why not, or that they may, for the proposer's own. */
   why?: string | undefined;
 }
 export interface DocumentView {
@@ -147,8 +148,8 @@ export type LegalLoad = { kind: 'forbidden'; copy: string } | { kind: 'unavailab
 
 const isOpen = (p: LegalProposalRow) => p.status === 'pending' || p.status === 'awaiting_second_approval';
 
-/** Hiding the button is a convenience; the API refuses the proposer's own approval (409) whatever the page shows. */
-export function legalView(overview: LegalOverview, viewer: AdminActor): DocumentView[] {
+/** Hiding the button is a convenience; the API decides on the proposer's own approval whatever the page shows. `own`: one person may (`ui/own-approval.ts`). */
+export function legalView(overview: LegalOverview, viewer: AdminActor, own = false): DocumentView[] {
   const admin = viewer.roles.includes('admin');
   return LEGAL_DOC_KEYS.map((docKey) => {
     const inForce = overview.inForce.filter((v) => v.docKey === docKey).sort((a, b) => b.version - a.version)[0];
@@ -156,16 +157,16 @@ export function legalView(overview: LegalOverview, viewer: AdminActor): Document
       .filter((p) => p.docKey === docKey && isOpen(p))
       .map((p): ProposalView => {
         const mine = p.requestedBy === viewer.subject;
-        return { ...p, canApprove: admin && !mine, ...(mine ? { why: 'Yours: a different admin approves it.' } : {}) };
+        return { ...p, canApprove: admin && (own || !mine), ...(mine ? { why: admin && own ? OWN_APPROVAL_WORDS : 'Yours: a different admin approves it.' } : {}) };
       });
     return { docKey, label: DOC_LABELS[docKey], ...(inForce ? { inForce } : {}), proposals };
   });
 }
 
 /** The page's one read: the API's 403 is the gate, shown in words, never as an empty page. */
-export async function loadLegal(data: { listLegalProposals(by: AdminActor): Promise<LegalOverview> }, viewer: AdminActor): Promise<LegalLoad> {
+export async function loadLegal(data: { listLegalProposals(by: AdminActor): Promise<LegalOverview> }, viewer: AdminActor, own = false): Promise<LegalLoad> {
   try {
-    return { kind: 'ok', documents: legalView(await data.listLegalProposals(viewer), viewer) };
+    return { kind: 'ok', documents: legalView(await data.listLegalProposals(viewer), viewer, own) };
   } catch (e) {
     if (e instanceof AdminDataError && e.code === 'FORBIDDEN') return { kind: 'forbidden', copy: FORBIDDEN_COPY };
     if (e instanceof AdminDataError && e.code === 'UNAVAILABLE') return { kind: 'unavailable', copy: UNAVAILABLE_COPY };

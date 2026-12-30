@@ -101,6 +101,8 @@ export const isFinance = (actor: AdminActor): boolean => actor.roles.includes('f
 
 /** Approve and Reject are for a different finance member, on a version still proposed. */
 export const canDecide = (v: PlanVersionRow, actor: AdminActor): boolean => v.state === 'proposed' && v.proposedBy !== actor.subject && isFinance(actor);
+/** Approve alone, on one's own open proposal, where one person may (`ui/own-approval.ts`). */
+export const canApproveOwn = (v: PlanVersionRow, actor: AdminActor, own: boolean): boolean => own && v.state === 'proposed' && v.proposedBy === actor.subject && isFinance(actor);
 
 /** The versions by plan, plans in code order, each plan's versions newest first. */
 export function byPlan(versions: readonly PlanVersionRow[]): { planCode: string; name: string; market?: Market | undefined; versions: PlanVersionRow[] }[] {

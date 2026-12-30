@@ -9,6 +9,7 @@
 // recovery take it) -> the proposal's ops.approval_request row -> member-send-limit:{party} (approval only; both send rails
 // take it, so a send is judged before the change or after it) -> the audit chain.
 import { DomainError, isUuidShape, money, uuidv7, type Money } from '@zuz/domain';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -166,7 +167,7 @@ export class RiskTierChange {
       if (req.status !== 'approved') return proposal(req);
       const p = payloadOf(req);
       await this.d.limits.setTier(partyId, p.to, by.partyId, p.reason, now, tx);
-      await this.d.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'risk_tier.approved', subject: partyId, reason: p.reason, before: { tier: p.from }, after: { tier: p.to }, payload: { from: p.from, to: p.to, requestId: req.id, proposedBy: req.requestedBy } }, now, inTx(tx));
+      await this.d.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'risk_tier.approved', subject: partyId, reason: p.reason, before: { tier: p.from }, after: { tier: p.to }, payload: { from: p.from, to: p.to, requestId: req.id, proposedBy: req.requestedBy, ...ownApprovalNote(req.requestedBy, by) } }, now, inTx(tx));
       return proposal(req);
     });
   }

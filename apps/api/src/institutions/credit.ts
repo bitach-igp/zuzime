@@ -10,6 +10,7 @@
 // Credit also waits on the institution's KYB (T-0621): a limit is set, and drawn, only while the decision is
 // `approved`; under `approved_with_limits` the drawable limit is zero.
 import { DomainError, format, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
+import { ownApprovalNote } from '../approvals/own-approval.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import { approvalBody } from '../admin/handlers.ts';
@@ -179,7 +180,7 @@ export class InstitutionCredit {
       // The limit in force is the latest by set_at, so the one applied later is stamped later, whatever the callers' clocks read.
       const setAt = last ? new Date(Math.max(now.getTime(), new Date(last.set_at).getTime() + 1)) : now;
       await tx.query('insert into ops.institution_credit_limit (id, institution_id, currency, limit_minor, approval_id, set_at) values ($1, $2, $3, $4, $5, $6)', [uuidv7(now), p.institutionId, p.currency, p.limitMinor, requestId, setAt]);
-      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.set', subject: p.institutionId, reason: p.reason, before: { currency: p.currency, limitMinor: before }, after: { currency: p.currency, limitMinor: p.limitMinor }, payload: { currency: p.currency, fromMinor: before, toMinor: p.limitMinor, requestId, proposedBy: pre.requestedBy, approvedBy: actor.partyId } }, now, txDb);
+      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.set', subject: p.institutionId, reason: p.reason, before: { currency: p.currency, limitMinor: before }, after: { currency: p.currency, limitMinor: p.limitMinor }, payload: { currency: p.currency, fromMinor: before, toMinor: p.limitMinor, requestId, proposedBy: pre.requestedBy, approvedBy: actor.partyId, ...ownApprovalNote(pre.requestedBy, actor) } }, now, txDb);
       return { request, limit: { currency: p.currency, limit: { minor: p.limitMinor, currency: p.currency }, setAt: setAt.toISOString() } };
     });
   }

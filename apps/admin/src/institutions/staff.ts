@@ -13,9 +13,9 @@ export const canEndSsoLink = (m: InstitutionStaffRow, actor: AdminActor): boolea
 
 const sameId = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
-/** Approve is for an admin who did not ask, on a grant still open. */
-export const canApprove = (g: StaffGrantRow, actor: AdminActor, now: Date): boolean =>
-  canManageStaff(actor) && !sameId(g.requestedBy, actor.subject) && g.status === 'awaiting_second_approval' && Date.parse(g.expiresAt) > now.getTime();
+/** Approve is for an admin who did not ask, on a grant still open; for the one who asked only where one person may (`own`, `ui/own-approval.ts`). */
+export const canApprove = (g: StaffGrantRow, actor: AdminActor, now: Date, own = false): boolean =>
+  canManageStaff(actor) && (own || !sameId(g.requestedBy, actor.subject)) && g.status === 'awaiting_second_approval' && Date.parse(g.expiresAt) > now.getTime();
 
 /** Who asked: you, the institution's own admin on its staff list, or an id this list does not have. */
 export function askedBy(g: StaffGrantRow, staff: readonly InstitutionStaffRow[], actor: AdminActor): string {

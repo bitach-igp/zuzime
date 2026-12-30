@@ -8,6 +8,7 @@ import { LEGAL_DOC_KEYS } from '../../src/data/types.ts';
 import { jerusalem } from '../../src/team/audit-view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 import { KeepDraft } from './KeepDraft.tsx';
+import { ownApprovalHere } from '../../src/ui/own-approval.ts';
 
 const TITLE_MAX = LEGAL_LIMITS.title;
 const BODY_MAX = LEGAL_LIMITS.body;
@@ -50,7 +51,8 @@ function Proposal({ p, me }: { p: ProposalView; me: string }) {
             Approve and publish
           </button>
         </form>
-      ) : p.why ? (
+      ) : null}{' '}
+      {p.why ? (
         <span className="muted" data-testid={`approve-off-${p.id}`}>
           {p.why}
         </span>
@@ -63,7 +65,7 @@ export default async function LegalPage({ searchParams }: { searchParams: Promis
   const sp = await searchParams;
   const one = (k: string) => (typeof sp[k] === 'string' ? sp[k] : undefined);
   const actor = await currentActor();
-  const loaded = await loadLegal(await getAdminData(), actor);
+  const loaded = await loadLegal(await getAdminData(), actor, ownApprovalHere());
   if (loaded.kind === 'forbidden' || loaded.kind === 'unavailable') {
     return (
       <>

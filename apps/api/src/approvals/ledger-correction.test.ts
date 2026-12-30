@@ -18,6 +18,7 @@ import type { TransferKind } from '../transfers/service.ts';
 import type { TransferEvent } from '../transfers/state-machine.ts';
 import { closedRefundKey, refundKey } from '../wallet/load-refunds.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
+import { approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -910,5 +911,19 @@ describe('GET /v1/admin/ledger-corrections (T-1808)', () => {
     const as = (headers: Record<string, string>) => dispatch(app, { method: 'GET', url: '/v1/admin/ledger-corrections', headers, rawBody: '', now: NOW });
     expect((await as({ authorization: `Bearer ${member.accessToken}` })).status).toBe(403);
     expect((await as({})).status).toBe(401);
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging one approval posts the reversal, a repeat posts no second, and the audit says so', async () => {
+    const jid = await journal('orig-own-2322');
+    const id = body(await propose(jid, 'key-own-2322'))['id'] as string;
+    const approve = () => call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-1');
+    const own = await approveOwn(app, db, approve);
+    expect(own).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { status: 'approved', reversal: { journalId: expect.any(String) } } }, audited: ['ledger_correction.execute'] });
+    // Approved now: the proposer's repeat is refused where two are needed, and in staging answers the same reversal.
+    const again = await approveOwn(app, db, approve);
+    expect(again).toMatchObject({ alone: [403, 403, 403], done: { status: 200, body: { reversal: (own.done.body as { reversal: object }).reversal } }, audited: [] });
+    expect((await db.query('select 1 from ledger.journal where reverses_id = $1', [jid])).rowCount).toBe(1);
   });
 });

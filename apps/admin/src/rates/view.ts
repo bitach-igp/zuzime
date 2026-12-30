@@ -1,6 +1,6 @@
 // A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003): what the rates screen decides, apart from rendering. A rate is a decimal
 // string from the form to the wire; comparisons use an integer scaled by one million (bigint), so no rate passes through floating
-// point. The proposer of a rate is never offered Approve, and reads "Withdraw" where others read "Reject" (T-2178).
+// point. The proposer of a rate is offered Approve only where one person may (`ui/own-approval.ts`), and reads "Withdraw" where others read "Reject" (T-2178).
 import type { AdminActor, FxRateRow } from '../data/types.ts';
 
 export const REASON_MAX = 500;
@@ -61,7 +61,7 @@ export function differenceWords(mid: string, current: string | undefined): strin
 
 export const isFinance = (actor: AdminActor): boolean => actor.roles.includes('finance');
 /** Approve is for a different finance member, on a rate still proposed. */
-export const canApprove = (r: FxRateRow, actor: AdminActor): boolean => r.status === 'proposed' && r.proposedBy !== actor.subject && isFinance(actor);
+export const canApprove = (r: FxRateRow, actor: AdminActor, own = false): boolean => r.status === 'proposed' && (own || r.proposedBy !== actor.subject) && isFinance(actor);
 export const canReject = (r: FxRateRow, actor: AdminActor): boolean => r.status === 'proposed' && isFinance(actor);
 /** What ending a proposal is called: its proposer withdraws it, another finance member rejects it. One operation does both. */
 export const rejectWord = (r: FxRateRow, actor: AdminActor): 'Withdraw' | 'Reject' => (r.proposedBy === actor.subject ? 'Withdraw' : 'Reject');

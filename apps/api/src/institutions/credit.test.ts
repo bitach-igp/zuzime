@@ -17,7 +17,7 @@ import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { PostgresAllowanceActivities } from './allowance/activities.ts';
 import { run, workflowId } from './allowance/workflow.ts';
 import { signedUp } from '../test-accounts.ts';
-import { approvalsAsGiven } from '../test-approvals.ts';
+import { approvalsAsGiven, approveOwn } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -321,5 +321,17 @@ describe('a proposal is written whole (T-1990)', () => {
     expect((await propose()).id).toBe(req.id);
     await expect(propose('900000')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await left()).toEqual({ requests: 1, audit: 1 });
+  });
+});
+
+describe('one person approves their own proposal outside production (T-2322)', () => {
+  it('refused where two people are needed; in staging it sets the limit, and the audit says so', async () => {
+    const inst = await institution(0n);
+    const a = await staff('admin-a');
+    const made = await call('POST', `/v1/admin/institutions/${inst}/credit-limits`, a, { limit: { minor: '700000', currency: 'ILS' }, reason: 'T-2322' }, `limit-own-${inst}`);
+    const id = (made.body as { request: { id: string } }).request.id;
+    const own = await approveOwn(app, db, () => call('POST', `/v1/admin/credit-limits/${id}/approve`, a));
+    expect(own).toMatchObject({ alone: [409, 409, 409], done: { status: 200, body: { request: { status: 'approved' } } }, audited: ['institution.credit.set'] });
+    expect((await app.services.institutionCredit.limit(inst, 'ILS')).minor).toBe(700_000n);
   });
 });

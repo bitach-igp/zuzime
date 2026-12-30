@@ -9,6 +9,7 @@ import { AdminDataError, type AdminActor, type HeldPayout, type HeldPayoutMarket
 import { money$ } from '../../../src/institutions/view.ts';
 import { ACTIONS_HREF, blockedBy, doneWords, errorWords, HELD_HREF, heldModel, NOT_PAID_RULE, postingWords, REASON_MAX, type PayoutEndAction } from '../../../src/payouts/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { ownApprovalHere } from '../../../src/ui/own-approval.ts';
 
 function Facts({ facts }: { facts: Fact[] }) {
   return (
@@ -26,7 +27,7 @@ function Facts({ facts }: { facts: Fact[] }) {
 }
 
 function Held({ payout, actor, blocked }: { payout: HeldPayout; actor: AdminActor; blocked: boolean }) {
-  const model = heldModel(payout, actor, new Date(), blocked);
+  const model = heldModel(payout, actor, new Date(), blocked, ownApprovalHere());
   const { proposal } = model;
   const hidden = (name: PayoutEndAction) => (
     <>
