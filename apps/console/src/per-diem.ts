@@ -6,7 +6,7 @@ import type { MyInstitution } from './api.ts';
 import { canSend } from './funder-link.ts';
 import { t, type Locale } from './i18n.ts';
 
-export type PerDiemAnswer = { kind: 'opened' | 'already' | 'rejected' | 'details' | 'eligibility' | 'gone' | 'retry' | 'unknown' | 'signed_out' | 'hidden' };
+export type PerDiemAnswer = { kind: 'opened' | 'already' | 'rejected' | 'details' | 'birthDate' | 'eligibility' | 'underAge' | 'consent' | 'gone' | 'retry' | 'unknown' | 'signed_out' | 'hidden' };
 
 export const FLAG = 'wallet.perDiem';
 
@@ -19,14 +19,20 @@ export const answerOfOpened = (r: { status: 'open' | 'owner_rejected'; created: 
   kind: r.status === 'owner_rejected' ? 'rejected' : r.created ? 'opened' : 'already',
 });
 
+/** The reasons of the rule at the open (T-2290). */
+const REFUSALS = new Map<unknown, 'underAge' | 'consent'>([
+  ['under_minimum_age', 'underAge'],
+  ['guardian_consent_required', 'consent'],
+]);
+
 /** What an API refusal means for the card; 404 and FEATURE_OFF hide it. A 5xx leaves the outcome unknown, whatever its body says. */
 export function answerOfError(e: ApiError): PerDiemAnswer {
   if (e.status === 404 || e.code === 'FEATURE_OFF') return { kind: 'hidden' };
   if (e.status >= 500) return { kind: 'unknown' };
   if (e.code === 'UNAUTHENTICATED') return { kind: 'signed_out' };
   if (e.status === 403) return { kind: 'gone' };
-  if (e.status === 422 && e.problem['detailsRequired'] === true) return { kind: 'details' };
-  if (e.status === 422 && e.problem['eligibilityRequired'] === true) return { kind: 'eligibility' };
+  if (e.status === 422 && e.problem['detailsRequired'] === true) return { kind: e.problem['field'] === 'dateOfBirth' ? 'birthDate' : 'details' };
+  if (e.status === 422 && e.problem['eligibilityRequired'] === true) return { kind: REFUSALS.get(e.problem['reason']) ?? 'eligibility' };
   return { kind: 'retry' };
 }
 

@@ -1,6 +1,7 @@
 // The member's funding details (T-0738, REQ-WAL-002, ADR-018 option 2). The owner contact of the member's sub-account, asked once: legal
 // first and last name, email and an optional date of birth; or, instead, an invitation email only (`{ inviteEmail }`). Every value is
 // personal data (class P1): sealed by the PII cipher under its column's name, never written, logged, audited or put in an error in plaintext.
+// The date of birth is set once (T-2290): it decides who a per-diem opens for, so a later write keeps it and another date is refused.
 // The caller reads and replaces only their own; no KYC is needed to store them. This is not the display name (T-0531): that screen's promise
 // ("people paying you see only Avi E.") stays true. `read` is the `OwnerDetailsReader` that SubAccountService (T-0752) takes: the mobile is
 // unsealed from the account row, and a member with no row (or no account) has nothing. Nothing here reaches a vendor.
@@ -117,25 +118,34 @@ export class FundingDetailsService implements OwnerDetailsReader {
     };
   }
 
-  /** The sealed row on the caller's transaction, with no audit entry: that is the caller's to write (T-2078). */
-  async write(tx: SqlClient, partyId: string, p: ParsedFundingDetails, now: Date): Promise<void> {
+  /**
+   * The sealed row on the caller's transaction, with no audit entry: that is the caller's to write (T-2078). Answers the date of birth on file.
+   * One statement keeps the date that was there, so of two first dates at once the later one meets the other's; the throw undoes the write.
+   */
+  async write(tx: SqlClient, partyId: string, p: ParsedFundingDetails, now: Date): Promise<string | undefined> {
     const seal = (v: string | undefined, col: string) => (v === undefined ? null : this.pii.seal(v, col));
-    await tx.query(
-      `insert into identity.member_funding_details (party_id, first_name, last_name, email, date_of_birth, updated_at) values ($1, $2, $3, $4, $5, $6)
-       on conflict (party_id) do update set first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, date_of_birth = excluded.date_of_birth, updated_at = excluded.updated_at`,
+    const r = await tx.query<Pick<Row, 'date_of_birth'>>(
+      `insert into identity.member_funding_details as d (party_id, first_name, last_name, email, date_of_birth, updated_at) values ($1, $2, $3, $4, $5, $6)
+       on conflict (party_id) do update set first_name = excluded.first_name, last_name = excluded.last_name, email = excluded.email, date_of_birth = coalesce(d.date_of_birth, excluded.date_of_birth), updated_at = excluded.updated_at
+       returning date_of_birth`,
       [partyId, seal(p.firstName, COL.first), seal(p.lastName, COL.last), this.pii.seal(p.inviteEmail ?? p.email!, COL.email), seal(p.dateOfBirth, COL.dob), now],
     );
+    const sealed = r.rows[0]?.date_of_birth;
+    const onFile = sealed ? this.pii.open(sealed, COL.dob) : undefined;
+    if (p.dateOfBirth !== undefined && p.dateOfBirth !== onFile) throw new DomainError('VALIDATION_FAILED', 'dateOfBirth is already set and cannot be changed', { field: 'dateOfBirth', reason: 'already_set' });
+    return onFile;
   }
 
-  /** Stores (or replaces) the caller's details. The audit entry names the fields set, never a value. */
+  /** Stores (or replaces, the date of birth apart) the caller's details. The audit entry names the fields set, never a value. */
   async set(partyId: string, input: Record<string, unknown>, now: Date): Promise<FundingDetails> {
     const p = parseFundingDetails(input, now);
     const fields = p.inviteEmail !== undefined ? ['inviteEmail'] : ['firstName', 'lastName', 'email', ...(p.dateOfBirth ? ['dateOfBirth'] : [])];
-    await this.db.transaction(async (tx) => {
-      await this.write(tx, partyId, p, now);
+    const onFile = await this.db.transaction(async (tx) => {
+      const date = await this.write(tx, partyId, p, now);
       await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'member.funding_details.update', subject: partyId, reason: 'member set their funding details', payload: { fields } }, now, inTx(tx));
+      return date;
     });
-    return { ...(p.inviteEmail !== undefined ? { inviteEmail: p.inviteEmail } : { firstName: p.firstName!, lastName: p.lastName!, email: p.email!, ...(p.dateOfBirth ? { dateOfBirth: p.dateOfBirth } : {}) }), updatedAt: now.toISOString() };
+    return { ...(p.inviteEmail !== undefined ? { inviteEmail: p.inviteEmail } : { firstName: p.firstName!, lastName: p.lastName!, email: p.email!, ...(onFile ? { dateOfBirth: onFile } : {}) }), updatedAt: now.toISOString() };
   }
 
   /** The member's own email, for `NoticeGate` (T-2097). An invitation email is another person's, so a row with no name of the member answers nothing. */
