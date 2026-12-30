@@ -85,7 +85,7 @@ Snapshot of Tab 3 §2-3. Full Given/When/Then acceptance lives in the live spec;
 | REQ-INS-016 | P1 | An organisation applies on its own: entity, signatories, own-name account; submitting opens KYB review, and no money moves until approved |
 | REQ-INS-017 | P2 | Staff see their institution's dashboard: active students, onboarding funnel, master balance, upcoming runs |
 | REQ-INS-018 | P2 | Cohorts with start and end dates; members placed in one cohort of their own institution |
-| REQ-INS-019 | P2 | Staff list the roster by status and cohort: name, status, card, balances, plan; never merchant-level spend |
+| REQ-INS-019 | P2 | Staff list the roster by status and cohort: name, status, card, balances, plan; never merchant-level spend; finance and admins also see whether a per-diem account and its card are open |
 | REQ-INS-020 | P2 | Institution admins invite staff and change roles; finance and admin roles need a second approver; removal ends access at once |
 | REQ-INS-021 | P2 | A month's master account statement reconciles opening to closing, and its export equals it |
 | REQ-INS-022 | P3 | An institution gets a US banking account at the provider, held by its own US entity or by the platform for it, through the provider's hosted application; money features open only when the provider approves and our KYB approves |

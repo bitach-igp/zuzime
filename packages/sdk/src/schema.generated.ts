@@ -3592,7 +3592,7 @@ export interface paths {
         };
         /**
          * The roster for staff, by status and cohort, 50 a page
-         * @description REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency and plan. A row never carries merchant-level spend (REQ-INS-005).
+         * @description REQ-INS-019 (T-0638). Any active staff role of this institution; another institution's staff get 404. Each row has the name as the roster holds it (untrusted text), status, cohort, card state, wallet balances per currency and plan. A row never carries merchant-level spend (REQ-INS-005). Finance staff and admins also get `perDiem` (T-2306) while wallet.perDiem is on.
          */
         readonly get: operations["listInstitutionMembers"];
         readonly put?: never;
@@ -9103,6 +9103,13 @@ export interface components {
             readonly id: string;
             /** @description As the roster holds it; untrusted text */
             readonly name: string;
+            /** @description Whether the per-diem account and its card are open, as Zuz has recorded it (T-2306). Absent while wallet.perDiem is off and for the role staff. `opening` means the bank's answer is not known yet; `refused` means the bank refused the account owner. */
+            readonly perDiem?: {
+                /** @enum {string} */
+                readonly account: "none" | "opening" | "open" | "refused";
+                /** @enum {string} */
+                readonly card: "none" | "issued";
+            };
             readonly planCode?: string;
             /** @enum {string} */
             readonly status: "invited" | "verified" | "active" | "declined" | "removed";

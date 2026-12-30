@@ -10,7 +10,7 @@ vi.mock('next/headers', () => ({
 
 import { openPerDiem } from '../app/roster/[memberId]/actions.ts';
 import { COPY } from './i18n.ts';
-import { lineOf, pressFor, settled, showCard } from './per-diem.ts';
+import { accountAfter, buttonOf, cardPill, lineOf, pressFor, settled, showCard, stateLine } from './per-diem.ts';
 import { encodeLanding } from './session.ts';
 
 interface Seen { url: string; method: string; headers: Record<string, string>; body: unknown }
@@ -140,5 +140,45 @@ describe('the line and the key (T-1806)', () => {
     expect(pressFor(undefined, 'm1', newKey).key).toBe('key-3');
     expect((['unknown', 'retry'] as const).map((kind) => settled({ kind }))).toEqual([false, false]);
     expect((['opened', 'already', 'rejected', 'details', 'birthDate', 'eligibility', 'underAge', 'consent', 'gone', 'hidden'] as const).map((kind) => settled({ kind }))).not.toContain(false);
+  });
+});
+
+// TST-INS-019 (T-2306): what the roster's state of the account means on the card and in the roster's card column.
+describe('the state of the account (T-2306)', () => {
+  it.each([['none', 'open'], ['opening', 'check'], ['open', undefined], ['refused', undefined]] as const)('%s: the button is %s', (account, button) => {
+    expect(buttonOf(account)).toBe(button);
+  });
+
+  it.each(['en', 'he'] as const)('each state but none has its own words in %s, and each button', (locale) => {
+    expect(stateLine('none', locale)).toBeUndefined();
+    expect(stateLine('opening', locale)).toBe(COPY[locale]['perDiem.state.opening']);
+    expect(stateLine('open', locale)).toBe(COPY[locale]['perDiem.opened']);
+    expect(stateLine('refused', locale)).toBe(COPY[locale]['perDiem.rejected']);
+    expect(COPY[locale]['perDiem.check']).not.toBe(COPY[locale]['perDiem.open']);
+  });
+
+  it('an answer moves the state only when it says so; an unknown outcome reads as opening', () => {
+    for (const from of ['none', 'opening'] as const) {
+      expect(accountAfter(from, undefined)).toBe(from);
+      expect(accountAfter(from, { kind: 'opened' })).toBe('open');
+      expect(accountAfter(from, { kind: 'already' })).toBe('open');
+      expect(accountAfter(from, { kind: 'rejected' })).toBe('refused');
+      expect(accountAfter(from, { kind: 'unknown' })).toBe('opening');
+      for (const kind of ['details', 'birthDate', 'eligibility', 'underAge', 'consent', 'gone', 'retry', 'signed_out'] as const) expect(accountAfter(from, { kind })).toBe(from);
+    }
+  });
+
+  it('the card column follows the per-diem where the row has one, and the wallet card where it has none', () => {
+    const row = { id: 'm1', name: 'Noa', status: 'active', card: 'frozen', balances: [] } as const;
+    expect(cardPill(row)).toEqual({ key: 'roster.card.frozen', tone: 'bad' });
+    expect(cardPill({ ...row, perDiem: { account: 'open', card: 'issued' } })).toEqual({ key: 'roster.card.issued', tone: 'ok' });
+    expect(cardPill({ ...row, perDiem: { account: 'open', card: 'none' } })).toEqual({ key: 'roster.card.none', tone: 'neutral' });
+  });
+
+  it('the words of the card say beneficiary, never student, in both languages', () => {
+    for (const [key, text] of Object.entries(COPY.en)) if (key.startsWith('perDiem.')) expect(text).not.toMatch(/student/i);
+    for (const [key, text] of Object.entries(COPY.he)) if (key.startsWith('perDiem.')) expect(text).not.toMatch(/תלמיד|סטודנט/);
+    expect(COPY.en['perDiem.already']).toContain('beneficiary');
+    expect(COPY.he['perDiem.already']).toContain('מוטב');
   });
 });
