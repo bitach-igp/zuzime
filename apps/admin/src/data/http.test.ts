@@ -708,6 +708,31 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await expect(add()).rejects.toMatchObject({ code: 'INVALID' });
   });
 
+  it('T-2310: sends the account id when one is chosen and leaves it out when not; a refusal names the field; the record says who is linked', async () => {
+    const ACCOUNT = '01932e5a-0000-7000-8000-000000000001';
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const people = [{ id: 'p-1', fullName: 'Dov Example', roles: ['control'] }, { id: 'p-2', fullName: 'Dov Example', roles: ['control'], partyId: ACCOUNT, kycTier: 'T2' }];
+    const answers = [
+      Response.json({}, { status: 201 }),
+      Response.json({}, { status: 201 }),
+      Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', field: 'partyId' }, { status: 422, headers: { 'content-type': 'application/problem+json' } }),
+      Response.json({ institutionId: INST, decision: { status: 'needs_more_info', reasons: [] }, people, checks: [], blocking: [] }),
+    ];
+    const bodies: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (_input, init) => {
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const person = { fullName: 'Dov Example', roles: ['control' as const] };
+    await data.addKybPerson(INST, { ...person, partyId: ACCOUNT }, 'form-key-1', WHO, NOW);
+    await data.addKybPerson(INST, person, 'form-key-2', WHO, NOW);
+    expect(bodies).toEqual([{ ...person, partyId: ACCOUNT }, person]);
+    await expect(data.addKybPerson(INST, { ...person, partyId: ACCOUNT }, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
+    expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.kycTier])).toEqual([['p-1', false, undefined], ['p-2', true, 'T2']]);
+  });
+
   it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {
     const INST = '01932e5a-0000-7000-8000-0000000000f1';
     const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };

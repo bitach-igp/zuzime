@@ -1,11 +1,11 @@
 // Seeded in-memory AdminData for local, preview and tests. Names and numbers are invented.
 import { createHash } from 'node:crypto';
-import { money } from '@zuz/domain';
+import { isUuidShape, money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
-import { capabilities } from '../institutions/kyb.ts';
+import { capabilities, replacedPeople } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -192,8 +192,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
   const kyb: Omit<KybView, 'blocking' | 'pendingApproval'> = {
     decision: { status: 'needs_more_info', reasons: [] },
     people: [
-      { id: 'kyb-p-1', fullName: 'Rivka Example', roles: ['control', 'signatory'], kycTier: 'T1' },
-      { id: 'kyb-p-2', fullName: 'Board Member Example', roles: ['board'], kycTier: 'T2' },
+      { id: 'kyb-p-1', fullName: 'Rivka Example', roles: ['control', 'signatory'], linked: true, kycTier: 'T1' },
+      { id: 'kyb-p-2', fullName: 'Board Member Example', roles: ['board'], linked: true, kycTier: 'T2' },
     ],
     checks: [
       ...(['registry', 'identifier', 'exempt_status', 'sanctions', 'pep'] as const).map((kind) => ({ id: `kyb-c-${kind}`, kind, result: 'clear' as const, provider: 'simulator', evidenceRef: `sim:${kind}`, checkedAt: T0 })),
@@ -201,7 +201,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ],
   };
   Object.assign(kyb.checks.find((c) => c.id === 'kyb-c-sanctions-kyb-p-2')!, { result: 'hit', evidenceRef: 'sim-screen:2:sdn' });
-  // A test names the people whose T2 KYC has since been approved.
+  // A test names the people, or the accounts, whose T2 KYC has since been approved.
   for (const p of kyb.people) if (seed.t2People?.includes(p.id)) p.kycTier = 'T2';
   let pending: { id: string; status: string; outcome: 'approved' | 'approved_with_limits'; risk: 'high'; proposer: string; reasons: string[] } | undefined;
   const screening = (kind: KybCheckView['kind']) => kind === 'sanctions' || kind === 'pep';
@@ -212,9 +212,9 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...(['clear', 'excepted'].includes(own('exempt_status') ?? '') ? [] : ['exempt_status_not_shown']),
     ...kyb.checks.filter((c) => screening(c.kind) && c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
-    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2').map((p) => `control_person_not_t2:${p.id}`),
+    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !replacedPeople(kyb).has(p.id)).map((p) => `control_person_not_t2:${p.id}`),
     // Screening is never excepted: a missing or excepted latest check is not a screening.
-    ...[undefined, ...kyb.people.map((p) => p.id)].flatMap((personId) =>
+    ...[undefined, ...kyb.people.map((p) => p.id).filter((id) => !replacedPeople(kyb).has(id))].flatMap((personId) =>
       (['sanctions', 'pep'] as const)
         .filter((kind) => ['missing', 'excepted', undefined].includes(kyb.checks.find((c) => c.kind === kind && c.personId === personId)?.result))
         .map((kind) => `${kind}_not_screened:${personId ?? 'institution'}`),
@@ -228,7 +228,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     kyb.checks = [{ ...check, id: `kyb-c-new-${++recorded}`, checkedAt: now.toISOString() }, ...kyb.checks.filter((c) => c.kind !== check.kind || c.personId !== check.personId || counts(c))];
   };
   /** The people added from the form, by its key, as the API answers a retry (T-1796). */
-  const addedPeople = new Map<string, { institutionId: string; fullName: string }>();
+  const addedPeople = new Map<string, string>();
   const requireCompliance = (by: AdminActor) => {
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance decides KYB');
   };
@@ -605,14 +605,17 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const fullName = input.fullName.trim();
       if (!fullName || fullName.length > 200 || !input.roles.length) throw new AdminDataError('INVALID', 'A person has a name of 1 to 200 characters and a role');
       if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+      if (input.partyId !== undefined && !isUuidShape(input.partyId)) throw new AdminDataError('INVALID', 'partyId must be a uuid', 'partyId');
+      const roles = [...new Set(input.roles)];
+      const asked = JSON.stringify([fullName, [...roles].sort(), input.partyId]);
       const again = addedPeople.get(key);
       if (again) {
-        if (again.institutionId !== institutionId || again.fullName !== fullName) throw new AdminDataError('CONFLICT', 'This Idempotency-Key added a different person');
+        if (again !== asked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key added a different person');
         return;
       }
-      addedPeople.set(key, { institutionId, fullName });
+      addedPeople.set(key, asked);
       const id = `kyb-p-${kyb.people.length + 1}`;
-      kyb.people.push({ id, fullName, roles: [...new Set(input.roles)] });
+      kyb.people.push({ id, fullName, roles, linked: !!input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
     },
     async recordKybCheck(institutionId, input, by, now) {

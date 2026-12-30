@@ -12,6 +12,7 @@
 // - the institution and each person are screened, with every hit disposed of and none a true sanctions match;
 //   a hit counts however many checks follow it (T-1888, `countingHits`);
 // - there is a control person, and each one has passed T2 KYC.
+// A later, linked entry of the same person stands in for an unlinked one, whose own hits still count (T-2310, `replacedBy`).
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
 // A person's decision made after a proposal ends it (T-2115), and an idempotency key is bound to the whole request.
 // Nothing here stores a document or an image, only a reference to where the evidence is kept.
@@ -196,7 +197,7 @@ export class InstitutionKyb {
     if (!fullName || fullName.length > 200) throw new DomainError('VALIDATION_FAILED', 'fullName must be 1 to 200 characters');
     const roles = Array.isArray(input.roles) ? [...new Set(input.roles)] : [];
     if (!roles.length || !roles.every((r): r is PersonRole => (PERSON_ROLES as readonly unknown[]).includes(r))) throw new DomainError('VALIDATION_FAILED', 'roles must be one or more of board, control, signatory');
-    if (input.partyId !== undefined && (typeof input.partyId !== 'string' || !isUuidShape(input.partyId))) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid');
+    if (input.partyId !== undefined && (typeof input.partyId !== 'string' || !isUuidShape(input.partyId))) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid', { field: 'partyId' });
     const partyId = (input.partyId as string | undefined)?.toLowerCase();
     await this.db.transaction(async (tx) => {
       const id = uuidv7(now);
@@ -362,20 +363,22 @@ export class InstitutionKyb {
     for (const kind of ['registry', 'identifier'] as const) if (own(kind)?.result !== 'clear') out.push(`${kind}_not_clear`);
     const exempt = own('exempt_status')?.result;
     if (exempt !== 'clear' && exempt !== 'excepted') out.push('exempt_status_not_shown');
+    const replaced = new Set(people.filter((p, i) => replacedBy(people, i)).map((p) => p.id));
     const subjects = [undefined, ...people.map((p) => p.id)];
     for (const subject of subjects) {
       for (const kind of SCREENING) {
         const c = checks.find((x) => x.kind === kind && x.personId === subject);
         const who = subject ?? 'institution';
         // Screening is never excepted: compliance may except exempt status, not a sanctions or PEP check.
-        if (!c || c.result === 'missing' || c.result === 'excepted') out.push(`${kind}_not_screened:${who}`);
+        // A replaced entry's screening is read off the entry that took its place; its own hits count below.
+        if (!(subject && replaced.has(subject)) && (!c || c.result === 'missing' || c.result === 'excepted')) out.push(`${kind}_not_screened:${who}`);
         for (const h of hits.filter((x) => x.kind === kind && x.personId === subject)) {
           if (!h.disposition) out.push(`${kind}_hit_undisposed:${h.id}`);
           else if (kind === 'sanctions') out.push(`sanctions_true_match:${h.id}`);
         }
       }
     }
-    const control = people.filter((p) => p.roles.includes('control'));
+    const control = people.filter((p) => p.roles.includes('control') && !replaced.has(p.id));
     if (!control.length) out.push('no_control_person');
     for (const p of control) if (!p.partyId || !(await this.hasT2(client, p.partyId))) out.push(`control_person_not_t2:${p.id}`);
     return out;
@@ -474,6 +477,17 @@ export class InstitutionKyb {
     const r = isUuidShape(id) ? await client.query('select 1 from org.institution where id = $1', [id]) : { rowCount: 0 };
     if (!r.rowCount) throw new DomainError('NOT_FOUND', 'Institution not found');
   }
+}
+
+/**
+ * The entry that took the place of `people[i]`, people in the order they were added: a later, linked one with the same name and the
+ * same roles, for an unlinked one (T-2310). People are insert-only, so this is how an account is linked later. The console marks the
+ * same entries (`replacedPeople` in apps/admin/src/institutions/kyb.ts).
+ */
+function replacedBy(people: readonly KybPerson[], i: number): KybPerson | undefined {
+  const p = people[i]!;
+  if (p.partyId) return undefined;
+  return people.slice(i + 1).find((q) => q.partyId && q.fullName === p.fullName && q.roles.length === p.roles.length && p.roles.every((r) => q.roles.includes(r)));
 }
 
 function refuseAnother(made: Asked, asked: Asked): void {

@@ -9,7 +9,7 @@ import KybPage from '../../app/institutions/[id]/kyb/page.tsx';
 import { memoryAdminData } from '../data/memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords } from './kyb.ts';
+import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, replacedPeople, runProblemWords, subjectOf } from './kyb.ts';
 
 const session = vi.hoisted(() => ({ actor: undefined as unknown, data: undefined as unknown }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -19,7 +19,7 @@ const CLEO: AdminActor = { subject: 'staff-compliance-1', roles: ['compliance'] 
 const SAM: AdminActor = { subject: 'staff-support-1', roles: ['support'] };
 const record = (over: Partial<KybView> = {}): KybView => ({
   decision: { status: 'needs_more_info', reasons: [] },
-  people: [{ id: 'p-rivka', fullName: 'Rivka Example', roles: ['control', 'signatory'], kycTier: 'T1' }],
+  people: [{ id: 'p-rivka', fullName: 'Rivka Example', roles: ['control', 'signatory'], linked: true, kycTier: 'T1' }],
   checks: [{ id: 'c-hit', kind: 'sanctions', personId: 'p-rivka', result: 'hit', provider: 'simulator', evidenceRef: 'sim-screen:1:sdn', checkedAt: '2026-11-10T09:00:00Z' }],
   blocking: [],
   ...over,
@@ -34,7 +34,7 @@ describe('KYB review (T-0926)', () => {
       'The institution has not been screened against the sanctions lists.',
       'Rivka Example has not been screened for politically exposed persons.',
       'A potential sanctions match on Rivka Example waits for compliance to dispose of it.',
-      'Rivka Example is a control person without approved T2 KYC.',
+      'Rivka Example is a control person linked to a Zuz account whose T2 identity check is not approved.',
       'Name at least one control person.',
       'A politically exposed person is a true match, so an approval must be rated high risk.',
     ]);
@@ -124,7 +124,7 @@ describe('add a person (T-1796)', () => {
     const html = await page({ done: 'person_added' });
     expect(html).toContain('&lt;b&gt;Dov&lt;/b&gt; Example · control, board');
     expect(html).not.toContain('<b>Dov');
-    for (const words of ['has not been screened against the sanctions lists', 'has not been screened for politically exposed persons', 'is a control person without approved T2 KYC']) expect(html).toContain(`&lt;b&gt;Dov&lt;/b&gt; Example ${words}`);
+    for (const words of ['has not been screened against the sanctions lists', 'has not been screened for politically exposed persons', 'is a control person not linked to a Zuz account']) expect(html).toContain(`&lt;b&gt;Dov&lt;/b&gt; Example ${words}`);
     expect((await data.getKyb(YESHIVA, CLEO))!.checks.filter((c) => !['kyb-p-1', 'kyb-p-2', undefined].includes(c.personId))).toEqual([]);
 
     const refused = await post([['fullName', `Secret Name ${'a'.repeat(200)}`], ['key', 'form-key-2']]);
@@ -390,5 +390,123 @@ describe('the words for an answer that is unclear (T-2203, TST-INS-011)', () => 
     await d.recordKybCheck(YESHIVA_ID, { kind: 'registry', result: 'clear', evidenceRef: 'e' }, CLEO, now);
     await d.approveKybDecision(before.pendingApproval!.id, second, now);
     expect((await d.getKyb(YESHIVA_ID, second))!.decision.status).toBe('approved');
+  });
+});
+
+describe('a person linked to their Zuz account (T-2310, TST-INS-011)', () => {
+  const NOA = '01932e5a-0000-7000-8000-000000000001';
+  const DANA = '01932e5a-0000-7000-8000-000000000002';
+  const NOW = new Date('2026-12-30T09:00:00Z');
+  const ADA: AdminActor = { subject: 'staff-admin-1', roles: ['admin'] };
+  const FULL_PHONES = ['972501234567', '12125550123', '501234567', '2125550123'];
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData({ t2People: ['kyb-p-1', NOA] });
+    session.data = data;
+    session.actor = CLEO;
+  });
+  const person = (id: string, over: Partial<KybView['people'][number]> = {}): KybView['people'][number] => ({ id, fullName: 'Dov Example', roles: ['control', 'board'], linked: false, ...over });
+  const add = (fields: [string, string][], key: string) => send('add-person', [['fullName', 'Dov Example'], ['roles', 'control'], ['key', key], ...fields]);
+  const peopleList = (html: string) => html.slice(html.indexOf('<h2>People</h2>'), html.indexOf('aria-label="Add a person"'));
+
+  it('says which of the two a control person lacks: the account, or its T2 check', () => {
+    const k = record({ people: [person('p-t0', { linked: true }), person('p-t1', { linked: true, kycTier: 'T1' }), person('p-none')] });
+    expect(blockingWords(k, 'control_person_not_t2:p-none')).toBe('Dov Example is a control person not linked to a Zuz account. Add them again with the same name and roles, and their account.');
+    for (const id of ['p-t0', 'p-t1']) expect(blockingWords(k, `control_person_not_t2:${id}`)).toBe('Dov Example is a control person linked to a Zuz account whose T2 identity check is not approved.');
+  });
+
+  it('offers the active staff only, by masked phone and role', () => {
+    const row = (partyId: string, over: object) => ({ partyId, role: 'staff' as const, active: true, phoneMasked: '•••• 4567', ...over });
+    expect(accountChoices([row(NOA, { role: 'finance' }), row(DANA, { active: false }), row('p-3', { phoneMasked: undefined, role: 'admin' })])).toEqual([
+      { partyId: NOA, words: '•••• 4567 · finance' },
+      { partyId: 'p-3', words: 'admin' },
+    ]);
+  });
+
+  it('takes an account id or none, and refuses one that is not a uuid', () => {
+    const form = { fullName: 'Dov Example', roles: ['control'] };
+    const input = { fullName: 'Dov Example', roles: ['control'] };
+    for (const partyId of [undefined, '', '   ']) expect(parsePersonForm({ ...form, partyId })).toEqual({ ok: true, input });
+    expect(parsePersonForm({ ...form, partyId: ` ${NOA.toUpperCase()} ` })).toEqual({ ok: true, input: { ...input, partyId: NOA } });
+    for (const partyId of ['+972501234567', 'Dov', `${NOA}0`]) expect(parsePersonForm({ ...form, partyId })).toEqual({ ok: false, problems: ['account'] });
+    expect(personProblemWords('account')).toContain('customer page');
+  });
+
+  it('a later, linked entry with the same name and roles replaces an unlinked one, and nothing else does', () => {
+    const replaced = (...people: KybView['people']) => [...replacedPeople({ people })];
+    const linked = person('b', { linked: true, roles: ['board', 'control'] });
+    expect(replaced(person('a'), linked)).toEqual(['a']);
+    expect(replaced(person('a'), person('a2'), linked)).toEqual(['a', 'a2']);
+    expect(replaced(linked, person('a'))).toEqual([]);
+    expect(replaced(person('a'), person('b'))).toEqual([]);
+    expect(replaced(person('a', { linked: true }), linked)).toEqual([]);
+    expect(replaced(person('a'), { ...linked, fullName: 'dov example' })).toEqual([]);
+    for (const roles of [['control'], ['control', 'signatory'], ['control', 'board', 'signatory']] as KybView['people'][number]['roles'][]) expect(replaced(person('a'), { ...linked, roles })).toEqual([]);
+    const k = { people: [person('a'), linked] };
+    expect([subjectOf(k, 'a'), subjectOf(k, 'b')]).toEqual(['Dov Example (replaced entry)', 'Dov Example']);
+  });
+
+  it('the form offers the staff, links the person, and the page shows the earlier entry as replaced with no full phone number', async () => {
+    await data.assignInstitutionStaff(YESHIVA_ID, { partyId: NOA, role: 'staff', reason: 'Office' }, 'staff-key-1', ADA, NOW);
+    const before = await render();
+    expect(before).toContain('Their Zuz account');
+    expect(before).toMatch(new RegExp(`<option value="${NOA}"[^>]*>•••• 4567 · staff</option>`));
+    expect(before).not.toContain(DANA);
+
+    expect(await add([], 'form-key-1')).toEqual(back('done=person_added'));
+    const unlinked = await render();
+    expect(peopleList(unlinked)).toContain('Dov Example · control · <span class="tag amber">not linked</span> <span class="tag amber">no KYC</span>');
+    expect(unlinked).toContain('Dov Example is a control person not linked to a Zuz account.');
+
+    expect(await add([['partyId', NOA]], 'form-key-2')).toEqual(back('done=person_added'));
+    const html = await render();
+    expect(peopleList(html)).toContain('Dov Example · control · <span class="tag green">linked</span> <span class="tag green">T2</span>');
+    expect(peopleList(html).match(/replaced by the linked entry/g)).toHaveLength(1);
+    expect(html).not.toContain('is a control person not linked');
+    expect(html).toContain('Dov Example has not been screened against the sanctions lists.');
+    expect((await data.getKyb(YESHIVA_ID, CLEO))!.blocking.filter((c) => c.includes('kyb-p-3'))).toEqual([]);
+    session.actor = SAM;
+    const support = await render();
+    expect(support).toContain('replaced by the linked entry');
+    expect(support).not.toContain('Their Zuz account');
+    for (const page of [before, unlinked, html, support]) for (const phone of FULL_PHONES) expect(page).not.toContain(phone);
+  });
+
+  it('a hit on the replaced entry keeps blocking', async () => {
+    await add([], 'form-key-1');
+    await data.recordKybCheck(YESHIVA_ID, { kind: 'sanctions', personId: 'kyb-p-3', result: 'hit', evidenceRef: 'e' }, CLEO, NOW);
+    await add([['partyId', NOA]], 'form-key-2');
+    const k = (await data.getKyb(YESHIVA_ID, CLEO))!;
+    const hit = k.checks.find((c) => c.personId === 'kyb-p-3')!;
+    expect(k.blocking).toContain(`sanctions_hit_undisposed:${hit.id}`);
+    expect(await render()).toContain('A potential sanctions match on Dov Example (replaced entry) waits for compliance');
+  });
+
+  it('a refused id answers a code that never holds what was typed, and the page says it beside the form', async () => {
+    expect(await add([['partyId', '+972501234567']], 'form-key-1')).toEqual(back('person=account'));
+    const html = await render({ person: 'account' });
+    expect(html).toContain(personProblemWords('account'));
+    expect(html).toMatch(/<input list="kyb-accounts"[^>]*aria-invalid="true" name="partyId"/);
+    expect((await data.getKyb(YESHIVA_ID, CLEO))!.people).toHaveLength(2);
+    session.data = { ...data, addKybPerson: async () => Promise.reject(new AdminDataError('INVALID', 'no', 'partyId')) };
+    expect(await add([['partyId', NOA]], 'form-key-1')).toEqual(back('error=PERSON_ACCOUNT'));
+    expect(kybErrorWords('PERSON_ACCOUNT')).toContain('was not added: check their Zuz account');
+  });
+
+  it('support cannot link a person, whatever it posts', async () => {
+    session.actor = SAM;
+    expect(await add([['partyId', NOA]], 'form-key-1')).toEqual(back('error=FORBIDDEN'));
+    expect((await data.getKyb(YESHIVA_ID, CLEO))!.people).toHaveLength(2);
+  });
+
+  it('the memory binding: the key is bound to the roles and the account too, and an id that is not a uuid is refused by field', async () => {
+    const input = { fullName: 'Dov Example', roles: ['control' as const, 'board' as const], partyId: NOA };
+    await data.addKybPerson(YESHIVA_ID, input, 'form-key-1', CLEO, NOW);
+    await data.addKybPerson(YESHIVA_ID, { ...input, roles: ['board', 'control'] }, 'form-key-1', CLEO, NOW);
+    for (const changed of [{ ...input, partyId: DANA }, { ...input, partyId: undefined }, { ...input, roles: ['control' as const] }]) {
+      await expect(data.addKybPerson(YESHIVA_ID, changed, 'form-key-1', CLEO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    }
+    await expect(data.addKybPerson(YESHIVA_ID, { ...input, partyId: 'nope' }, 'form-key-2', CLEO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
+    expect((await data.getKyb(YESHIVA_ID, CLEO))!.people).toHaveLength(3);
   });
 });
