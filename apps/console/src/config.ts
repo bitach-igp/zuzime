@@ -7,6 +7,8 @@ const schema = z.object({
   CONSOLE_ENVIRONMENT: z.enum(['local', 'preview', 'staging', 'production']),
   /** The API's base URL, with /v1. */
   CONSOLE_API_URL: z.url(),
+  /** `true` offers "Under Zuz's company" on the US account form (T-2308). Off unless set. */
+  US_BANKING_PLATFORM_HOLDER: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
 }).superRefine((c, ctx) => {
   // Outside `local` the console is the public face of the API it calls (T-0047): https, never this machine.
   // The message names the key, never the value: it reaches the boot log.
