@@ -179,7 +179,7 @@ describe('GET allowance schedules and runs (T-0609, TST-INS-003, TST-INS-004)', 
   it('lists active schedules with cohort and next date; a run moves the next date a week on', async () => {
     const s = await schedule(20_000n, 2);
     const list = async () => ((await read(app, tokens.orgStaff, `/institutions/${INST}/allowance-schedules`)).body as { items: { id: string; cohort: unknown; nextDate?: string; amount: unknown; cadence: string }[] }).items.find((x) => x.id === s.id);
-    expect(await list()).toEqual({ id: s.id, name: 'Weekly', amount: { minor: '20000', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'listed', memberCount: 2 }, nextDate: '2026-11-10' });
+    expect(await list()).toEqual({ id: s.id, name: 'Weekly', amount: { minor: '20000', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'listed', memberCount: 2 }, rail: 'ledger', nextDate: '2026-11-10' });
     await runAs(app, tokens.finance1, INST, { scheduleId: s.id, date: '2026-11-15', dryRun: true });
     expect((await list())!.nextDate).toBe('2026-11-10');
     await runAs(app, tokens.finance1, INST, { scheduleId: s.id, date: '2026-11-15', dryRun: false });
@@ -275,7 +275,7 @@ describe('POST /institutions/{id}/allowance-schedules (TST-INS-003 schedule rows
     const body = { name: 'Two students', amount: { minor: '25000', currency: 'ILS' }, cadence: 'monthly', cohort: { kind: 'listed', memberIds: [a, b] } };
     const first = await create(tokens.finance1, body, 'sched-retry-1');
     expect(first.status).toBe(201);
-    expect(first.body).toEqual({ id: expect.any(String), name: 'Two students', amount: { minor: '25000', currency: 'ILS' }, cadence: 'monthly', cohort: { kind: 'listed', memberCount: 2 }, nextDate: '2026-11-10' });
+    expect(first.body).toEqual({ id: expect.any(String), name: 'Two students', amount: { minor: '25000', currency: 'ILS' }, cadence: 'monthly', cohort: { kind: 'listed', memberCount: 2 }, rail: 'ledger', nextDate: '2026-11-10' });
     // The same members in another order are the same request.
     const again = await create(tokens.finance1, { ...body, cohort: { kind: 'listed', memberIds: [b, a] } }, 'sched-retry-1');
     expect(again.body).toEqual(first.body);
@@ -427,8 +427,9 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     await db.query(`update org.member set status = 'verified' where institution_id = $1 and member_name in ('Pupil 2', 'Pupil 3')`, [inst.id]);
     const all = uuidv7();
     await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Everyone', 2500, 'USD', 'weekly', '[]', $3)`, [all, inst.id, uuidv7()]);
-    const schedules = ((await read(pd, pdFinance, `/institutions/${inst.id}/allowance-schedules`)).body as { items: { id: string; cohort: { memberCount: number } }[] }).items;
-    const upcoming = ((await read(pd, pdFinance, `/institutions/${inst.id}/dashboard`)).body as { upcomingRuns: { scheduleId: string; memberCount: number }[] }).upcomingRuns;
+    const schedules = ((await read(pd, pdFinance, `/institutions/${inst.id}/allowance-schedules`)).body as { items: { id: string; rail: string; cohort: { memberCount: number } }[] }).items;
+    const upcoming = ((await read(pd, pdFinance, `/institutions/${inst.id}/dashboard`)).body as { upcomingRuns: { scheduleId: string; rail: string; memberCount: number }[] }).upcomingRuns;
+    expect([...schedules, ...upcoming].map((x) => x.rail)).toEqual(['per_diem', 'per_diem', 'per_diem', 'per_diem']);
     for (const id of [s.id, all]) {
       const dry = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: true })).body as { memberCount: number; total: { minor: string }; rows: { memberName: string }[] };
       expect(dry.rows.map((x) => x.memberName).sort()).toEqual(['Pupil 0', 'Pupil 1', 'Pupil 2']);
@@ -451,7 +452,7 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     for (const [i, status] of [[1, 'verified'], [2, 'verified'], [3, 'invited'], [4, 'removed']] as const) await db.query('update org.member set status = $2 where id = $1', [ids[i], status]);
     const make = (memberIds: string[]) =>
       dispatch(pd, { method: 'POST', url: `/v1/institutions/${inst.id}/allowance-schedules`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `sched-${uuidv7()}`, 'x-step-up': pdStepUp }, rawBody: JSON.stringify({ name: 'Listed', amount: { minor: '2500', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'listed', memberIds } }), now: NOW });
-    expect(await make([ids[0], ids[1]])).toMatchObject({ status: 201, body: { cohort: { kind: 'listed', memberCount: 2 } } });
+    expect(await make([ids[0], ids[1]])).toMatchObject({ status: 201, body: { rail: 'per_diem', cohort: { kind: 'listed', memberCount: 2 } } });
     for (const other of [ids[2], ids[3], ids[4]]) expect(await make([ids[0], ids[1], other])).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', notActive: [other] } });
   });
 

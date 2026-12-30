@@ -27,7 +27,7 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { endOpenPayments, lockSchedule, perDiemEnrolments, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { endOpenPayments, lockSchedule, perDiemEnrolments, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
 import { preview, run } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
 
@@ -145,24 +145,25 @@ interface ScheduleRow {
   cadence: Cadence;
   member_filter: string[];
   member_count: number;
+  rail: AllowanceRail;
   last_run: string | Date | null;
 }
 
 /** The institution's active schedules, or the one asked for (stopped or not), with the number of members each would pay today. */
 async function readSchedules(d: Pick<AllowanceRunDeps, 'db' | 'activities'>, institutionId: string, scheduleId?: string): Promise<ScheduleRow[]> {
-  const r = await d.db.query<Omit<ScheduleRow, 'member_count'>>(
+  const r = await d.db.query<Omit<ScheduleRow, 'member_count' | 'rail'>>(
     `select s.id, s.name, s.amount_minor::text, s.currency, s.cadence, s.member_filter,
             (select max(run_date) from org.allowance_run r where r.schedule_id = s.id and r.status <> 'preview') as last_run
        from org.allowance_schedule s where s.institution_id = $1 and (s.id = $2::uuid or ($2::uuid is null and s.active)) order by s.created_at, s.id`,
     [institutionId, scheduleId ?? null],
   );
-  const counts = await d.activities.payableCounts(institutionId, r.rows.map((x) => x.member_filter));
-  return r.rows.map((x, i) => ({ ...x, member_count: counts[i]! }));
+  const { rail, counts } = await d.activities.payableCounts(institutionId, r.rows.map((x) => x.member_filter));
+  return r.rows.map((x, i) => ({ ...x, member_count: counts[i]!, rail }));
 }
 
 function scheduleView(x: ScheduleRow, today: string) {
   const next = nextRunDate(x.cadence, x.last_run ? isoDate(new Date(x.last_run)) : undefined, today);
-  return { id: x.id, name: x.name, amount: { minor: x.amount_minor, currency: x.currency }, cadence: x.cadence, cohort: { kind: x.member_filter.length === 0 ? ('all' as const) : ('listed' as const), memberCount: x.member_count }, ...(next ? { nextDate: next } : {}) };
+  return { id: x.id, name: x.name, amount: { minor: x.amount_minor, currency: x.currency }, cadence: x.cadence, cohort: { kind: x.member_filter.length === 0 ? ('all' as const) : ('listed' as const), memberCount: x.member_count }, rail: x.rail, ...(next ? { nextDate: next } : {}) };
 }
 
 /** Which of the parties has a stored per-diem account, by the enrolment `payMember` would use. */

@@ -26,8 +26,12 @@ export type { Result };
 
 export const fmt = (m: Schemas['Money'], locale: Locale): string => format(fromWire(m), intlLocale(locale));
 
-/** "Every active member (12)" or "3 listed members". */
-export const cohortText = (s: Schedule, locale: Locale): string => t(s.cohort.kind === 'all' ? 'allowances.cohort.all' : 'allowances.cohort.listed', locale, { count: s.cohort.memberCount });
+type PerDiemCopy = 'allowances.cohort.all' | 'allowances.cohort.listed' | 'allowances.preview.total' | 'allowances.preview.empty' | 'allowances.preview.members' | 'allowances.run.done' | 'dash.runs.line';
+/** The per-diem rail pays more than the active members (T-2304), so its words say beneficiaries. An answer with no rail reads as the ledger's. */
+export const paidKey = (key: PerDiemCopy, rail: Schedule['rail']): CopyKey => (rail === 'per_diem' ? `${key}.perDiem` : key);
+
+/** "Every active member (12)" or "3 listed members"; on the per-diem rail "Beneficiaries (12)" or "3 listed beneficiaries". */
+export const cohortText = (s: Schedule, locale: Locale): string => t(paidKey(s.cohort.kind === 'all' ? 'allowances.cohort.all' : 'allowances.cohort.listed', s.rail), locale, { count: s.cohort.memberCount });
 
 /** The preview's rows, summed in minor units. */
 export const rowsTotal = (rows: readonly { amount: Schemas['Money'] }[]): bigint => rows.reduce((n, r) => n + BigInt(r.amount.minor), 0n);

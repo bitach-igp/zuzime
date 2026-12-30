@@ -270,7 +270,8 @@ describe('who the ledger rail pays is unchanged (T-2304, TST-INS-029, TST-INS-00
     expect(await withRails.listMembers(s.id, [])).toEqual(both);
     expect(await withRails.listMembers(s.id, [s.party['verified']!])).toEqual([{ memberPartyId: s.party['verified'] }]);
     expect(await plain.listMembers(s.id, [])).toEqual(only);
-    expect(await plain.payableCounts(s.id, [[], [s.party['verified']!]])).toEqual([1, 0]);
+    expect(await plain.payableCounts(s.id, [[], [s.party['verified']!]])).toEqual({ rail: 'ledger', counts: [1, 0] });
+    expect(await withRails.payableCounts(s.id, [[], [s.party['verified']!]])).toEqual({ rail: 'per_diem', counts: [2, 1] });
     perDiemOn = false;
     expect(await withRails.listMembers(s.id, [])).toEqual(only);
     perDiemOn = true;

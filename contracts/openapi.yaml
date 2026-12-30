@@ -4382,7 +4382,8 @@ paths:
       description: >-
         REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution
         404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed
-        cohort names active members by their roster member id, and naming anyone else answers 422. A retry with
+        cohort names active members by their roster member id (on the per-diem rail also verified members who hold a
+        per-diem account), and naming anyone else answers 422. A retry with
         the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409.
         Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
       parameters:
@@ -9660,7 +9661,8 @@ components:
               name: { type: string, description: "The schedule's name, as staff wrote it" }
               date: { type: string, format: date }
               amount: { $ref: "#/components/schemas/Money" }
-              memberCount: { type: integer, minimum: 0 }
+              memberCount: { type: integer, minimum: 0, description: "Members a run would pay today: the active ones, and on the per_diem rail also the verified ones who hold a per-diem account" }
+              rail: { type: string, enum: [per_diem, ledger], description: "The rail the institution is on now (REQ-INS-029), which decides who memberCount counts" }
         feesDue: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "Fee items still due, per currency" }
     InstitutionApplicationRequest:
       type: object
@@ -11009,8 +11011,9 @@ components:
           type: object
           required: [kind, memberCount]
           properties:
-            kind: { type: string, enum: [all, listed], description: "all: every active member of the institution; listed: the members the schedule names" }
-            memberCount: { type: integer, minimum: 0, description: Active members a run would pay today }
+            kind: { type: string, enum: [all, listed], description: "all: every member of the institution a run pays; listed: the members the schedule names" }
+            memberCount: { type: integer, minimum: 0, description: "Members a run would pay today: the active ones, and on the per_diem rail also the verified ones who hold a per-diem account" }
+        rail: { type: string, enum: [per_diem, ledger], description: "The rail the institution is on now (REQ-INS-029), which decides who memberCount counts" }
         nextDate: { type: string, format: date }
     AllowanceScheduleStopped:
       type: object

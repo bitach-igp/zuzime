@@ -102,7 +102,7 @@ describe('the dashboard counts who a run pays (T-2304, TST-INS-029, TST-INS-003)
     const id = uuidv7(NOW);
     await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Student V', $3, 'verified')`, [id, OHR, uuidv7(NOW)]);
     await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: id, provider: 'simulator', externalId: `acct-${id}` });
-    expect(((await get('finance')).body as Dashboard).upcomingRuns.map((x) => x.memberCount)).toEqual([5, 5]);
+    expect(((await get('finance')).body as Dashboard).upcomingRuns.map((x) => [x.memberCount, x.rail])).toEqual([[5, 'ledger'], [5, 'ledger']]);
   });
 
   it('each upcoming run shows the count the payer gives for its cohort', async () => {
@@ -110,8 +110,8 @@ describe('the dashboard counts who a run pays (T-2304, TST-INS-029, TST-INS-003)
     const inst = uuidv7(NOW);
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Count', 'US')`, [inst]);
     await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $3, 'A', 100, 'USD', 'weekly', '[]', $4), ($2, $3, 'B', 100, 'USD', 'weekly', $5, $4)`, [a, b, inst, uuidv7(NOW), JSON.stringify(['one', 'two'])]);
-    const payable = { payableCounts: async (_i: string, filters: readonly (readonly string[])[]) => filters.map((f) => (f.length === 0 ? 7 : f.length)) };
+    const payable = { payableCounts: async (_i: string, filters: readonly (readonly string[])[]) => ({ rail: 'per_diem' as const, counts: filters.map((f) => (f.length === 0 ? 7 : f.length)) }) };
     const d = await new InstitutionDashboard({ db, accounts: app.services.accounts, staffOf: async () => undefined, payable }).read(inst, NOW);
-    expect(Object.fromEntries(d.upcomingRuns.map((x) => [x.scheduleId, x.memberCount]))).toEqual({ [a]: 7, [b]: 2 });
+    expect(Object.fromEntries(d.upcomingRuns.map((x) => [x.scheduleId, [x.memberCount, x.rail]]))).toEqual({ [a]: [7, 'per_diem'], [b]: [2, 'per_diem'] });
   });
 });

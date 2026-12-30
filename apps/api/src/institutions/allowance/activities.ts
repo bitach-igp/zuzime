@@ -224,13 +224,12 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return payableMembers(this.db, institutionId, parties, rail ?? (await this.chooseRail(institutionId, this.db)), this.rails?.provider);
   }
 
-  /** How many members each of these cohorts pays today, in order. */
-  async payableCounts(institutionId: string, filters: readonly (readonly string[])[]): Promise<number[]> {
-    if (filters.length === 0) return [];
+  /** The rail the institution is on now, and how many members each of these cohorts pays today on it, in order. */
+  async payableCounts(institutionId: string, filters: readonly (readonly string[])[]): Promise<{ rail: AllowanceRail; counts: number[] }> {
     const rail = await this.chooseRail(institutionId, this.db);
-    const out: number[] = [];
-    for (const f of filters) out.push((await this.listOn(rail, institutionId, f)).length);
-    return out;
+    const counts: number[] = [];
+    for (const f of filters) counts.push((await this.listOn(rail, institutionId, f)).length);
+    return { rail, counts };
   }
 
   /**

@@ -2,7 +2,7 @@
 // always add up to 100; balances formatted per locale from bigint, the market's currency first and the other only
 // when it holds money; an empty roster reads as a sentence; the next runs and fees due as lines.
 import { describe, expect, it } from 'vitest';
-import { balances, feeLines, funnel, isEmpty, runLines, TILES, type Dashboard } from './dashboard.ts';
+import { balances, feeLines, funnel, isEmpty, runLines, runText, TILES, type Dashboard } from './dashboard.ts';
 import { COPY } from './i18n.ts';
 
 const OHR: Dashboard = {
@@ -46,5 +46,18 @@ describe('T-0635 I02 dashboard', () => {
     expect(funnel(empty).percent).toEqual({ invited: 0, verified: 0, active: 0 });
     for (const locale of ['en', 'he'] as const) expect(COPY[locale]['dash.empty']).toMatch(/\.$/);
     expect(TILES.map((x) => x.href)).toEqual(['/allowances', '/collections', '/payouts']);
+  });
+});
+
+describe('who the next runs pay, in words (T-2304, TST-INS-029, REQ-INS-029)', () => {
+  const line = (locale: 'en' | 'he', rail?: 'per_diem' | 'ledger') => runText(runLines({ ...OHR, upcomingRuns: [{ ...OHR.upcomingRuns[0]!, ...(rail ? { rail } : {}) }] }, locale)[0]!, locale);
+
+  it('beneficiaries with the count on the per-diem rail; the words of before on the ledger rail or with no rail in the answer', () => {
+    expect(line('en', 'per_diem')).toBe('2026-11-06 · Weekly ₪200 · ₪200.00 to 5 beneficiaries');
+    expect(line('he', 'per_diem')).toMatch(/5 מוטבים/);
+    for (const rail of ['ledger', undefined] as const) {
+      expect(line('en', rail)).toBe('2026-11-06 · Weekly ₪200 · ₪200.00 to 5 students');
+      expect(line('he', rail)).toMatch(/5 תלמידים/);
+    }
   });
 });

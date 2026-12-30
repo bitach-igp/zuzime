@@ -3319,7 +3319,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Create an allowance schedule for every active member or a listed few
-         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id, and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
+         * @description REQ-INS-003 (T-0627). The institution's finance staff only: other staff answer 403, another institution 404. The amount is per member, in the institution's currency, above zero and at most 10,000.00; a listed cohort names active members by their roster member id (on the per-diem rail also verified members who hold a per-diem account), and naming anyone else answers 422. A retry with the same Idempotency-Key answers the schedule it made; the same key with a different body answers 409. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), on a retry too. Behind `institutions.money`.
          */
         readonly post: operations["createAllowanceSchedule"];
         readonly delete?: never;
@@ -6812,11 +6812,11 @@ export interface components {
             readonly cadence: "weekly" | "monthly" | "once";
             readonly cohort: {
                 /**
-                 * @description all: every active member of the institution; listed: the members the schedule names
+                 * @description all: every member of the institution a run pays; listed: the members the schedule names
                  * @enum {string}
                  */
                 readonly kind: "all" | "listed";
-                /** @description Active members a run would pay today */
+                /** @description Members a run would pay today: the active ones, and on the per_diem rail also the verified ones who hold a per-diem account */
                 readonly memberCount: number;
             };
             /** Format: uuid */
@@ -6825,6 +6825,11 @@ export interface components {
             readonly name: string;
             /** Format: date */
             readonly nextDate?: string;
+            /**
+             * @description The rail the institution is on now (REQ-INS-029), which decides who memberCount counts
+             * @enum {string}
+             */
+            readonly rail?: "per_diem" | "ledger";
         };
         readonly AllowanceScheduleRequest: {
             readonly amount: components["schemas"]["Money"];
@@ -7618,9 +7623,15 @@ export interface components {
                 readonly amount: components["schemas"]["Money"];
                 /** Format: date */
                 readonly date: string;
+                /** @description Members a run would pay today: the active ones, and on the per_diem rail also the verified ones who hold a per-diem account */
                 readonly memberCount: number;
                 /** @description The schedule's name, as staff wrote it */
                 readonly name: string;
+                /**
+                 * @description The rail the institution is on now (REQ-INS-029), which decides who memberCount counts
+                 * @enum {string}
+                 */
+                readonly rail?: "per_diem" | "ledger";
                 /** Format: uuid */
                 readonly scheduleId: string;
             }[];

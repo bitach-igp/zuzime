@@ -10,7 +10,7 @@ import type { Database } from '../db.ts';
 import { ok, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
 import type { AccountService } from '../ledger/accounts.ts';
-import type { PostgresAllowanceActivities } from './allowance/activities.ts';
+import type { AllowanceRail, PostgresAllowanceActivities } from './allowance/activities.ts';
 import { nextRunDate } from './allowance-runs.ts';
 
 const CURRENCIES: readonly Currency[] = ['ILS', 'USD'];
@@ -24,7 +24,7 @@ export interface Dashboard {
   available: ReturnType<typeof toWire>[];
   /** The payout reserve per currency, set aside for payouts waiting on their approver. */
   reserved: ReturnType<typeof toWire>[];
-  upcomingRuns: { scheduleId: string; name: string; date: string; amount: ReturnType<typeof toWire>; memberCount: number }[];
+  upcomingRuns: { scheduleId: string; name: string; date: string; amount: ReturnType<typeof toWire>; memberCount: number; rail: AllowanceRail }[];
   feesDue: ReturnType<typeof toWire>[];
 }
 
@@ -58,13 +58,13 @@ export class InstitutionDashboard {
       Promise.all(CURRENCIES.map((c) => this.d.accounts.institutionBalance(institutionId, c))),
       Promise.all(CURRENCIES.map((c) => this.d.accounts.institutionReserved(institutionId, c))),
     ]);
-    const members = await this.d.payable.payableCounts(institutionId, schedules.rows.map((s) => s.member_filter));
+    const { rail, counts } = await this.d.payable.payableCounts(institutionId, schedules.rows.map((s) => s.member_filter));
     const count = (s: string) => statuses.rows.find((r) => r.status === s)?.n ?? 0;
     const today = isoDate(now);
     const upcomingRuns = schedules.rows
       .flatMap((s, i) => {
         const date = nextRunDate(s.cadence, s.last_run ? isoDate(new Date(s.last_run)) : undefined, today);
-        return date ? [{ scheduleId: s.id, name: s.name, date, amount: toWire(money(BigInt(s.amount_minor), s.currency)), memberCount: members[i]! }] : [];
+        return date ? [{ scheduleId: s.id, name: s.name, date, amount: toWire(money(BigInt(s.amount_minor), s.currency)), memberCount: counts[i]!, rail }] : [];
       })
       .sort((a, b) => a.date.localeCompare(b.date) || a.scheduleId.localeCompare(b.scheduleId))
       .slice(0, UPCOMING);
