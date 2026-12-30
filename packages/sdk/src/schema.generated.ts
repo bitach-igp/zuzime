@@ -7987,6 +7987,8 @@ export interface components {
             readonly kycTier?: "T1" | "T2";
             /** Format: uuid */
             readonly partyId?: string;
+            /** @description True when a later entry that compliance added, with the same name and roles and a linked account, took this unlinked one's place (T-2310): an approval reads that entry, and a hit on this one still counts. Absent otherwise */
+            readonly replaced?: boolean;
             readonly roles: readonly ("board" | "control" | "signatory")[];
         };
         readonly KybRecord: {
@@ -11788,7 +11790,7 @@ export interface operations {
                     readonly fullName: string;
                     /**
                      * Format: uuid
-                     * @description The member, once they have signed up
+                     * @description The member, once they have signed up: an account that exists and is not closed, else 422 with field partyId
                      */
                     readonly partyId?: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];

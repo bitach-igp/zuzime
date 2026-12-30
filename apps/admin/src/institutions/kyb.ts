@@ -48,21 +48,12 @@ const KIND_WORDS: Record<KybCheckView['kind'], string> = {
 };
 export const kindWords = (k: KybCheckView['kind']): string => KIND_WORDS[k];
 
-/**
- * The ids of the unlinked entries that a later, linked one with the same name and roles took the place of (T-2310). It mirrors the
- * API's own reading (`replacedBy` in apps/api/src/institutions/kyb.ts), which is the one an approval is held to.
- */
-export function replacedPeople({ people }: Pick<KybView, 'people'>): Set<string> {
-  const same = (p: KybView['people'][number], q: KybView['people'][number]) => q.fullName === p.fullName && q.roles.length === p.roles.length && p.roles.every((r) => q.roles.includes(r));
-  return new Set(people.filter((p, i) => !p.linked && people.slice(i + 1).some((q) => q.linked && same(p, q))).map((p) => p.id));
-}
-
 /** Who a check or a code is about: the institution, or the person by name. */
 export function subjectOf(k: Pick<KybView, 'people'>, personId: string | undefined): string {
   if (!personId || personId === 'institution') return 'the institution';
   const person = k.people.find((p) => p.id === personId);
   if (!person) return 'a person no longer in the record';
-  return replacedPeople(k).has(person.id) ? `${person.fullName} (replaced entry)` : person.fullName;
+  return person.replaced ? `${person.fullName} (replaced entry)` : person.fullName;
 }
 
 /** One blocking code from the API in words, naming whom it is about. An unknown code is shown as it came. */
@@ -296,7 +287,7 @@ export function kybErrorWords(code: string | undefined): string | undefined {
     case 'PERSON_INVALID':
       return 'The person was not added: check the name and the roles.';
     case 'PERSON_ACCOUNT':
-      return 'The person was not added: check their Zuz account.';
+      return 'The person was not added: no open Zuz account has that id.';
     case 'SAME_APPROVER':
       return 'You proposed this high-risk approval, so a different compliance member approves it.';
     case 'FORBIDDEN':

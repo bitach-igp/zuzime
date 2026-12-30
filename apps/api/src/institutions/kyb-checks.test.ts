@@ -6,6 +6,7 @@
 // - another registered name, a struck-off entry and a US school missing from IRS data are each recorded;
 // - an outage records nothing at all, and a malformed identifier is refused.
 // T-2115 (REQ-INS-013): a run screens every name the record holds, and writes all its rows or none.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
@@ -42,6 +43,7 @@ async function institution(market: 'IL' | 'US' = 'IL'): Promise<string> {
 }
 async function person(inst: string, fullName: string, tier: 'T1' | 'T2' = 'T2'): Promise<string> {
   const party = uuidv7();
+  await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [party, randomBytes(32), randomBytes(16), NOW]);
   await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, $3, 'IL', 'simulator', 'approved', $4, $4::timestamptz + interval '1 day', $4)`, [`kyc-${party}`, party, tier, NOW]);
   return ((await call(app, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName, roles: ['board', 'control'], partyId: party }, `p-${inst}-${fullName}`)).body as { id: string }).id;
 }

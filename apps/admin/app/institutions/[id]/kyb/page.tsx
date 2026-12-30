@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, replacedPeople, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 
@@ -49,7 +49,6 @@ export default async function KybPage({ params, searchParams }: { params: Promis
   const subjects = [undefined, ...k.people.map((p) => p.id)];
   const action = `/institutions/${encodeURIComponent(inst.id)}/kyb/actions`;
   const compliance = isCompliance(actor);
-  const replaced = replacedPeople(k);
   return (
     <>
       <p>
@@ -88,7 +87,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                 <li key={p.id}>
                   {p.fullName} · {p.roles.join(', ')} · <span className={`tag ${p.linked ? 'green' : 'amber'}`}>{p.linked ? 'linked' : 'not linked'}</span>{' '}
                   <span className={`tag ${p.kycTier === 'T2' ? 'green' : 'amber'}`}>{p.kycTier ?? 'no KYC'}</span>
-                  {replaced.has(p.id) ? <span className="muted"> · replaced by the linked entry added later; a hit on this one still counts</span> : null}
+                  {p.replaced ? <span className="muted"> · replaced by the linked entry added later; a hit on this one still counts</span> : null}
                 </li>
               ))}
             </ul>

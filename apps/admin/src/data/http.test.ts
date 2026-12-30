@@ -708,11 +708,11 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await expect(add()).rejects.toMatchObject({ code: 'INVALID' });
   });
 
-  it('T-2310: sends the account id when one is chosen and leaves it out when not; a refusal names the field; the record says who is linked', async () => {
+  it('T-2310: sends the account id when one is chosen and leaves it out when not; a refusal names the field; the record says who is linked and who is replaced', async () => {
     const ACCOUNT = '01932e5a-0000-7000-8000-000000000001';
     const { privateKey } = await generateKeyPair('ES256', { extractable: true });
     const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
-    const people = [{ id: 'p-1', fullName: 'Dov Example', roles: ['control'] }, { id: 'p-2', fullName: 'Dov Example', roles: ['control'], partyId: ACCOUNT, kycTier: 'T2' }];
+    const people = [{ id: 'p-1', fullName: 'Dov Example', roles: ['control'], replaced: true }, { id: 'p-2', fullName: 'Dov Example', roles: ['control'], partyId: ACCOUNT, kycTier: 'T2' }];
     const answers = [
       Response.json({}, { status: 201 }),
       Response.json({}, { status: 201 }),
@@ -730,7 +730,7 @@ describe('adding a person to a KYB record (T-1796)', () => {
     await data.addKybPerson(INST, person, 'form-key-2', WHO, NOW);
     expect(bodies).toEqual([{ ...person, partyId: ACCOUNT }, person]);
     await expect(data.addKybPerson(INST, { ...person, partyId: ACCOUNT }, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
-    expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.kycTier])).toEqual([['p-1', false, undefined], ['p-2', true, 'T2']]);
+    expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.kycTier, p.replaced])).toEqual([['p-1', false, undefined, true], ['p-2', true, 'T2', undefined]]);
   });
 
   it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {

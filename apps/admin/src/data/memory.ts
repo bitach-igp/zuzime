@@ -1,11 +1,11 @@
 // Seeded in-memory AdminData for local, preview and tests. Names and numbers are invented.
 import { createHash } from 'node:crypto';
-import { isUuidShape, money } from '@zuz/domain';
+import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
-import { capabilities, replacedPeople } from '../institutions/kyb.ts';
+import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
 
@@ -212,9 +212,9 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...(['clear', 'excepted'].includes(own('exempt_status') ?? '') ? [] : ['exempt_status_not_shown']),
     ...kyb.checks.filter((c) => screening(c.kind) && c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
-    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !replacedPeople(kyb).has(p.id)).map((p) => `control_person_not_t2:${p.id}`),
+    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !p.replaced).map((p) => `control_person_not_t2:${p.id}`),
     // Screening is never excepted: a missing or excepted latest check is not a screening.
-    ...[undefined, ...kyb.people.map((p) => p.id).filter((id) => !replacedPeople(kyb).has(id))].flatMap((personId) =>
+    ...[undefined, ...kyb.people.filter((p) => !p.replaced).map((p) => p.id)].flatMap((personId) =>
       (['sanctions', 'pep'] as const)
         .filter((kind) => ['missing', 'excepted', undefined].includes(kyb.checks.find((c) => c.kind === kind && c.personId === personId)?.result))
         .map((kind) => `${kind}_not_screened:${personId ?? 'institution'}`),
@@ -605,7 +605,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       const fullName = input.fullName.trim();
       if (!fullName || fullName.length > 200 || !input.roles.length) throw new AdminDataError('INVALID', 'A person has a name of 1 to 200 characters and a role');
       if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
-      if (input.partyId !== undefined && !isUuidShape(input.partyId)) throw new AdminDataError('INVALID', 'partyId must be a uuid', 'partyId');
+      if (input.partyId !== undefined && !customers.some((c) => c.partyId === input.partyId)) throw new AdminDataError('INVALID', 'partyId is not an open account', 'partyId');
       const roles = [...new Set(input.roles)];
       const asked = JSON.stringify([fullName, [...roles].sort(), input.partyId]);
       const again = addedPeople.get(key);
@@ -614,6 +614,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
         return;
       }
       addedPeople.set(key, asked);
+      // As the API answers it: a linked entry takes the place of the unlinked ones with its name and roles.
+      if (input.partyId) for (const p of kyb.people) if (!p.linked && p.fullName === fullName && p.roles.length === roles.length && roles.every((r) => p.roles.includes(r))) p.replaced = true;
       const id = `kyb-p-${kyb.people.length + 1}`;
       kyb.people.push({ id, fullName, roles, linked: !!input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);

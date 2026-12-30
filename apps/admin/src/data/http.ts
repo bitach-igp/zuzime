@@ -274,7 +274,7 @@ export const kybView = (r: Schemas['KybRecord']): KybView => {
   const payload = (p?.payload ?? {}) as { status?: KybStatus; risk?: Risk };
   return {
     decision: { status: r.decision.status, risk: r.decision.risk, reasons: [...r.decision.reasons], decidedAt: r.decision.decidedAt },
-    people: r.people.map((x) => ({ id: x.id, fullName: x.fullName, roles: [...x.roles], linked: x.partyId !== undefined, kycTier: x.kycTier })),
+    people: r.people.map((x) => ({ id: x.id, fullName: x.fullName, roles: [...x.roles], linked: x.partyId !== undefined, replaced: x.replaced, kycTier: x.kycTier })),
     checks: r.checks.map((c) => ({ id: c.id, kind: c.kind, personId: c.personId, result: c.result, provider: c.provider, evidenceRef: c.evidenceRef, checkedAt: c.checkedAt, disposition: c.disposition })),
     blocking: [...r.blocking],
     ...(p ? { pendingApproval: { id: p.id, status: p.status, outcome: payload.status ?? 'approved', risk: payload.risk, proposedByMe: r.proposedByMe === true } } : {}),

@@ -12,7 +12,7 @@
 // - the institution and each person are screened, with every hit disposed of and none a true sanctions match;
 //   a hit counts however many checks follow it (T-1888, `countingHits`);
 // - there is a control person, and each one has passed T2 KYC.
-// A later, linked entry of the same person stands in for an unlinked one, whose own hits still count (T-2310, `replacedBy`).
+// A later, linked entry that compliance adds for the same person stands in for an unlinked one, whose own hits still count (T-2310, `isReplaced`).
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
 // A person's decision made after a proposal ends it (T-2115), and an idempotency key is bound to the whole request.
 // Nothing here stores a document or an image, only a reference to where the evidence is kept.
@@ -42,6 +42,8 @@ export interface KybPerson {
   partyId?: string;
   /** The highest KYC tier the linked member party has passed (T-0926); absent before one is linked or approved. */
   kycTier?: 'T1' | 'T2';
+  /** A later, linked entry took this one's place (T-2310); absent otherwise. */
+  replaced?: true;
 }
 
 export interface KybCheck {
@@ -189,7 +191,8 @@ export class InstitutionKyb {
 
   /**
    * A board member, control person or signatory, with its audit entry in one transaction. The key is bound to the name, the
-   * roles (in any order) and the party: a retry answers the same person, another person under the key is refused.
+   * roles (in any order) and the party: a retry answers the same person, another person under the key is refused. A party named
+   * by compliance is an account that exists and is not closed when the person is added.
    */
   async addPerson(institutionId: string, input: { fullName: unknown; roles: unknown; partyId?: unknown }, key: string, actor: Approver, now: Date): Promise<KybPerson> {
     await this.requireInstitution(institutionId);
@@ -200,6 +203,11 @@ export class InstitutionKyb {
     if (input.partyId !== undefined && (typeof input.partyId !== 'string' || !isUuidShape(input.partyId))) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid', { field: 'partyId' });
     const partyId = (input.partyId as string | undefined)?.toLowerCase();
     await this.db.transaction(async (tx) => {
+      // An applicant links only their own signed-in account. A key already used answers its person below, whatever became of the account since.
+      if (partyId && actor.role !== 'applicant' && !(await tx.query('select 1 from org.kyb_person where idempotency_key = $1', [key])).rowCount) {
+        const open = await tx.query(`select 1 from identity.user_account where party_id = $1 and status <> 'closed'`, [partyId]);
+        if (!open.rowCount) throw new DomainError('VALIDATION_FAILED', 'partyId is not an open account', { field: 'partyId' });
+      }
       const id = uuidv7(now);
       const done = await tx.query('insert into org.kyb_person (id, institution_id, idempotency_key, full_name, roles, party_id, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (idempotency_key) do nothing', [id, institutionId, key, fullName, roles, partyId ?? null, actor.partyId, now]);
       // The entry names the person by id only.
@@ -363,7 +371,7 @@ export class InstitutionKyb {
     for (const kind of ['registry', 'identifier'] as const) if (own(kind)?.result !== 'clear') out.push(`${kind}_not_clear`);
     const exempt = own('exempt_status')?.result;
     if (exempt !== 'clear' && exempt !== 'excepted') out.push('exempt_status_not_shown');
-    const replaced = new Set(people.filter((p, i) => replacedBy(people, i)).map((p) => p.id));
+    const replaced = new Set(people.filter((p) => p.replaced).map((p) => p.id));
     const subjects = [undefined, ...people.map((p) => p.id)];
     for (const subject of subjects) {
       for (const kind of SCREENING) {
@@ -433,11 +441,12 @@ export class InstitutionKyb {
   private async people(institutionId: string, client: SqlClient = this.db): Promise<KybPerson[]> {
     const r = await client.query<PersonRow>(
       `select p.id, p.institution_id, p.full_name, p.roles, p.party_id,
-              (select max(s.tier) from identity.kyc_session s where s.party_id = p.party_id and s.status = 'approved') as kyc_tier
+              (select max(s.tier) from identity.kyc_session s where s.party_id = p.party_id and s.status = 'approved') as kyc_tier,
+              exists (select 1 from identity.staff_account a where a.id = p.created_by) as by_staff
          from org.kyb_person p where p.institution_id = $1 order by p.created_at, p.id`,
       [institutionId],
     );
-    return r.rows.map(toPerson);
+    return r.rows.map((row, i) => ({ ...toPerson(row), ...(isReplaced(r.rows, i) ? { replaced: true as const } : {}) }));
   }
 
   /** The latest check per (kind, person), with its disposition; or one check by id. */
@@ -480,14 +489,12 @@ export class InstitutionKyb {
 }
 
 /**
- * The entry that took the place of `people[i]`, people in the order they were added: a later, linked one with the same name and the
- * same roles, for an unlinked one (T-2310). People are insert-only, so this is how an account is linked later. The console marks the
- * same entries (`replacedPeople` in apps/admin/src/institutions/kyb.ts).
+ * Whether a later entry took the place of `rows[i]`, rows in the order they were added: one with a linked account, added by staff, with
+ * the same name and the same roles, for an unlinked one (T-2310). People are insert-only, so this is how an account is linked later.
  */
-function replacedBy(people: readonly KybPerson[], i: number): KybPerson | undefined {
-  const p = people[i]!;
-  if (p.partyId) return undefined;
-  return people.slice(i + 1).find((q) => q.partyId && q.fullName === p.fullName && q.roles.length === p.roles.length && p.roles.every((r) => q.roles.includes(r)));
+function isReplaced(rows: readonly PersonRow[], i: number): boolean {
+  const p = rows[i]!;
+  return !p.party_id && rows.slice(i + 1).some((q) => q.party_id && q.by_staff && q.full_name === p.full_name && q.roles.length === p.roles.length && p.roles.every((r) => q.roles.includes(r)));
 }
 
 function refuseAnother(made: Asked, asked: Asked): void {
@@ -505,6 +512,8 @@ interface PersonRow {
   roles: PersonRole[];
   party_id: string | null;
   kyc_tier?: 'T1' | 'T2' | null;
+  /** Added by staff, which for this record is compliance, and not from an institution's application. */
+  by_staff?: boolean;
 }
 
 interface DecisionRow {
