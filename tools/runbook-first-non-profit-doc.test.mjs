@@ -88,9 +88,9 @@ test('in production the cards a flag rests on stand before it', () => {
   const list = steps(section(read(RUN_FILE), 'Production, in order'));
   const need = {
     'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299'],
-    'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311'],
-    'phase1.joinPage': ['T-2291', 'T-2297', 'T-2300', 'T-2317'],
-    'institutions.perDiemFunding': ['T-2304', 'T-2305'],
+    'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2291', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311'],
+    'phase1.joinPage': ['T-2297', 'T-2300', 'T-2317'],
+    'institutions.perDiemFunding': ['T-2304', 'T-2305', 'T-2320'],
   };
   for (const [flag, names] of Object.entries(need)) for (const c of names) assertBeforeFlag(list, c, flag);
   const application = list.findIndex((s) => /`\/us-banking`/.test(s));
@@ -102,8 +102,9 @@ test('in production the cards a flag rests on stand before it', () => {
 test('staging names what must be deployed before its first step, and checks the SQL before the first flag', () => {
   const s = section(read(RUN_FILE), 'Staging, in order');
   const intro = s.slice(0, s.indexOf('\n1. '));
-  for (const c of ['T-2279', 'T-2280', 'T-2290', 'T-2298', 'T-2299', 'T-2304', 'T-2305', 'T-2310']) assert.ok(intro.includes(c), `${c} is not named`);
+  for (const c of ['T-2279', 'T-2280', 'T-2290', 'T-2298', 'T-2299', 'T-2304', 'T-2305', 'T-2310', 'T-2320']) assert.ok(intro.includes(c), `${c} is not named`);
   const list = steps(s);
+  assert.ok(list[stepOf(list, 'institutions.perDiemFunding')].split('Turn on `')[0].includes('T-2320'), 'the funding step does not name T-2320 before its flag');
   const sql = list.findIndex((x) => x.includes('answers 0 and 0'));
   assert.ok(sql >= 0 && sql < stepOf(list, 'institutions.usBanking'));
 });
@@ -122,7 +123,7 @@ test('the triggers name the cards of their step and this runbook, and the flags 
   const flags = registry();
   const need = {
     'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299', 'contract suite'],
-    'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311', 'T-2031', 'T-2040', 'T-2044', 'T-1960', 'T-2041', 'T-2047', 'T-2048', 'T-2049'],
+    'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2291', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311', 'T-2031', 'T-2040', 'T-2044', 'T-1960', 'T-2041', 'T-2047', 'T-2048', 'T-2049'],
     'phase1.joinPage': ['T-2073 to T-2082', 'T-2092', 'T-2291', 'T-2297', 'T-2300', 'T-2317'],
   };
   for (const [key, words] of Object.entries(need)) {

@@ -19,7 +19,7 @@ Reading only; nothing here changes anything.
 5. On `/ops?status=open`, check that no case of the kinds under "Stop and go back" is open.
 
 ## Staging, in order
-Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305 and T-2310 deployed, with the institution's market set (T-2299). Every person is a test person with made-up details.
+Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2310 and T-2320 deployed, with the institution's market set (T-2299). Every person is a test person with made-up details.
 
 1. **The bank.** The bank is chosen with the sandbox binding, and its secrets are loaded (`docs/setup/deploy.md`, `docs/setup/secrets.md`). The jobs of T-2298 cover the institution's market. `PERDIEM_TEST_ENROLMENTS` is not set.
    Seen: the API and the worker start, and the smoke test of the deploy is green.
@@ -39,7 +39,7 @@ Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305 and T-2310 deployed
    Seen: the request is approved, the person's page says that the per-diem account is open, and no case of the kinds under "Stop and go back" opened.
 9. **The person signs in.** Without T-2302 and T-2303 deployed, wait out the recovery hold after the first sign-in before this step's card actions. The person opens the account in the app, freezes the card and unfreezes it.
    Seen: the account and its card are shown, the card reads Frozen, then Active.
-10. **Funding.** Turn on `institutions.perDiemFunding`. Finance makes a one-time allowance for this one person with the smallest amount, and presses "Run with passkey" once.
+10. **Funding.** T-2320, the nightly match of a per-diem credit to its transfer, is deployed. Turn on `institutions.perDiemFunding`. Finance makes a one-time allowance for this one person with the smallest amount, and presses "Run with passkey" once.
     Seen: the run says one beneficiary paid, and the person's account shows the credit once. After a reload of both pages it is still there once.
 11. **Off and on again.** Turn each flag off and on again once, in the reverse order: `institutions.perDiemFunding`, `phase1.joinPage`, `wallet.perDiem`, `institutions.usBanking`. Look at the app and the institution console each time a flag is off.
     Seen: with a flag off its own screens answer that they are not available, with no error page. With it on again the same account, card and balance are back, and nothing was paid twice.
@@ -55,13 +55,13 @@ No step starts before the cards it names are merged and deployed, and applied wh
    Seen: the night is clean, as in step 3 of staging.
 4. **The institution.** T-2310 and T-2311 are deployed. The institution, its staff and its KYB are done as in steps 4 and 5 of staging. Then its admin starts the application on `/us-banking`, under its own US entity and through the bank's own form.
    Seen: KYB is approved. The US bank account page says approved; until it does, step 5 does not start.
-5. **The per-diem and its card.** T-2279, T-2280, T-2290, T-2302 and T-2303 are deployed, and an app build with T-2303 is in the stores. T-2292 comes before any holder of 14 to 17, and is a prerequisite of this step. The SQL check of RUN-18 is run again. Turn on `wallet.perDiem`, and no other wallet flag.
+5. **The per-diem and its card.** T-2279, T-2280, T-2290, T-2302 and T-2303 are deployed, and an app build with T-2303 is in the stores. T-2292 comes before any holder of 14 to 17, and is a prerequisite of this step; it is built on T-2291, which is deployed with it. The SQL check of RUN-18 is run again. Turn on `wallet.perDiem`, and no other wallet flag.
    Seen: the SQL check answered 0 and 0 before the switch-on, the flag's page says on, and every other wallet flag is off.
-6. **The join page.** T-2291, T-2297 and T-2300 are deployed with the cards of step 5, and last T-2317, which lets the flag act in production. Only after T-2317 is deployed: Turn on `phase1.joinPage`.
+6. **The join page.** T-2297 and T-2300 are deployed with the cards of step 5, and last T-2317, which lets the flag act in production. Only after T-2317 is deployed: Turn on `phase1.joinPage`.
    Seen: `/roster/join` opens for the institution's finance and admin staff.
 7. **One person.** The institution adds one person, approves the request and opens the account. The person signs in with the app from the store.
    Seen: the per-diem account is open, and the person sees the account and its card.
-8. **Funding.** T-2304 and T-2305 are deployed. Turn on `institutions.perDiemFunding`. Finance funds the one account, once.
+8. **Funding.** T-2304, T-2305 and T-2320 are deployed. Turn on `institutions.perDiemFunding`. Finance funds the one account, once.
    Seen: the run says one beneficiary paid, and the person's account shows the credit once.
 9. **More people.** Wait for two nights of `us-banking-recon`, then add the next people as in step 7.
    Seen: both nights are clean, as in step 3 of staging, and no case of the kinds below is open.
