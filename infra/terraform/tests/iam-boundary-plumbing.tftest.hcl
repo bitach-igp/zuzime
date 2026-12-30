@@ -703,6 +703,7 @@ run "prod_certificate_and_database_group" {
     account_id              = "333333333333"
     shared_account_id       = "222222222222"
     hosted_zone_id          = "Z0000000000000000000"
+    member_app_url          = "https://app.zuz.example"
     ecr_registry            = "222222222222.dkr.ecr.eu-west-1.amazonaws.com"
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
@@ -739,6 +740,7 @@ run "prod_module_roles_carry_prod_boundary" {
     account_id              = "333333333333"
     shared_account_id       = "222222222222"
     hosted_zone_id          = "Z0000000000000000000"
+    member_app_url          = "https://app.zuz.example"
     ecr_registry            = "222222222222.dkr.ecr.eu-west-1.amazonaws.com"
     image_tag               = "abc1234"
     image_digests           = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }

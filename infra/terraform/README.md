@@ -95,6 +95,8 @@ through the same DNS records (T-1307).
    output) stays where `release.yml` pushes and scans. Staging also takes `preview_ecr_registry` (that source registry host, required): previews pull `zuz-preview/*`, which is not replicated.
    Later applies (and all CI applies) use the default `zuz-deploy`, which the CI roles may
    assume (prod's only the prod CI role, T-0070). Prod additionally takes `break_glass_principal_arns`.
+   Prod also requires `member_app_url` (T-2187), the https origin the member app's web site is served on, in every plan and apply: it has
+   no default. Its value goes in prod's tfvars, never in this repository.
 
    **Prod's guarded set (T-1302, T-1326, T-1387).** `zuz-deploy`, its `PowerUserAccess` attachment, its inline policies `zuz-iam-scope`,
    `zuz-prod-pipeline-guard` and `zuz-prod-legacy-fence`, the managed fence policies `zuz-prod-tag-fence`, `zuz-prod-service-fence` and
