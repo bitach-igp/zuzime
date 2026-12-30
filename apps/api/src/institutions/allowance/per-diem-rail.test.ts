@@ -22,9 +22,9 @@ import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
-import { PostgresAllowanceActivities, paymentConflictKey, PAYMENT_CONFLICT_CASE } from './activities.ts';
+import { MEMBERS_KIND, PostgresAllowanceActivities, paymentConflictKey, PAYMENT_CONFLICT_CASE } from './activities.ts';
 import { resumePendingAllowances } from './resume.ts';
-import { preview, run, transferKey, workflowId } from './workflow.ts';
+import { preview, run, transferKey, workflowId, type Preview } from './workflow.ts';
 
 const NOW = new Date('2026-12-08T08:00:00Z');
 const PROVIDER = 'simulator';
@@ -455,6 +455,123 @@ describe('who a per-diem run pays (T-2304, TST-INS-029, REQ-INS-029)', () => {
     expect(await acts.latestAttempt(s.wf)).toBe(0);
     expect(await payment(s, a)).toMatchObject({ status: 'paid' });
     expect(await payment(s, late)).toBeUndefined();
+  });
+});
+
+describe('a per-diem start lists its members again under its locks (T-2304, TST-INS-029, REQ-INS-029)', () => {
+  const ask = (s: School) => run(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE, uuidv7());
+  const listed = async (s: School) => (await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE)).members.map((m) => m.memberPartyId);
+  const stored = async (s: School) => (await db.query<{ value: string }>('select value from ops.workflow_marker where kind = $1 and subject_id = $2', [MEMBERS_KIND(DATE), s.scheduleId])).rows.map((r) => JSON.parse(r.value) as string[]);
+  const fullRow = async (s: School) => (await db.query('select * from org.allowance_run where workflow_id = $1', [s.wf])).rows[0];
+  /** The run as one that started before its members were stored: every other record of it stays. */
+  const forgetMembers = async (s: School) => {
+    await db.query('alter table ops.workflow_marker disable trigger user');
+    await db.query('delete from ops.workflow_marker where kind = $1 and subject_id = $2', [MEMBERS_KIND(DATE), s.scheduleId]);
+    await db.query('alter table ops.workflow_marker enable trigger user');
+    expect(await stored(s)).toEqual([]);
+  };
+  const later = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    clock = new Date(NOW.getTime() + 61 * 60_000);
+    try {
+      return await fn();
+    } finally {
+      clock = NOW;
+    }
+  };
+
+  it('a closed date with no stored members: asked again, verified members with an account are not in it and nobody new is paid', async () => {
+    const s = await school();
+    const a = await student(s);
+    await ask(s);
+    await forgetMembers(s);
+    const v = await student(s, true, 'verified');
+    sim.moves = [];
+    expect(await listed(s)).toEqual([a.party]);
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 1, total: usd(2_500n) });
+    expect(await stored(s)).toEqual([[a.party]]);
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 1 });
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await payment(s, v)).toBeUndefined();
+    expect(await bal(v.account!)).toBe(0n);
+  });
+
+  it('a date that started and stopped part way with no stored members: the takeover pays the active member it had not reached, and no verified one', async () => {
+    const s = await school();
+    const [a, b] = [await student(s), await student(s)];
+    const attempt = await acts.startRun(await preview(acts, s.scheduleId, DATE));
+    await acts.payMember(s.wf, keyOf(s, a), a.party, usd(2_500n), attempt);
+    await forgetMembers(s);
+    const v = await student(s, true, 'verified');
+    expect(await later(() => ask(s))).toMatchObject({ status: 'completed', paid: 2, total: usd(5_000n) });
+    expect((await stored(s))[0]!.sort()).toEqual([a.party, b.party].sort());
+    expect(await bal(b.account!)).toBe(2_500n);
+    expect(await payment(s, v)).toBeUndefined();
+    expect(await bal(v.account!)).toBe(0n);
+  });
+
+  it('a verified member who already has a payment in such a date stays in it, by a payment row or by a transfer alone', async () => {
+    const s = await school();
+    const [row, leg] = [await student(s), await student(s)];
+    const attempt = await acts.startRun(await preview(acts, s.scheduleId, DATE));
+    await acts.recordPayment(s.wf, row.party, keyOf(s, row), 'failed', 1, undefined, 'per_diem_off', attempt);
+    sim.pendingPayment(keyOf(s, leg));
+    await acts.payMember(s.wf, keyOf(s, leg), leg.party, usd(2_500n), attempt);
+    await forgetMembers(s);
+    await db.query(`update org.member set status = 'verified' where institution_id = $1`, [s.id]);
+    await student(s, true, 'verified');
+    expect((await listed(s)).sort()).toEqual([row.party, leg.party].sort());
+  });
+
+  it('a wider list is refused for a date with no stored members, and is not stored', async () => {
+    const s = await school();
+    const a = await student(s);
+    await ask(s);
+    await forgetMembers(s);
+    const v = await student(s, true, 'verified');
+    const wide = await preview(acts, s.scheduleId, DATE);
+    expect(wide.members).toHaveLength(2);
+    await expect(acts.startRun(wide)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await stored(s)).toEqual([]);
+    expect(await acts.latestAttempt(s.wf)).toBe(0);
+    expect(await payment(s, a)).toMatchObject({ status: 'paid' });
+    expect(await payment(s, v)).toBeUndefined();
+  });
+
+  it('a list made for the ledger rail does not start on the per-diem rail: 409 and nothing stored; the next request pays everyone', async () => {
+    const s = await school();
+    const a = await student(s);
+    const v = await student(s, true, 'verified');
+    flagOn = false;
+    let p: Preview;
+    try {
+      p = await preview(acts.forRun(s.scheduleId, DATE), s.scheduleId, DATE);
+    } finally {
+      flagOn = true;
+    }
+    expect(p.members).toEqual([{ memberPartyId: a.party }]);
+    await expect(acts.startRun(p)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await stored(s)).toEqual([]);
+    expect(await acts.railOf(s.wf)).toBeUndefined();
+    expect(await acts.latestAttempt(s.wf)).toBeUndefined();
+    expect(await runRow(s)).toMatchObject({ status: 'preview' });
+    expect(await ask(s)).toMatchObject({ status: 'completed', paid: 2 });
+    expect(await bal(v.account!)).toBe(2_500n);
+  });
+
+  it('a narrower list than the stored one is refused: the run row and the unpaid member stay as they were, and the takeover pays them', async () => {
+    const s = await school();
+    const [a, b] = [await student(s), await student(s, true, 'verified')];
+    const p = await preview(acts, s.scheduleId, DATE);
+    const narrow = { ...p, members: [{ memberPartyId: a.party }], memberCount: 1, total: usd(2_500n) };
+    await acts.startRun(p);
+    const before = await fullRow(s);
+    await later(async () => {
+      await expect(acts.startRun(narrow)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await fullRow(s)).toEqual(before);
+      expect(await acts.latestAttempt(s.wf)).toBe(0);
+      expect(await ask(s)).toMatchObject({ status: 'completed', paid: 2 });
+    });
+    expect(await bal(b.account!)).toBe(2_500n);
   });
 });
 

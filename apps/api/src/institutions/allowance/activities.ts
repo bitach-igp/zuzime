@@ -23,7 +23,7 @@ import { PERDIEM_ACCOUNT_REF } from '../../wallet/member-accounts.ts';
 import { creditPerDiem } from '../../wallet/per-diem-credit.ts';
 import { owedByRun, type InstitutionCredit } from '../credit.ts';
 import type { KybGate } from '../kyb-gate.ts';
-import { AttemptSuperseded, PaymentRejected, type AttemptEnd, type AllowanceActivities, type Preview, type RunSummary } from './workflow.ts';
+import { AttemptSuperseded, PaymentRejected, transferKey, workflowId, type AttemptEnd, type AllowanceActivities, type Preview, type RunSummary } from './workflow.ts';
 
 export const ALLOWANCE_JOURNAL_KIND = 'allowance';
 /** The case a per-diem payment opens when its key was used with different input (T-1291). */
@@ -213,15 +213,15 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return this.listOn(await this.chooseRail(institutionId, this.db), institutionId, filter);
   }
 
-  private async listOn(rail: AllowanceRail, institutionId: string, filter: readonly string[]) {
-    const parties = (await this.payable(institutionId, filter, rail)).map((x) => x.partyId);
+  private async listOn(rail: AllowanceRail, institutionId: string, filter: readonly string[], client: SqlClient = this.db) {
+    const parties = (await payableMembers(client, institutionId, filter, rail, this.rails?.provider)).map((x) => x.partyId);
     // The per-diem rail pays a person once, whatever the number of their enrolments here.
     return (rail === 'per_diem' ? [...new Set(parties)] : parties).map((memberPartyId) => ({ memberPartyId }));
   }
 
-  /** The enrolments a schedule over `parties` (empty: everyone) pays, on the rail the institution is on now unless `rail` is given. */
-  async payable(institutionId: string, parties: readonly string[], rail?: AllowanceRail): Promise<PayableRow[]> {
-    return payableMembers(this.db, institutionId, parties, rail ?? (await this.chooseRail(institutionId, this.db)), this.rails?.provider);
+  /** The enrolments a schedule over `parties` (empty: everyone) pays, on the rail the institution is on now. */
+  async payable(institutionId: string, parties: readonly string[]): Promise<PayableRow[]> {
+    return payableMembers(this.db, institutionId, parties, await this.chooseRail(institutionId, this.db), this.rails?.provider);
   }
 
   /** The rail the institution is on now, and how many members each of these cohorts pays today on it, in order. */
@@ -237,16 +237,30 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
    * members it started with, so nobody who becomes payable later joins it.
    */
   forRun(scheduleId: string, runDate: string): PostgresAllowanceActivities {
-    const listMembers = async (institutionId: string, filter: readonly string[]) => {
-      const started = await this.startedMembers(this.db, scheduleId, runDate);
-      return started ? started.map((memberPartyId) => ({ memberPartyId })) : this.listOn(await this.railFor({ scheduleId, runDate }), institutionId, filter);
-    };
+    const listMembers = async (institutionId: string, filter: readonly string[]) =>
+      this.runMembers(this.db, { scheduleId, runDate }, await this.railFor({ scheduleId, runDate }), institutionId, filter);
     return Object.create(this, { listMembers: { value: listMembers } }) as PostgresAllowanceActivities;
   }
 
-  private async startedMembers(client: SqlClient, scheduleId: string, runDate: string): Promise<string[] | undefined> {
-    const v = await getMarker(client, MEMBERS_KIND(runDate), scheduleId);
-    return v === undefined ? undefined : (JSON.parse(v) as string[]);
+  /**
+   * The members of one run on `rail`. A per-diem run lists the ones its first start stored. One that started before they were stored lists the
+   * `active` members, as it did then, and a `verified` one only when this run already has a payment for them.
+   */
+  private async runMembers(client: SqlClient, run: { scheduleId: string; runDate: string }, rail: AllowanceRail, institutionId: string, filter: readonly string[]) {
+    if (rail === 'ledger') return this.listOn(rail, institutionId, filter, client);
+    const stored = await getMarker(client, MEMBERS_KIND(run.runDate), run.scheduleId);
+    if (stored !== undefined) return (JSON.parse(stored) as string[]).map((memberPartyId) => ({ memberPartyId }));
+    const all = await this.listOn(rail, institutionId, filter, client);
+    if ((await this.latestAttemptIn(client, run.scheduleId, run.runDate)) === undefined) return all;
+    const active = new Set((await this.listOn('ledger', institutionId, filter, client)).map((m) => m.memberPartyId));
+    const wf = workflowId(run.scheduleId, run.runDate);
+    const keys = new Map(all.map((m) => [transferKey(wf, m.memberPartyId), m.memberPartyId]));
+    const paid = await client.query<{ key: string }>(
+      `select transfer_key as key from org.allowance_payment where workflow_id = $1 union select idempotency_key from ops.transfer where kind = 'allowance' and idempotency_key = any($2::text[])`,
+      [wf, [...keys.keys()]],
+    );
+    const has = new Set(paid.rows.map((x) => keys.get(x.key)));
+    return all.filter((m) => active.has(m.memberPartyId) || has.has(m.memberPartyId));
   }
 
   async recordRun(p: Preview, status: 'preview' | 'awaiting_second_approval' | 'running' | 'completed' | 'failed', extra: { failures?: number; attempt?: number } = {}): Promise<AttemptEnd | void> {
@@ -333,7 +347,7 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
         await this.rails!.kyb.require(institutionId, 'allowances', tx);
         const c = await tx.query<{ currency: Currency }>('select currency from org.allowance_schedule where id = $1', [p.scheduleId]);
         if (c.rows[0]?.currency !== 'USD') throw new DomainError('VALIDATION_FAILED', 'per-diem allowances are in USD');
-        await this.keepMembers(tx, p);
+        await this.keepMembers(tx, institutionId, p);
       } else {
         await this.refuseVerified(tx, institutionId, p);
         // A rerun owes only the members it has not paid yet.
@@ -347,12 +361,16 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     });
   }
 
-  /** The first start stores the run's members (T-2304); a later one may name only those. A list read before the first start committed may not. */
-  private async keepMembers(tx: SqlClient, p: Preview): Promise<void> {
-    const parties = p.members.map((m) => m.memberPartyId);
-    const started = await this.startedMembers(tx, p.scheduleId, p.runDate);
-    if (!started) await putMarker(tx, { kind: MEMBERS_KIND(p.runDate), subjectId: p.scheduleId, value: JSON.stringify(parties) });
-    else if (parties.some((x) => !started.includes(x))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The members of this run changed; try again');
+  /**
+   * The members of this start are listed again under its locks (T-2304), and `p` must name exactly those: a list read on the other rail, or before
+   * another start, a new account or a removal, is refused whole. The first start to pass stores them.
+   */
+  private async keepMembers(tx: SqlClient, institutionId: string, p: Preview): Promise<void> {
+    const s = await tx.query<{ member_filter: string[] }>('select member_filter from org.allowance_schedule where id = $1', [p.scheduleId]);
+    const now = (await this.runMembers(tx, p, 'per_diem', institutionId, s.rows[0]?.member_filter ?? [])).map((m) => m.memberPartyId).sort();
+    const named = p.members.map((m) => m.memberPartyId).sort();
+    if (named.length !== now.length || named.some((x, i) => x !== now[i])) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The members of this run changed; try again');
+    await putMarker(tx, { kind: MEMBERS_KIND(p.runDate), subjectId: p.scheduleId, value: JSON.stringify(now) });
   }
 
   /** A list made for the per-diem rail is not paid on the ledger (T-2304): the rail turned between the preview and this start. */

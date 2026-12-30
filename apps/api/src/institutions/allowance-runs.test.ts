@@ -453,7 +453,7 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     const make = (memberIds: string[]) =>
       dispatch(pd, { method: 'POST', url: `/v1/institutions/${inst.id}/allowance-schedules`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `sched-${uuidv7()}`, 'x-step-up': pdStepUp }, rawBody: JSON.stringify({ name: 'Listed', amount: { minor: '2500', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'listed', memberIds } }), now: NOW });
     expect(await make([ids[0], ids[1]])).toMatchObject({ status: 201, body: { rail: 'per_diem', cohort: { kind: 'listed', memberCount: 2 } } });
-    for (const other of [ids[2], ids[3], ids[4]]) expect(await make([ids[0], ids[1], other])).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', notActive: [other] } });
+    for (const other of [ids[2], ids[3], ids[4]]) expect(await make([ids[0], ids[1], other])).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', notActive: [other], detail: 'Every listed member must be one this schedule can pay' } });
   });
 
   it('an ILS schedule on the per-diem rail is refused 422 on the dry run and on the run, and no approval is asked for', async () => {

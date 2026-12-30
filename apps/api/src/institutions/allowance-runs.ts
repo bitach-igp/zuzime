@@ -210,7 +210,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         const listed = new Set(body.memberIds);
         const found = new Map((await d.activities.payable(institutionId, [])).filter((x) => listed.has(x.enrolmentId)).map((x) => [x.enrolmentId, x.partyId]));
         if (found.size !== listed.size) {
-          throw new DomainError('VALIDATION_FAILED', 'Every listed member must be an active member of this institution', { notActive: body.memberIds.filter((x) => !found.has(x)) });
+          throw new DomainError('VALIDATION_FAILED', 'Every listed member must be one this schedule can pay', { notActive: body.memberIds.filter((x) => !found.has(x)) });
         }
         parties = [...found.values()].sort();
       }

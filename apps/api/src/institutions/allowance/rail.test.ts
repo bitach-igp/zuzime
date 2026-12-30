@@ -60,6 +60,7 @@ async function setup(currency: Currency = 'USD', date = '2026-12-10', kyb = true
   if (kyb) await decideKyb(db, id);
   const member = uuidv7();
   await accounts.provisionMember(member);
+  await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [uuidv7(), id, member]);
   const scheduleId = uuidv7();
   await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', 2500, $3, 'weekly', $4, $5)`, [scheduleId, id, currency, JSON.stringify([member]), uuidv7()]);
   const p: Preview = { workflowId: workflowId(scheduleId, date), scheduleId, runDate: date, memberCount: 1, total: money(2500n, currency), members: [{ memberPartyId: member }], requiresSecondApproval: false };
@@ -252,6 +253,7 @@ describe('who the ledger rail pays is unchanged (T-2304, TST-INS-029, TST-INS-00
   /** An institution with one member per status, each verified and active one holding a per-diem account, and a schedule over everyone. */
   async function roster() {
     const s = await setup();
+    await db.query('delete from org.member where institution_id = $1', [s.id]);
     await db.query(`update org.allowance_schedule set member_filter = '[]' where id = $1`, [s.scheduleId]);
     const party: Record<string, string> = {};
     for (const status of ['invited', 'verified', 'active', 'removed']) {
