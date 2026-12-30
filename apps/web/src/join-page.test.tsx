@@ -51,6 +51,17 @@ describe('the join page copy (TST-INS-031)', () => {
     }
   });
 
+  it('says that a person must be 14 or older, on the page in both languages, and no other line names an age (T-2291)', () => {
+    expect(JOIN_COPY.en.minimumAge).toBe('You must be 14 or older to join.');
+    expect(JOIN_COPY.he.minimumAge).toBe('ההצטרפות היא מגיל 14 ומעלה.');
+    for (const lang of LANGS) {
+      expect(attrsOf(section(lang), 'data-minimum-age')).toEqual([JOIN_COPY[lang].minimumAge]);
+      const { minimumAge, categories, ...rest } = JOIN_COPY[lang];
+      for (const line of [...Object.values(rest), ...Object.values(categories)]) expect(line).not.toMatch(/\b1[3-9]\b|years old|\badult|\bage\b|\bolder\b|גיל|מבוגר|קטין/i);
+      expect(section(lang).replaceAll(minimumAge, '')).not.toMatch(/\b1[48]\b|adult/i);
+    }
+  });
+
   it('never names the banking partner', () => {
     expect(JSON.stringify(JOIN_COPY)).not.toMatch(/crowded/i);
     expect(html).not.toMatch(/crowded/i);

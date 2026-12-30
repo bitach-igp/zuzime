@@ -302,11 +302,12 @@
         show('phone');
         return say('ended');
       }
-      if (a.status === 422 && a.body.reason === 'adult_required') {
+      // `adult_required` is the name an API from before T-2291 gives it: the site and the API are deployed apart.
+      if (a.status === 422 && (a.body.reason === 'under_minimum_age' || a.body.reason === 'adult_required')) {
         session = undefined; // the API has ended it
         empty(DETAILS);
         show('phone');
-        return say('adult');
+        return say('minimum-age');
       }
       if (a.status === 422 && DETAILS.indexOf(a.body.field) !== -1) {
         show('details');

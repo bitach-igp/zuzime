@@ -166,7 +166,7 @@ function Steps({ lang, notice }: { lang: Lang; notice: JoinNoticeVersion }) {
         data-offline={c.offline}
         data-server={c.server}
         data-ended={c.ended}
-        data-adult={c.adult}
+        data-minimum-age={c.minimumAge}
       />
     </>
   );

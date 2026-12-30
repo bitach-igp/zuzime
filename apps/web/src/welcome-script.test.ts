@@ -435,11 +435,12 @@ describe('welcome.js: the details (TST-INS-031)', () => {
     expect([p.step(), p.error('email'), p.typed()]).toEqual(['details', en.emailError, DETAILS]);
   });
 
-  it('someone under 18 gets the refusal line, the details are cleared in both languages, and a new code is needed', async () => {
-    const p = await atPartner(problem(422, 'VALIDATION_FAILED', { field: 'dateOfBirth', reason: 'adult_required' }));
+  // `adult_required` is what an API from before T-2291 answers: the site and the API are deployed apart.
+  it.each(['under_minimum_age', 'adult_required'])('%s: the refusal line shows, the details are cleared in both languages, and a new code is needed', async (reason) => {
+    const p = await atPartner(problem(422, 'VALIDATION_FAILED', { field: 'dateOfBirth', reason }));
     await p.language('he');
     await p.send();
-    expect([p.step(), p.status('en'), p.status('he')]).toEqual(['phone', en.adult, JOIN_COPY.he.adult]);
+    expect([p.step(), p.status('en'), p.status('he')]).toEqual(['phone', en.minimumAge, JOIN_COPY.he.minimumAge]);
     expect([p.typed('en'), p.typed('he')]).toEqual([EMPTY, EMPTY]);
   });
 
