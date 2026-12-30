@@ -403,6 +403,38 @@ describe('US funding is judged again before every send (T-0658, REQ-INS-024, REQ
     expect(await view('subFin1', SUB, r.id)).toMatchObject({ status: 'deposit_pending', depositId: expect.any(String) });
     expect(await events(r.id, 'send_unknown')).toBe(0);
   });
+
+  it("a US institution's request is sent and then read by the sweep whose list has US, once, through the US binding, and by no other (T-2298, TST-INS-022)", async () => {
+    const r = await asked('ownFin1', OWN, 360_000n, 'fund-key-0075');
+    const send = vi.spyOn(sim(host), 'sendAch').mockRejectedValueOnce(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down'));
+    await approve('ownFin2', OWN, r.id);
+    const STALE = new Date(NOW.getTime() + 11 * 60_000);
+    const { usFunding } = main.services;
+    await db.query(`update org.institution set market = 'US' where id = $1`, [OWN]);
+    const resolve = vi.spyOn(host.registry, 'resolve');
+    try {
+      await usFunding.sweep(['IL'], STALE);
+      expect(await view('ownFin1', OWN, r.id)).toMatchObject({ status: 'sending' });
+      expect(send).toHaveBeenCalledTimes(1);
+      resolve.mockClear();
+      await usFunding.sweep(['IL', 'US'], STALE);
+      expect(await view('ownFin1', OWN, r.id)).toMatchObject({ status: 'in_transit' });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(resolve).toHaveBeenCalledWith('institution-banking', 'US');
+      const ref = (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'institution_us_funding' and entity_id = $1`, [r.id])).rows[0]!.external_id;
+      const status = vi.spyOn(sim(host), 'achStatus');
+      await usFunding.sweep(['IL'], STALE);
+      expect(status).not.toHaveBeenCalledWith(ref);
+      await usFunding.sweep(['IL', 'US'], STALE);
+      expect(status.mock.calls.filter(([x]) => x === ref)).toHaveLength(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      status.mockRestore();
+    } finally {
+      await db.query(`update org.institution set market = 'IL' where id = $1`, [OWN]);
+      resolve.mockRestore();
+      send.mockRestore();
+    }
+  });
 });
 
 

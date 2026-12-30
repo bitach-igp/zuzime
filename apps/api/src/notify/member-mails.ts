@@ -2,7 +2,8 @@
 // open, one when a payment of theirs on a hosted page is collected. The sweep BODY only: the worker's `per-diem-notices` job runs it. It reads what other
 // services recorded, moves no money and asks no bank.
 //
-// Opened: an enrolment of this market whose account ref is stored under the provider in use and whose newest open attempt is within 48 hours.
+// Opened: an enrolment of an institution of `markets` (T-2298) whose account ref is stored under the provider in use in that institution's market and whose
+// newest open attempt is within 48 hours.
 // Receipt: a load of this market paid on a hosted page whose FIRST step to `pending_hold` or `settled` is within 48 hours, so a held payment is told
 // when it is collected and not again when it is released. It goes to the payer, with the load's own amount.
 //
@@ -25,9 +26,12 @@ export const MEMBER_MAIL_LIMIT = 200;
 export interface MemberMailsDeps {
   db: Database;
   flags: Pick<FeatureFlags, 'isOn'>;
+  /** The market of the process: a load is read by its own market. */
   market: Market;
-  /** The `ops.external_ref` provider name of the per-diem binding in use; `undefined` when none is bound. */
-  provider: () => string | undefined;
+  /** The markets whose institutions' members are told that their account is open; `market` alone when left out. */
+  markets?: readonly Market[];
+  /** The `ops.external_ref` provider name of the per-diem binding in use in an institution's market; `undefined` when none is bound. */
+  provider: (market: Market) => string | undefined;
   noticeGate: Pick<NoticeGate, 'send'>;
 }
 
@@ -55,16 +59,18 @@ export class MemberMails {
     const { db, noticeGate } = this.d;
     const since = new Date(now.getTime() - MEMBER_MAIL_LOOKBACK_MS);
 
+    const markets = this.d.markets ?? [this.d.market];
     const opened = await db.query<Row>(
       `select m.id, m.member_party_id as party_id
          from org.member m
-         join org.institution i on i.id = m.institution_id and i.market = $1
-         join ops.external_ref r on r.entity_type = $2 and r.entity_id = m.id and r.provider = $3
+         join org.institution i on i.id = m.institution_id
+         join unnest($1::text[], $3::text[]) b(market, provider) on b.market = i.market
+         join ops.external_ref r on r.entity_type = $2 and r.entity_id = m.id and r.provider = b.provider
         cross join lateral (select max(a.created_at) as at from ops.workflow_marker a where a.kind = $4 and a.subject_id = m.id) o
         where m.status in ('verified', 'active') and m.member_party_id is not null and o.at >= $5
           and not exists (select 1 from ops.workflow_marker k where k.kind = 'member_mail_opened' and k.subject_id = m.id and k.seq = 0)
         order by o.at, m.id limit $6`,
-      [this.d.market, PERDIEM_ACCOUNT_REF, this.d.provider() ?? null, PERDIEM_OPEN_ATTEMPT, since, MEMBER_MAIL_LIMIT],
+      [markets, PERDIEM_ACCOUNT_REF, markets.map((m) => this.d.provider(m) ?? null), PERDIEM_OPEN_ATTEMPT, since, MEMBER_MAIL_LIMIT],
     );
     out.opened = opened.rows.length;
     for (const row of opened.rows) {

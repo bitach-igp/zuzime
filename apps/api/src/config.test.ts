@@ -129,6 +129,24 @@ describe('API and worker config (T-0020)', () => {
     expect(thrown(() => loadApiConfig(workerEnv)).missing).toEqual(['PORT']);
   });
 
+  it('INSTITUTION_MARKETS (T-2298, TST-INS-022) is the markets whose institutions the worker covers: its own MARKET unless a list that holds it is set', () => {
+    const { PORT: _port, ...workerEnv } = env;
+    const markets = (raw: string, market = 'IL') => loadWorkerConfig({ ...workerEnv, MARKET: market, INSTITUTION_MARKETS: raw }).INSTITUTION_MARKETS;
+    expect(loadWorkerConfig(workerEnv).INSTITUTION_MARKETS).toEqual(['IL']);
+    expect(loadWorkerConfig({ ...workerEnv, MARKET: 'US' }).INSTITUTION_MARKETS).toEqual(['US']);
+    expect(markets('')).toEqual(['IL']);
+    expect(markets('IL,US')).toEqual(['IL', 'US']);
+    expect(markets('IL, US', 'US')).toEqual(['IL', 'US']);
+    for (const bad of ['IL,UK', 'il', 'IL,', ',', 'IL US', 'IL,IL', 'US']) {
+      const e = thrown(() => markets(bad));
+      expect([e.missing, e.invalid.length], bad).toEqual([[], 1]);
+      expect(e.invalid[0], bad).toMatch(/^INSTITUTION_MARKETS: /);
+    }
+    expect(thrown(() => markets('US')).invalid).toEqual(['INSTITUTION_MARKETS: must contain MARKET']);
+    // The API reads no such key.
+    expect(loadApiConfig({ ...env, INSTITUTION_MARKETS: 'IL,US' })).not.toHaveProperty('INSTITUTION_MARKETS');
+  });
+
   it('names every missing value at once, and an empty string counts as missing', () => {
     const e = thrown(() => loadApiConfig({ ...env, DATABASE_URL: undefined, JWT_SIGNING_KEY: '', STAFF_JWKS: undefined }));
     expect([...e.missing].sort()).toEqual(['DATABASE_URL', 'JWT_SIGNING_KEY', 'STAFF_JWKS']);

@@ -45,7 +45,7 @@ const port: KybPort = {
     return answers.map((a, i) => (flooded.has(names[i]!) ? { ...a, matches: many } : a));
   },
 };
-const rescreen = (flags = app.services.flags, at = NOW) => new KybRescreen(db, app.services.institutionKyb, flags, port, 'simulator', 'IL', () => at).run();
+const rescreen = (flags = app.services.flags, at = NOW) => new KybRescreen(db, app.services.institutionKyb, flags, () => ({ port, provider: 'simulator' }), ['IL'], () => at).run();
 
 const refusal = async (p: Promise<unknown>): Promise<DomainError> => {
   const e = await p.then(() => undefined, (x: unknown) => x);
@@ -271,6 +271,36 @@ describe('KybService.peopleAndChecks (cleanup: the rescreen reads only what it u
     const missing = uuidv7();
     expect(await refusal(kyb.record(missing))).toMatchObject({ code: 'NOT_FOUND' });
     expect(await refusal(kyb.peopleAndChecks(missing))).toMatchObject({ code: 'NOT_FOUND' });
+  });
+});
+
+describe('the institutions of each market the worker is told to cover (T-2298, TST-INS-022)', () => {
+  /** An approved US institution. */
+  const usInstitution = async () => {
+    const id = await institution(1n);
+    await db.query(`update org.institution set market = 'US' where id = $1`, [id]);
+    await db.query(`insert into org.kyb_decision (id, institution_id, status, risk, reasons, decided_by, decided_at) values ($1, $2, 'approved', 'medium', '{}', $3, '2024-10-01T08:00:00Z')`, [uuidv7(), id, CLEO.partyId]);
+    return id;
+  };
+
+  it("the rescreen reads a US institution only with US in the list, through the US market's port and under its provider's name", async () => {
+    listed = false;
+    const id = await usInstitution();
+    const screens = { IL: 0, US: 0 };
+    const kybOf = (m: 'IL' | 'US') => ({ port: { ...port, screen: (i: Parameters<KybPort['screen']>[0]) => ((screens[m] += 1), port.screen(i)) }, provider: `kyb-${m}` });
+    const sweep = (markets: readonly ('IL' | 'US')[]) => new KybRescreen(db, app.services.institutionKyb, app.services.flags, kybOf, markets, () => NOW).run();
+    const alone = await sweep(['IL']);
+    expect(screens.US).toBe(0);
+    expect(await count('org.kyb_check where institution_id = $1', [id])).toBe(0);
+    expect(await sweep(['IL', 'US'])).toMatchObject({ institutions: alone.institutions + 1, failed: 0 });
+    expect(screens.US).toBe(1);
+    expect((await app.services.institutionKyb.record(id)).checks.map((c) => [c.kind, c.result, c.provider])).toEqual([['sanctions', 'clear', 'kyb-US']]);
+  });
+
+  it('the refresh runs once for the whole club, so it covers a US institution whatever the list is', async () => {
+    const id = await usInstitution();
+    await new KybRefresh(app.services.institutionKyb, () => NOW).run(NOW);
+    expect(await app.services.institutionKyb.current(id)).toMatchObject({ status: 'approved_with_limits', reasons: ['refresh_overdue'] });
   });
 });
 

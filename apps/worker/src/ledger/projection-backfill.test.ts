@@ -222,4 +222,43 @@ describe('the projection backfill job (T-1440)', () => {
     const home = (await db.query<{ id: string }>(`select id from ledger.projection_account where kind = 'home' and subject_id = $1`, [institution])).rows[0]!.id;
     expect(await sum(home)).toBe(9_000n);
   });
+
+  it("M2 told both markets, the IL job discovers and lists a US institution's account and home under the US binding, on rows of its own market (T-2298)", async () => {
+    const w = await world('2026-12-14T12:00:00Z');
+    const us = uuidv7();
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'US School', 'US')`, [us]);
+    const theirs = await w.account(us); // its refs are under w.provider, which is the US binding's name here
+    w.bank.credit(theirs.accountRef, usd(700n));
+    const sim = new InstitutionBankingSimulator(w.clock);
+    const { entityRef } = await sim.createEntity({ holder: 'institution', institutionId: us, legalName: 'ent_ok US School', ein: '12-3456789', idempotencyKey: `ent-${uuidv7()}` });
+    sim.decide(entityRef);
+    sim.post(entityRef, 'credit', usd(9_000n), 'funding');
+    const [ilBank, ilBanking] = [new Bank(w.clock), new InstitutionBankingSimulator(w.clock)];
+    const homeOf = vi.fn(async (i: string, m: string): Promise<string | undefined> => (i === us && m === 'US' ? `h:${entityRef}` : undefined));
+    const job = (markets?: readonly ('IL' | 'US')[]) =>
+      new ProjectionBackfillJob({
+        db, flags: ON, market: 'IL', ...(markets ? { markets } : {}), homeOf, clock: () => at('2026-12-14T12:00:00Z'),
+        port: (m) => (m === 'US' ? w.bank : ilBank) as MemberAccountPort,
+        provider: (m) => (m === 'US' ? w.provider : `${w.provider}-il`),
+        banking: (m) => (m === 'US' ? sim : ilBanking),
+      });
+    const rows = async () => (await db.query<{ kind: string; market: string; id: string }>(`select kind, market, id from ledger.projection_account where subject_id in ($1, $2) order by kind`, [us, theirs.enrolment])).rows;
+    await expect(job().run()).resolves.toMatchObject({ accounts: 0, posted: 0 });
+    expect(await rows()).toEqual([]);
+    expect(homeOf).not.toHaveBeenCalled();
+    await expect(job(['IL', 'US']).run()).resolves.toMatchObject({ accounts: 2, posted: 2, errors: 0 });
+    const made = await rows();
+    expect(made.map(({ kind, market }) => [kind, market])).toEqual([['home', 'IL'], ['per_diem', 'IL']]);
+    expect(await Promise.all(made.map((r) => sum(r.id)))).toEqual([9_000n, 700n]);
+    expect(ilBank.calls).toEqual([]);
+    await expect(job(['IL', 'US']).run()).resolves.toMatchObject({ accounts: 2, posted: 0 });
+  });
+
+  it('M3 a market of the list with no binding is left out and the other still runs (T-2298)', async () => {
+    const w = await world('2026-12-14T12:00:00Z');
+    const mine = await w.account();
+    const job = new ProjectionBackfillJob({ db, flags: ON, market: 'IL', markets: ['IL', 'US'], port: (m) => (m === 'IL' ? (w.bank as MemberAccountPort) : undefined), provider: () => w.provider, banking: () => undefined, homeOf: async () => undefined, clock: () => at('2026-12-14T12:00:00Z') });
+    await expect(job.run()).resolves.toMatchObject({ accounts: 1, errors: 0 });
+    expect(await w.projection(mine.enrolment)).toBeDefined();
+  });
 });
