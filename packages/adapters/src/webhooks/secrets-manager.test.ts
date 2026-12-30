@@ -13,6 +13,7 @@ const HOUR = 3_600_000;
 const PREFIX = 'test/webhooks';
 const ID = `whe_${'a'.repeat(32)}`;
 const NAME = `${PREFIX}/${ID}`;
+const KEY = 'arn:aws:kms:il-central-1:111111111111:key/00000000-0000-0000-0000-000000000000';
 const MARKER = 'whsec_marker-value';
 
 type Method = keyof SecretsClientLike;
@@ -51,7 +52,7 @@ class FakeSecrets implements SecretsClientLike {
     return held;
   }
 
-  createSecret(input: { Name: string; SecretString: string }) {
+  createSecret(input: { Name: string; SecretString: string; KmsKeyId: string }) {
     return this.call('createSecret', input, () => {
       const held = this.secrets.get(input.Name);
       if (held) throw awsError(held.deletedDate ? 'InvalidRequestException' : 'ResourceExistsException', input);
@@ -119,9 +120,9 @@ class FakeSecrets implements SecretsClientLike {
 function setup() {
   const clock = fixedClock('2026-11-01T10:00:00Z') as AdvanceableClock;
   const fake = new FakeSecrets();
-  const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, clock });
+  const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, kmsKeyId: KEY, clock });
   /** A second process on the same secrets. */
-  const other = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, clock });
+  const other = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, kmsKeyId: KEY, clock });
   return { clock, fake, store, other };
 }
 
@@ -153,7 +154,7 @@ function harness(make: (clock: AdvanceableClock) => WebhookSecretStore) {
   return { clock, requests, secrets, recorded, port, endpoint };
 }
 
-const awsStore = (clock: AdvanceableClock) => new SecretsManagerWebhookSecrets({ client: new FakeSecrets(), prefix: PREFIX, clock });
+const awsStore = (clock: AdvanceableClock) => new SecretsManagerWebhookSecrets({ client: new FakeSecrets(), prefix: PREFIX, kmsKeyId: KEY, clock });
 
 const contracted = new WeakMap<object, ReturnType<typeof harness>>();
 eventsContract(
@@ -274,7 +275,7 @@ describe('SecretsManagerWebhookSecrets: names', () => {
 
   it('refuses a prefix that is not a plain path', () => {
     for (const prefix of ['', '/a', 'a/', 'a//b', 'a b', 'a*', 'a\n', 'a'.repeat(401)]) {
-      expect(() => new SecretsManagerWebhookSecrets({ client: new FakeSecrets(), prefix })).toThrow('prefix');
+      expect(() => new SecretsManagerWebhookSecrets({ client: new FakeSecrets(), prefix, kmsKeyId: KEY })).toThrow('prefix');
     }
   });
 });
@@ -436,7 +437,7 @@ describe('SecretsManagerWebhookSecrets: cache', () => {
   it('reads again when the clock has moved back', async () => {
     let now = Date.parse('2026-11-01T10:00:00Z');
     const fake = new FakeSecrets();
-    const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, clock: { now: () => new Date(now) } });
+    const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, kmsKeyId: KEY, clock: { now: () => new Date(now) } });
     await store.create(ID, 'whsec_one');
     await store.get(ID);
     now -= 1;
@@ -449,7 +450,7 @@ describe('SecretsManagerWebhookSecrets: cache', () => {
     const start = Date.parse('2026-11-01T10:00:00Z');
     let now = start;
     const fake = new FakeSecrets();
-    const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, clock: { now: () => new Date(now) } });
+    const store = new SecretsManagerWebhookSecrets({ client: fake, prefix: PREFIX, kmsKeyId: KEY, clock: { now: () => new Date(now) } });
     await store.create(ID, 'whsec_one');
     await store.get(ID);
     now = start + CACHE_MS;
@@ -513,6 +514,19 @@ describe('SecretsManagerWebhookSecrets: cache', () => {
   });
 });
 
+describe('SecretsManagerWebhookSecrets: the key (T-2186)', () => {
+  it('every secret is created under the given key', async () => {
+    const { fake, store } = setup();
+    await store.create(ID, MARKER);
+    await store.create(`whe_${'b'.repeat(32)}`, MARKER);
+    expect(fake.calls.filter((c) => c.method === 'createSecret').map((c) => c.input['KmsKeyId'])).toEqual([KEY, KEY]);
+  });
+
+  it('a store needs a key', () => {
+    expect(() => new SecretsManagerWebhookSecrets({ client: new FakeSecrets(), prefix: PREFIX, kmsKeyId: '' })).toThrow('key');
+  });
+});
+
 describe('SecretsManagerWebhookSecrets: failures and values', () => {
   const shown = (e: unknown) => `${String(e)} ${JSON.stringify(e)} ${inspect(e, { depth: 10, showHidden: true })}`;
 
@@ -543,7 +557,7 @@ describe('SecretsManagerWebhookSecrets: failures and values', () => {
 
   it.each([`{"current":"${MARKER}`, `"${MARKER}"`, `{"current":7,"keys":[],"x":"${MARKER}"}`, `{"current":"${MARKER}"}`, 'null', `{"current":"${MARKER}","keys":[null]}`, `{"current":"${MARKER}","keys":["${MARKER}"]}`, `{"current":"${MARKER}","keys":[{"hash":7,"at":0}]}`, `{"current":"${MARKER}","keys":[{"hash":"h"}]}`])('a stored value of another shape is PROVIDER_UNAVAILABLE with no value (%#)', async (stored) => {
     const { fake, store } = setup();
-    await fake.createSecret({ Name: NAME, SecretString: stored });
+    await fake.createSecret({ Name: NAME, SecretString: stored, KmsKeyId: KEY });
     const error = await store.get(ID).then(
       () => undefined,
       (e: unknown) => e,
@@ -578,7 +592,7 @@ describe('wrapSecretsManager', () => {
       },
     });
     const calls: [Method, string, object][] = [
-      ['createSecret', 'CreateSecretCommand', { Name: NAME, SecretString: 'v' }],
+      ['createSecret', 'CreateSecretCommand', { Name: NAME, SecretString: 'v', KmsKeyId: KEY }],
       ['getSecretValue', 'GetSecretValueCommand', { SecretId: NAME }],
       ['putSecretValue', 'PutSecretValueCommand', { SecretId: NAME, SecretString: 'v', VersionStages: ['S'] }],
       ['updateSecretVersionStage', 'UpdateSecretVersionStageCommand', { SecretId: NAME, VersionStage: 'S', MoveToVersionId: 'b', RemoveFromVersionId: 'a' }],

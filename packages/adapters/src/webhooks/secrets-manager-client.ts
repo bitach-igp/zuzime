@@ -7,7 +7,8 @@ import { CreateSecretCommand, DeleteSecretCommand, DescribeSecretCommand, GetSec
 const CALL_DEADLINE_MS = 3_000;
 
 export interface SecretsClientLike {
-  createSecret(input: { Name: string; SecretString: string }): Promise<unknown>;
+  /** `KmsKeyId` is the key the secret is kept under; its later versions stay under it. */
+  createSecret(input: { Name: string; SecretString: string; KmsKeyId: string }): Promise<unknown>;
   /** The version labelled AWSCURRENT. */
   getSecretValue(input: { SecretId: string }): Promise<{ VersionId?: string | undefined; SecretString?: string | undefined }>;
   putSecretValue(input: { SecretId: string; SecretString: string; VersionStages: string[] }): Promise<{ VersionId?: string | undefined }>;

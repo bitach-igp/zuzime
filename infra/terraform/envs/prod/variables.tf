@@ -166,6 +166,17 @@ variable "manage_account_public_access_block" {
   default     = false
 }
 
+variable "provider_events" {
+  description = "Which adapter sends outbound webhooks: sim, or in-house (this repository's own, which keeps its signing secrets in Secrets Manager) (T-2186)."
+  type        = string
+  default     = "sim"
+
+  validation {
+    condition     = contains(["sim", "in-house"], var.provider_events)
+    error_message = "provider_events must be sim or in-house."
+  }
+}
+
 # T-2187: required, so a plan asks for it. The rule is staging's (T-2093): one bare https origin, exactly as a browser sends it.
 variable "member_app_url" {
   description = "The https origin the member app's web site is served on, lower case, with nothing after the host. The api and worker build the join page's link, the app's invite links and the assistants' consent address on it. Not a secret."
