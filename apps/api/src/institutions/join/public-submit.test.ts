@@ -255,7 +255,7 @@ describe('the fields (TST-INS-031)', () => {
   it('a minor who also has a bad field is told of the field first, and keeps the session', async () => {
     const l = await confirmed();
     for (const bad of [{ category: 'prince' }, { noticeVersion: 'v0' }, { extra: 1 }]) {
-      const r = await post({ token: l.token, session: l.session, ...DETAILS, dateOfBirth: '2010-05-06', ...bad });
+      const r = await post({ token: l.token, session: l.session, ...DETAILS, dateOfBirth: '2013-05-06', ...bad });
       expect(r).toMatchObject({ status: 422, body: { field: Object.keys(bad)[0] } });
     }
     expect(await sessionLive(l)).toBe(true);
