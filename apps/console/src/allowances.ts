@@ -6,6 +6,7 @@
 // member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does. Its key stays with the
 // name, the amount and the cadence until there is a clear answer (src/keyed.ts, T-2223), so pressing again is the same schedule.
 // Only a run the API answers as completed reads as paid: a running one is still paying.
+// A one-time schedule whose run paid is not offered again (T-2321); the API refuses a second date.
 // Finance stops a schedule from its page (T-1812): asked once to confirm, and an answer that did not arrive is said as such.
 import { format, fromWire, type Money } from '@zuz/domain';
 import { ApiError, type components, type Schemas } from '@zuz/sdk';
@@ -46,6 +47,16 @@ export const canApprove = (run: RunSummary, role: Role, active: readonly Pick<Sc
 /** The run already made for this schedule and date, if any: a preview is not a run. */
 export const earlierRun = (runs: readonly RunSummary[], scheduleId: string, date: string): RunSummary | undefined =>
   runs.find((r) => r.scheduleId === scheduleId && r.runDate === date && r.status !== 'preview');
+
+/**
+ * A one-time schedule pays on one date (T-2321): with a run that paid anyone or is in flight it is not offered again. The API gives such a schedule
+ * no next date once a run was asked for; a run it does not list is older than its history, and counts as paid.
+ */
+export function oncePaid(s: Pick<Schedule, 'id' | 'cadence' | 'nextDate'>, runs: readonly RunSummary[]): boolean {
+  if (s.cadence !== 'once') return false;
+  const own = runs.filter((r) => r.scheduleId === s.id && r.status !== 'preview');
+  return own.length === 0 ? s.nextDate === undefined : own.some((r) => r.status === 'running' || r.paid > 0 || (r.pending ?? 0) > 0);
+}
 
 /** A run over ₪5,000.00 waits for a second finance approver (REQ-INS-004), as the workflow decides it: shekel runs only. */
 export const SECOND_APPROVER_MINOR = 500_000n;

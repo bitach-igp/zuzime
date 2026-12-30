@@ -705,6 +705,46 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T
   });
 });
 
+// T-2321: a schedule with the cadence `once` pays on one date. The request is refused before a preview row, an approval or a payment is written.
+describe('a one-time schedule pays on one date (T-2321, TST-INS-003)', () => {
+  const once = async (amountMinor: bigint, count: number) => {
+    const s = await schedule(amountMinor, count);
+    await db.query(`update org.allowance_schedule set cadence = 'once' where id = $1`, [s.id]);
+    return s;
+  };
+  const ask = (id: string, date: string, dryRun = false, token = tokens.finance1) => runAs(app, token, INST, { scheduleId: id, date, dryRun });
+  const refused = { status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'schedule_already_ran' } };
+  const runDatesOf = async (id: string) => (await db.query<{ d: string }>('select run_date::text as d from org.allowance_run where schedule_id = $1 order by run_date', [id])).rows.map((x) => x.d);
+  const approvals = async (id: string) => (await db.query(`select 1 from ops.approval_request where kind = 'allowance_run' and subject like $1`, [`allowance:${id}:%`])).rowCount;
+  const held = async (m: string) => (await app.services.accounts.purses(m)).find((p) => p.currency === 'ILS')!.available.minor;
+
+  it('once it paid, a run and a preview for another date answer 409 and write nothing; its own date replays', async () => {
+    const s = await once(20_000n, 1);
+    expect((await ask(s.id, '2026-11-10')).body).toMatchObject({ status: 'completed' });
+    expect(await ask(s.id, '2026-11-12')).toMatchObject(refused);
+    expect(await ask(s.id, '2026-11-12', true)).toMatchObject(refused);
+    expect([await runDatesOf(s.id), await approvals(s.id)]).toEqual([['2026-11-10'], 1]);
+    expect((await ask(s.id, '2026-11-10')).body).toMatchObject({ status: 'completed', failures: 0 });
+    expect(await held(s.members[0]!)).toBe(20_000n);
+  });
+
+  it('two dates that wait for a second approver: the first approved pays, and the other is refused with no approval recorded', async () => {
+    const s = await once(300_000n, 2);
+    for (const date of ['2026-11-13', '2026-11-14']) expect((await ask(s.id, date)).body).toMatchObject({ status: 'awaiting_second_approval' });
+    expect((await ask(s.id, '2026-11-13', false, tokens.finance2)).body).toMatchObject({ status: 'completed' });
+    expect(await ask(s.id, '2026-11-14', false, tokens.finance2)).toMatchObject(refused);
+    expect((await db.query<{ status: string }>(`select status from ops.approval_request where subject = $1`, [workflowId(s.id, '2026-11-14')])).rows).toEqual([{ status: 'awaiting_second_approval' }]);
+    for (const m of s.members) expect(await held(m)).toBe(300_000n);
+  });
+
+  it('two dates asked for at once: one pays and the other is refused', async () => {
+    const s = await once(20_000n, 1);
+    const answers = await Promise.all(['2026-11-15', '2026-11-16'].map((d) => ask(s.id, d)));
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 409]);
+    expect(await held(s.members[0]!)).toBe(20_000n);
+  });
+});
+
 // T-1811: finance stops a schedule. It leaves what is ahead, never what was paid; a run in progress finishes first.
 describe('stop a schedule (T-1811, TST-INS-003)', () => {
   const stop = (id: string, o: { token?: string; on?: App; institution?: string } = {}) =>
