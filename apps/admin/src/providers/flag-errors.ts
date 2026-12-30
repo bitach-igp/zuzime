@@ -23,8 +23,8 @@ export interface GateWords {
 }
 const GATE_WORDS: Readonly<Record<string, GateWords>> = Object.freeze({
   tests: { means: 'Everything this feature promises has an automatic test, and those tests pass.', record: 'A link to the passing test run on the main branch, and its date.' },
-  contract7: { means: 'The automatic checks against the outside provider passed seven nights in a row.', record: 'The first and last night, and a link to the last nightly run.' },
-  security: { means: 'The two automatic security scans, Semgrep (the code) and ZAP (the running site), came back clean.', record: 'A link to the run of the two scans, and its date.' },
+  contract7: { means: 'The automatic checks against the outside provider passed seven nights in a row.', record: 'The first and last night, and links to the seven runs.' },
+  security: { means: 'The two automatic security scans, Semgrep (of the code) and ZAP (of a running preview), came back clean.', record: 'A link to each of the two runs, and their dates.' },
   disclosures: { means: 'The legal and fee texts that customers see for this feature are approved.', record: 'The name and version of each text, and the day it was approved.' },
   runbook: { means: 'There are written steps for when this feature breaks, its alerts point to them, and the person on call has practised them once.', record: 'The name of the runbook, the day of the practice, and who did it.' },
   analytics: { means: 'The usage events this feature sends were seen to arrive in staging.', record: 'Which events were checked and on what day. If the feature sends none, choose "Does not apply" and say so.' },
