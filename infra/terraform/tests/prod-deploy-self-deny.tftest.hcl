@@ -66,6 +66,7 @@ run "prod_deploy_role_cannot_change_pass_or_assume_itself_or_break_glass" {
     region                     = "us-east-1"
     shared_account_id          = "222222222222"
     hosted_zone_id             = "Z0000000000000000000"
+    member_app_url             = "https://app.zuz.example"
     ecr_registry               = "222222222222.dkr.ecr.us-east-1.amazonaws.com"
     image_tag                  = "sha-abc123abc123"
     image_digests              = { api = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", worker = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", admin = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", console = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", migrate = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
