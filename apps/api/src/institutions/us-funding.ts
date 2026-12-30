@@ -18,7 +18,7 @@
 // read the payment back. So does a request still unsent after a day, well inside the bank's dedupe window. A refusal, a rejection or a return
 // opens a case and the status says so.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Money } from '@zuz/domain';
-import { InstitutionBankingError, isAddenda, type AchStatus, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
+import { InstitutionBankingError, isAddenda, type AchStatus, type InstitutionBankingPort, type Market, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -392,14 +392,14 @@ export class InstitutionUsFunding {
   }
 
   /**
-   * The worker's cycle for one market: approved requests (and sends whose claim went stale) are sent; sent ones the bank has not finished are
-   * asked about. One request that cannot be handled never stops the rest.
+   * The worker's cycle for the institutions of the markets it covers (T-2298): approved requests (and sends whose claim went stale) are sent; sent
+   * ones the bank has not finished are asked about, each through its institution's own market. One request that cannot be handled never stops the rest.
    */
-  async sweep(market: 'IL' | 'US', now: Date): Promise<{ sent: number; polled: number; errors: number; blocked: number; errorClasses: string[] }> {
+  async sweep(markets: Market | readonly Market[], now: Date): Promise<{ sent: number; polled: number; errors: number; blocked: number; errorClasses: string[] }> {
     const rows = await this.d.db.query<{ id: string }>(
-      `select r.id from org.us_funding_request r join org.institution i on i.id = r.institution_id where i.market = $1
+      `select r.id from org.us_funding_request r join org.institution i on i.id = r.institution_id where i.market = any($1::text[])
         and not exists (select 1 from org.us_funding_event e where e.request_id = r.id and e.kind in ('linked', 'failed', 'cancelled', 'deposit_recorded', 'send_unknown')) order by r.created_at`,
-      [market],
+      [[markets].flat()],
     );
     let sent = 0;
     let polled = 0;

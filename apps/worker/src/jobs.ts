@@ -146,6 +146,8 @@ export interface JobDeps {
   db: Database;
   registry: ProviderRegistry;
   market: Market;
+  /** The markets whose institutions the jobs that choose institutions cover (`INSTITUTION_MARKETS`, T-2298); `market` alone when left out. */
+  institutionMarkets?: readonly Market[];
   clock: () => Date;
   runs: RunLog;
   catalogue: CatalogueConfig;
@@ -199,7 +201,7 @@ export async function reportReconBreaks(db: Database, metrics: Metrics, now: Dat
 /** US funding (T-0653): approved requests not yet sent are sent, and sent ones the bank has not finished are asked about. */
 const US_FUNDING_SWEEP_CYCLE_MS = 5 * 60_000;
 
-export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail, loadNoticeTime }: JobDeps): Job[] {
+export function buildJobs({ app, db, registry, market, institutionMarkets = [market], clock, runs, catalogue, metrics: injected, staffAlertEmail, loadNoticeTime }: JobDeps): Job[] {
   const s = app.services;
   const metrics = guarded(injected ?? stdoutMetrics);
   // The load and per-diem notices keep the quiet hours of the zone in force for the member (T-2010).
@@ -281,7 +283,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   });
   // The two emails to a member (T-2098), run by the same job after the per-diem notices, whatever they did; the first error is rethrown once both are done.
   // Behind `notify.memberMail`. Its counts are in the answer when it took up a row.
-  const memberMails = new MemberMails({ db, flags: s.flags, market, provider: () => registry.bindingFor('member-account', market)?.provider, noticeGate: s.noticeGate });
+  const memberMails = new MemberMails({ db, flags: s.flags, market, markets: institutionMarkets, provider: (m) => registry.bindingFor('member-account', m)?.provider, noticeGate: s.noticeGate });
   const noticesAndMails = async () => {
     const [notices] = await Promise.allSettled([perDiemNotices.run()]);
     const [mails] = await Promise.allSettled([memberMails.sweep(clock())]);
@@ -330,15 +332,16 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     clock,
   });
   // Projection backfill (T-1440): the `member-account` and `institution-banking` bindings are read when the run starts, and only with `ledger.projection` and `wallet.perDiem` on.
-  // A `market` job: each worker lists the accounts of its own market, under its own binding's provider.
+  // A `market` job: each worker lists the accounts of its own market, which are those of the institutions it covers, through each institution's market's bindings.
   const projectionBackfill = new ProjectionBackfillJob({
     db,
     flags: s.flags,
     market,
-    port: () => (registry.bindingFor('member-account', market) ? registry.resolve<MemberAccountPort>('member-account', market) : undefined),
-    provider: () => registry.bindingFor('member-account', market)?.provider ?? '',
-    banking: () => (registry.bindingFor('institution-banking', market) ? registry.resolve<InstitutionBankingPort>('institution-banking', market) : undefined),
-    homeOf: (institutionId) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', market)?.provider ?? 'none' })(institutionId),
+    markets: institutionMarkets,
+    port: (m) => (registry.bindingFor('member-account', m) ? registry.resolve<MemberAccountPort>('member-account', m) : undefined),
+    provider: (m) => registry.bindingFor('member-account', m)?.provider ?? '',
+    banking: (m) => (registry.bindingFor('institution-banking', m) ? registry.resolve<InstitutionBankingPort>('institution-banking', m) : undefined),
+    homeOf: (institutionId, m) => perDiemHome({ banking: s.usBanking, kyb: s.kybGate, provider: registry.bindingFor('member-account', m)?.provider ?? 'none' })(institutionId),
     clock,
   });
   // Projection reconciliation (T-1443): nightly at 03:30 Israel time, before the 06:00 deadline; it re-lists the day, then compares. Same bindings as the backfill, read when the run starts.
@@ -373,15 +376,17 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     // The errors of both at the top level, where the scheduler's log line takes its counts from.
     return { ...mend.value, social: social.value, errors: mend.value.errors + social.value.errors };
   };
-  const providerOf = (capability: string): string => registry.bindingFor(capability, market)?.provider ?? 'simulator';
+  const providerOf = (capability: string, m: Market = market): string => registry.bindingFor(capability, m)?.provider ?? 'simulator';
   // eSIM fulfilment (T-1832): this market's paid orders, through its own `esim` binding, read when the run starts. Buying follows the API's flags; refunds and cases run whatever they say.
   const addonFulfil = () => new EsimFulfiller(db, s.orders, { provider: providerOf('esim'), port: registry.resolve<EsimPort>('esim', market) }, s.flags, market).run(clock());
-  const rescreen = new KybRescreen(db, s.institutionKyb, s.flags, registry.resolve<KybPort>('kyb', market), providerOf('kyb'), market, clock);
+  // Resolved here for each market covered, so an unbound one stops the worker at start.
+  const kyb = new Map(institutionMarkets.map((m) => [m, { port: registry.resolve<KybPort>('kyb', m), provider: providerOf('kyb', m) }]));
+  const rescreen = new KybRescreen(db, s.institutionKyb, s.flags, (m) => kyb.get(m)!, institutionMarkets, clock);
   const refresh = new KybRefresh(s.institutionKyb, clock);
   // Resolved when it runs: a market with no bank bound yet (ADR-006) keeps the feed off and never asks.
   const depositRecon = new DepositReconcileJob(s.deposits, () => registry.resolve<BankPort>('bank', market), providerOf('bank'));
   // The US accounts' payments and transactions for yesterday against our records (T-0654); resolved when it runs.
-  const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, () => registry.resolve<InstitutionBankingPort>('institution-banking', market), market, () => crowdedFundingMarkets(registry), clock);
+  const usRecon = new UsBankingRecon(db, s.flags, s.usCollections, (m) => registry.resolve<InstitutionBankingPort>('institution-banking', m), market, institutionMarkets, () => crowdedFundingMarkets(registry), clock);
   // Each Crowded hosted load changed in the last 120 days (owner decision F3) read once and compared with our records (T-1470, REQ-LED-004); only where the funding binding is `crowded`. The port is resolved when it runs.
   const hostedRecon = new HostedLoadRecon({ db, loads: s.loads, transfers: s.transfers, port: () => registry.resolve<FundingPort>('funding', market), provider: providerOf('funding'), market, clock });
   // The funding vendor's statement for yesterday against our ledger (T-0684, REQ-LED-004). The port and its provider name are
@@ -457,7 +462,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'fx-refresh-rates', scope: 'club', everyMs: REFRESH_CYCLE_MS, run: () => rates.run() },
     { name: 'ach-release-holds', scope: 'market', everyMs: ACH_RELEASE_CYCLE_MS, run: () => achHolds.run() },
     // Stays on `institutions.usBanking` alone: the recon-only flag `institutions.usBankingRecon` must never start the sweep (T-1520).
-    { name: 'us-funding-sweep', scope: 'market', everyMs: US_FUNDING_SWEEP_CYCLE_MS, run: async () => ((await s.flags.isOn(US_BANKING_FLAG)) ? s.usFunding.sweep(market, clock()) : { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] }) },
+    { name: 'us-funding-sweep', scope: 'market', everyMs: US_FUNDING_SWEEP_CYCLE_MS, run: async () => ((await s.flags.isOn(US_BANKING_FLAG)) ? s.usFunding.sweep(institutionMarkets, clock()) : { sent: 0, polled: 0, errors: 0, blocked: 0, errorClasses: [] }) },
     { name: 'p2p-expire-requests', scope: 'club', everyMs: EXPIRE_CYCLE_MS, run: () => requests.run() },
     { name: 'p2p-expire-invites', scope: 'club', everyMs: EXPIRE_INVITES_CYCLE_MS, run: () => inviteExpiry.run() },
     { name: 'join-expire-requests', scope: 'club', everyMs: JOIN_EXPIRY_CYCLE_MS, run: () => joinExpiry.run() },

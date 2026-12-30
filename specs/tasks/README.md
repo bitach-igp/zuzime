@@ -1587,7 +1587,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2295](T-2295.md) | ADM | The switch-on checklist holds at the proposal and at the approval of a flip (after T-2294) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
-| [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · CODED 2026-12-30 (#1732); the review is owed. |
 | [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2300](T-2300.md) | INS | BLOCKED: the join page shows the terms and privacy lines before a person sends their details (after T-2291) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2301](T-2301.md) | INS | A person who already has an account can take their place at an institution from the join request | REQ-INS-031, REQ-INS-002 | phase 1 · P2 · SLICED 2026-12-30 |
@@ -1605,7 +1605,8 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · SLICED 2026-12-30 |
 | [T-2315](T-2315.md) | APP | With only the per-diem on, the app and the listing name nothing that is off (after T-2280) | REQ-WAL-013, REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
-| [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1731) |
 | [T-2317](T-2317.md) | INS | BLOCKED: the join page follows its flag in production (after T-2187, T-2280, T-2290, T-2291, T-2292, T-2297, T-2300, T-2302, T-2303, T-2316) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
 | [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · SLICED 2026-12-30 |
+| [T-2320](T-2320.md) | INS | The nightly US reconciliation matches a per-diem credit to its transfer (after T-2298; reviewer-money) | REQ-INS-026, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |

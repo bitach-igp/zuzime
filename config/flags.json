@@ -200,7 +200,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Optional US-nonprofit banking for \"American Friends of\" institutions (InstitutionBankingPort; first candidate Crowded)",
-    "turnOnTrigger": "Phase 2 + vendor contract + adapter passing the contract suite"
+    "turnOnTrigger": "Vendor contract + adapter passing the contract suite; T-2298, T-2299 and T-2308 are merged and deployed, and applied where they are under infra/; in production also T-2187, T-2294, T-2295 and T-2296; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
   },
   {
     "key": "institutions.usBankingRecon",
@@ -291,7 +291,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Member per-diem accounts inside an institution's home chapter (ADR-019)",
-    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960, T-2041, T-2048 and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released; T-2050, T-2051, T-2052, T-2068, T-2069 and T-2070 are merged; the SQL check in docs/runbooks/RUN-18-stuck-phone-number.md answers 0 and 0 on the database of the environment being turned on"
+    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960, T-2041, T-2048 and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released; T-2050, T-2051, T-2052, T-2068, T-2069 and T-2070 are merged; the SQL check in docs/runbooks/RUN-18-stuck-phone-number.md answers 0 and 0 on the database of the environment being turned on; institutions.usBanking is on; T-2279, T-2280, T-2290 and T-2310 are merged and deployed; in production also T-2291, T-2292, T-2302, T-2303 and T-2311, and an app build carrying T-2303 is in the stores; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
   },
   {
     "key": "wallet.perDiemLoads",
@@ -361,7 +361,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Institution finance or an admin adds one beneficiary with a single-use link, the person gives their details on a web page, and staff approve or refuse; answers off in production whatever this flag says (not a money flag: no step calls the bank or moves money)",
-    "turnOnTrigger": "T-2073 to T-2082 and T-2092 are merged and deployed, so the expiry job runs before the first person submits; staging only"
+    "turnOnTrigger": "T-2073 to T-2082 and T-2092 are merged and deployed, so the expiry job runs before the first person submits; wallet.perDiem is on; staging only until T-2291, T-2297, T-2300 and the cards that wallet.perDiem names are merged and deployed, and last T-2317; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
   },
   {
     "key": "phase1.requestLink",
