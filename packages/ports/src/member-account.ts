@@ -16,6 +16,8 @@
 //   of another) is `UNKNOWN_ACCOUNT` too: `VALIDATION_FAILED` is for the SHAPE of a move (two homes, none, two accounts).
 // - Pending is a state, never an error. A rejected move claims no payment: it returns a `reason`, and the key stays bound to that
 //   answer, so a caller retries a rejection under a NEW key.
+// - Opening an account asks the provider for ONE digital card on it (T-2279). `cardRef` (`k:<chapterId>:<cardId>` at Crowded, a ref of MemberCardPort)
+//   names that card when the provider shows it; without one the account is as usable as before.
 // - Personal data (name, email, mobile, date of birth) and the memo are passed through and never logged or put in an error message;
 //   the date of birth is never returned, and no account or routing number is ever returned.
 //
@@ -53,7 +55,8 @@ export interface OpenMemberAccountInput {
 
 /** An owner the vendor refuses comes back `owner_rejected` with no account (returned, never thrown). */
 export type OpenedMemberAccount =
-  | { ownerRef: string; accountRef: string; status: MemberAccountStatus }
+  /** `cardRef`: the account's one digital card, only on an open account, absent when the provider does not show exactly one. Never an error. */
+  | { ownerRef: string; accountRef: string; status: MemberAccountStatus; cardRef?: string }
   | { ownerRef: string; status: 'owner_rejected' };
 
 export interface MemberAccountView {

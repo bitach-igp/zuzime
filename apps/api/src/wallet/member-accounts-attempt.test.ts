@@ -265,7 +265,7 @@ describe('TST-WAL-010: an open whose bank answer was lost blocks the closure', (
     expect(calls[0]!.key).toBe(`perdiem-account:${e}`);
     expect(bank.openedFor(e)).toHaveLength(1);
     expect(r).toMatchObject({ created: true, accountRef: bank.openedFor(e)[0] });
-    expect((await refRows(e)).map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect((await refRows(e)).map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_card', 'perdiem_owner']);
     expect(await unresolvedOpenAttempt(db, e)).toBeUndefined();
     bank.setStatus(bank.openedFor(e)[0]!, 'closed');
     expect((await close(m)).body).toMatchObject({ state: 'closed' });
