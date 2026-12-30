@@ -159,14 +159,14 @@ beforeAll(async () => {
 afterAll(() => db.close());
 
 describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-002)', () => {
-  it('finance opens the account: 200 open, created, two refs stored, none in the body', async () => {
+  it('finance opens the account: 200 open, created, the owner, account and card refs stored, none in the body', async () => {
     const e = await enrolment(INST);
     sim.calls = [];
     const r = await open(on, finance, INST, e.id);
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ enrolmentId: e.id, status: 'open', created: true });
     expect(sim.calls).toHaveLength(1);
-    expect((await refs(e.id)).rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect((await refs(e.id)).rows.map((x) => x.entity_type)).toEqual(['perdiem_account', 'perdiem_card', 'perdiem_owner']);
     for (const x of (await refs(e.id)).rows) expect(JSON.stringify(r.body)).not.toContain(x.external_id);
   });
 
@@ -193,7 +193,7 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
     expect([a.status, b.status, c.status]).toEqual([200, 200, 200]);
     expect([(a.body as { created: boolean }).created, (b.body as { created: boolean }).created, (c.body as { created: boolean }).created]).toEqual([true, false, false]);
     expect(sim.calls).toHaveLength(1);
-    expect((await refs(e.id)).rows).toHaveLength(2);
+    expect((await refs(e.id)).rows).toHaveLength(3);
   });
 
   it('the same key for a different member of the institution is 409 IDEMPOTENCY_CONFLICT with no port call and no refs; the same key for the first member still replays', async () => {
@@ -261,7 +261,7 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
     expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
     expect(rs.find((r) => r.status === 409)!.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(sim.calls).toHaveLength(1);
-    expect((await refs(a.id)).rows.length + (await refs(b.id)).rows.length).toBe(2);
+    expect((await refs(a.id)).rows.length + (await refs(b.id)).rows.length).toBe(3);
   });
 
   it('two concurrent calls with one key open one account only', async () => {
@@ -272,7 +272,7 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
     expect([a.status, b.status]).toEqual([200, 200]);
     expect([(a.body as { created: boolean }).created, (b.body as { created: boolean }).created].sort()).toEqual([false, true]);
     expect(sim.calls).toHaveLength(1);
-    expect((await refs(e.id)).rows).toHaveLength(2);
+    expect((await refs(e.id)).rows).toHaveLength(3);
   });
 
   it('a second student with the same owner mobile at the bank is 409 IDEMPOTENCY_CONFLICT and leaves no refs', async () => {

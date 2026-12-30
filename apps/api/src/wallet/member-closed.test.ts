@@ -191,7 +191,7 @@ describe('TST-WAL-012: open', () => {
     const r = await service().open({ enrolmentId: active.enrolmentId }, NOW);
     expect(r).toMatchObject({ status: 'open', created: true });
     expect(bank.opens).toBe(1);
-    expect((await refsOf(active.enrolmentId)).map((x) => x.entity_type).sort()).toEqual(['perdiem_account', 'perdiem_owner']);
+    expect((await refsOf(active.enrolmentId)).map((x) => x.entity_type).sort()).toEqual(['perdiem_account', 'perdiem_card', 'perdiem_owner']);
   });
 
   it('a stored account is returned for a closed member: the stored answer comes before the check', async () => {

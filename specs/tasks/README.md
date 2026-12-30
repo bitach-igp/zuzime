@@ -1577,6 +1577,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2276](T-2276.md) | SETUP | The release guide records the Play app and its content rating answers | — | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2277](T-2277.md) | PAY | NEEDS OWNER: a member can report or block another member over member-written text (before `p2p.enabled` goes on in production; reviewer-money) | REQ-PAY-004 | phase 1 · NEEDS OWNER 2026-12-30: the scope |
 | [T-2278](T-2278.md) | SETUP | Draft privacy policy and terms text for counsel (the draft is kept outside the repository) | — | phase 1 · SCOPED 2026-12-30 |
+| [T-2279](T-2279.md) | WAL | A per-diem is opened with its digital card, and the member's card read finds it (after T-1161, T-1162, T-1221; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · CODED 2026-12-30 (PR #1727); the review is owed. |
 | [T-2280](T-2280.md) | CRD | A member can get the short-lived token that shows their per-diem card in the bank partner's own component (after T-1169, T-1222; reviewer-money) | REQ-CRD-002, REQ-AUTH-003, REQ-AUTH-006 | phase 1 · CODED 2026-12-30 (#1726); the review is owed. |
 | [T-2290](T-2290.md) | WAL | A per-diem opens on the approval of the institution, for an adult, or for a holder of 14 to 17 with a guardian's consent (after T-2279) | REQ-WAL-002, REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2291](T-2291.md) | INS | The join page takes a person of 14 or older (after T-2290) | REQ-INS-031 | phase 1 · P0 · SLICED 2026-12-30 |
@@ -1607,3 +1608,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2316](T-2316.md) | SETUP | A runbook turns on US banking and per-diems for the first non-profit, staging then production | REQ-INS-022, REQ-WAL-002, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-30 |
 | [T-2317](T-2317.md) | INS | BLOCKED: the join page follows its flag in production (after T-2187, T-2280, T-2290, T-2291, T-2292, T-2297, T-2300, T-2302, T-2303, T-2316) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2318](T-2318.md) | INS | BLOCKED: beneficiaries' accounts for a non-profit that banks as a sub-account (after T-2308) | REQ-INS-022, REQ-WAL-002 | phase 1 · P2 · BLOCKED 2026-12-30 |
+| [T-2319](T-2319.md) | WAL | The digital card of an open per-diem is looked for again after the open, and named once it is listed (after T-2279; reviewer-money) | REQ-WAL-002, REQ-CRD-004 | phase 1 · SLICED 2026-12-30 |

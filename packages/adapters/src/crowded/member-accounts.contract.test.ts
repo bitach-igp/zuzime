@@ -96,6 +96,8 @@ describe('CrowdedMemberAccounts over the fake (T-0699)', () => {
     expect(h.fake.count('accounts')).toBe(1);
     expect(posts(h.fake, '/contacts')).toHaveLength(1);
     expect(posts(h.fake, '/accounts')).toHaveLength(1);
+    // A member's wallet account is made with no card (T-2279).
+    expect(posts(h.fake, '/accounts')[0]!.body).toMatchObject({ data: { items: [{ product: 'wallet', withDigitalCard: false }] } });
   });
 
   it('refs are self-describing: c: and a: prefixes, and a contact id is never read as an account id even when the numbers are equal', async () => {

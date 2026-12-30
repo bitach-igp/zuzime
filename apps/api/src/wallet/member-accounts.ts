@@ -20,6 +20,8 @@
 // T-2070: an answer is reported only with its refs stored for THIS enrolment. A ref that cannot be (it is another enrolment's) rolls (B) back, both
 // refs together, answers 409 and opens the `per_diem_open_unconfirmed` case; an answered account also writes `perdiem_open_bank_answered`. Vendor ids live only in ops.external_ref. The refs are the service's answer,
 // never an HTTP response body. Nothing here logs, and no error or case payload carries a name, mobile or email.
+// T-2279: the bank makes a digital card with the account. The card it names is stored with the account's refs (`perdiem_card`, under this provider, where
+// the card reads look). It is not part of the answer, and no card named, or one that another enrolment holds, changes nothing about the open.
 // The owner reader and `homeOf` run inside the lock: the reader reads through its own connection, so it must not need the locked row.
 //
 // A CLOSED MEMBER (T-1336, REQ-WAL-012) is never given a first call. Right after `org.member ... for update` (and after the stored-refs answer, which
@@ -55,6 +57,8 @@ import type { OwnerDetailsReader } from './sub-accounts.ts';
 export const PER_DIEM_FLAG = 'wallet.perDiem';
 export const PERDIEM_OWNER_REF = 'perdiem_owner';
 export const PERDIEM_ACCOUNT_REF = 'perdiem_account';
+/** The enrolment's current per-diem card, a ref of MemberCardPort: read by `perDiemCardReader` and the card projection. */
+export const PERDIEM_CARD_REF = 'perdiem_card';
 export const OWNER_REJECTED_CASE = 'perdiem_owner_rejected';
 /** T-1337: `ops.workflow_marker` kinds (subject the enrolment id, `seq` the attempt number): an attempt is written before the bank is asked; an outcome ends it. */
 export const PERDIEM_OPEN_ATTEMPT = 'perdiem_open_attempt';
@@ -269,6 +273,8 @@ export class MemberAccountService {
         }
         await storeRef(tx, { entityType: PERDIEM_OWNER_REF, entityId: enrolmentId, provider, externalId: opened.ownerRef }, true);
         await storeRef(tx, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolmentId, provider, externalId: opened.accountRef }, true);
+        // Not `storeRef`: a card ref that cannot be stored must not undo an account that is open at the bank (T-2279).
+        if (opened.cardRef) await linkRef(tx, { entityType: PERDIEM_CARD_REF, entityId: enrolmentId, provider, externalId: opened.cardRef });
         return { kind: 'done', value: { ownerRef: opened.ownerRef, accountRef: opened.accountRef, status: opened.status, created: true } };
       });
     } catch (e) {
