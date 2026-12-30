@@ -9,6 +9,10 @@ import { JOIN_COPY } from './join-copy.ts';
 const PROVIDER = /crowded/i;
 const ALLOWED_PATHS: readonly string[] = [];
 
+/** The join page says that the person does NOT add money. These two sentences, word for word, are the one exception to the list (T-2313). */
+const NO_ADD_MONEY = ['An organization funds the account, so you do not add money.', 'ארגון מממן את החשבון, ולכן אין צורך להוסיף כסף.'];
+const scanned = (text: string): string => NO_ADD_MONEY.reduce((t, line) => t.replaceAll(line, ''), text);
+
 describe('web branding guard (T-1191)', () => {
   it('no English or Hebrew web string names the provider, and the brand is Zuz in both', () => {
     for (const lang of ['en', 'he'] as const) {
@@ -39,11 +43,10 @@ describe('the site offers only what phase 1 does (T-2313)', () => {
   it.each(['en', 'he'] as const)('no %s string outside the request and payment pages offers a thing that is off', (lang) => {
     const strings = [
       ...Object.entries(COPY[lang]).filter(([k]) => !KEPT.test(k)),
-      // The join page says that the person does NOT add money; that one line is the only exception.
-      ...Object.entries(JOIN_COPY[lang]).filter(([k, v]) => k !== 'noticeFunds' && typeof v === 'string'),
+      ...Object.entries(JOIN_COPY[lang]).filter(([, v]) => typeof v === 'string'),
     ];
     expect(strings.length).toBeGreaterThan(50);
-    expect(strings.flatMap(([k, v]) => offersIn(String(v)).map((offer) => `${k}: ${offer}`))).toEqual([]);
+    expect(strings.flatMap(([k, v]) => offersIn(scanned(String(v))).map((offer) => `${k}: ${offer}`))).toEqual([]);
   });
 
   it.each([
@@ -60,6 +63,12 @@ describe('the site offers only what phase 1 does (T-2313)', () => {
   ])('the list catches %s in both languages', (offer, en, he) => {
     expect(offersIn(en)).toContain(offer);
     expect(offersIn(he)).toContain(offer);
+  });
+
+  it('the exception is the two sentences alone: a promise added to the join line is caught', () => {
+    for (const line of NO_ADD_MONEY) expect(offersIn(scanned(line))).toEqual([]);
+    expect(offersIn(scanned(`${NO_ADD_MONEY[0]} You can send money to Israel.`))).toEqual(expect.arrayContaining(['send money', 'money to Israel']));
+    expect(offersIn(scanned(`${NO_ADD_MONEY[1]} אפשר לשלוח כסף לישראל.`))).toEqual(expect.arrayContaining(['send money', 'money to Israel']));
   });
 
   it('the landing line says who the account is for, who funds it, that a virtual card comes with it, and that Zuz is the app', () => {

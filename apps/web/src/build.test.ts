@@ -8,7 +8,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { APP_IDS } from './app-ids.ts';
 import { buildFixture, fixtureItems, type FixtureBuild } from './build-fixture.ts';
 import { COPY, offersIn } from './copy.ts';
-import { JOIN_COPY } from './join-copy.ts';
 import { DOC_KEYS, OPTIONAL_DOC_KEYS } from './legal.ts';
 import { auditCss, auditHtml, internalPaths, unresolvedPaths, webOriginPaths } from './static-audit.ts';
 
@@ -24,8 +23,8 @@ const KEEP_THEIR_WORDS = ['r.html', 'payment/done.html', 'payment/not-completed.
 
 /** What a page offers that phase 1 does not do: read in the markup (a description, a `data-` text) and in the text without its tags. */
 const offersOnPage = (html: string): string[] => {
-  // The join page says that the person does NOT add money: that exact line is the one exception.
-  const rest = [JOIN_COPY.en.noticeFunds, JOIN_COPY.he.noticeFunds].reduce((h, line) => h.replaceAll(line, ''), html);
+  // The join page says that the person does NOT add money: these two sentences, word for word, are the one exception.
+  const rest = ['An organization funds the account, so you do not add money.', 'ארגון מממן את החשבון, ולכן אין צורך להוסיף כסף.'].reduce((h, line) => h.replaceAll(line, ''), html);
   return [...new Set([rest, rest.replace(/<[^>]*>/g, ' ')].flatMap(offersIn))];
 };
 
