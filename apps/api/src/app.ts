@@ -606,7 +606,7 @@ export function createApp(o: AppOptions): App {
     getStatus: statusHandler({ flags: s.flags, registry: o.registry, market: o.market, imageTag: o.imageTag }),
     ...kycHandlers(s.kyc),
     ...cardHandlers(s.cards, s.jit, s.provisioning, s.stepUp, s.physical),
-    ...perDiemCardHandlers({ db: o.db, flags: s.flags, service: perDiemCard, stepUp: s.stepUp, accountProvider: o.registry.bindingFor('member-account', o.market)?.provider, cardOf: perDiemCardOf }),
+    ...perDiemCardHandlers({ db: o.db, flags: s.flags, service: perDiemCard, stepUp: s.stepUp, detailsRate: s.ceremonyRate, accountProvider: o.registry.bindingFor('member-account', o.market)?.provider, cardOf: perDiemCardOf }),
     ...perDiemReportHandlers(s.flags, perDiemReport),
     // T-1732: who a per-diem can pay; `s.recipients` is the lookup of /p2p, so both lookups share one count a minute.
     ...perDiemRecipientHandlers({ flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, recipients: new PerDiemRecipients({ db: o.db, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, identity: s.identity, kyc: s.kyc }), lookup: s.recipients }),

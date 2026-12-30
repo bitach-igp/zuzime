@@ -75,7 +75,7 @@ describe('RecoveryService (REQ-AUTH-003)', () => {
     const s = await setup();
     const result = await recover(s);
     const principal = await s.tokens.verifyAccess(result.tokens!.accessToken);
-    for (const action of ['p2p_send', 'payout', 'new_payee', 'agent_grant', 'card_push_provisioning'] as const) {
+    for (const action of ['p2p_send', 'payout', 'new_payee', 'agent_grant', 'card_push_provisioning', 'card_details'] as const) {
       expect(() => assertNotRestricted(principal, action, s.clock.now())).toThrow(expect.objectContaining({ code: 'RECOVERY_HOLD' }));
     }
     expect(() => assertNotRestricted(principal, 'load', s.clock.now())).not.toThrow();
