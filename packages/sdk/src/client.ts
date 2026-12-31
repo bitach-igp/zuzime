@@ -187,6 +187,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /admin/institutions/{id}/deposits': { idempotency: true, stepUp: true },
   'post /admin/institutions/{id}/credit-limits': { idempotency: true, stepUp: true },
   'post /admin/institutions/{id}/kyb/people': { idempotency: true, stepUp: false },
+  'post /admin/institutions/{id}/kyb/identity-checks': { idempotency: true, stepUp: false },
   'post /admin/institutions/{id}/kyb/decisions': { idempotency: true, stepUp: true },
   'post /admin/institutions/{id}/payout-accounts': { idempotency: true, stepUp: true },
   'post /admin/fx/rates': { idempotency: false, stepUp: true },

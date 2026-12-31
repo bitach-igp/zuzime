@@ -100,7 +100,7 @@ Two laws apply: the Prohibition on Money Laundering Law 5760-2000 and the Prohib
 | A3 Exempt status | ניהול תקין for the current or prior year | Pub 78 or the IRS master file, checked against the auto-revocation list. A school not found may be a church, so it goes to manual review, never an automatic fail. |
 | A4 Sanctions | The institution, its names, and every board member, control person and signatory, screened against OFAC (with the 50% rule), the UN lists, Israel's terror-designation list (NBCTF), and any others the bank requires | The same |
 | A5 PEP and adverse media | The same people | The same people |
-| A6 Individual KYC | Every control person has passed T2; every signatory and staff admin has passed T1 or T2 | The same |
+| A6 Individual KYC | Every control person has passed T2, or compliance has recorded for this approval that the bank's identity check of them passed; every signatory and staff admin has passed T1 or T2 | The same |
 | A7 Account ownership | The payout account's owner matches the registered name | The same |
 | A8 Foreign state funding | The amuta's entry in the registry's foreign-state donation data. This informs the risk rating only. | Not applicable |
 | A9 Risk rating | Computed from the above | The same |
