@@ -180,6 +180,33 @@ describe('the shown markup and total are the charged ones', () => {
     expect(conversion.body).not.toHaveProperty('memberPartyId');
   });
 
+  it("a load with the member's id in capitals goes on once, and a repeat in either case answers it (T-2385)", async () => {
+    const child = await kid('capitals');
+    const capitals = child.toUpperCase();
+    expect(capitals).not.toBe(child);
+    const q = await quoted('q-capitals', { memberPartyId: child });
+    const first = await load({ memberPartyId: capitals, quoteId: q.quoteId }, 'load-capitals');
+    expect(first.body).toMatchObject({ state: 'settled', credited: q.total });
+    const { id } = first.body as { id: string };
+    for (const memberPartyId of [child, capitals]) expect((await load({ memberPartyId, quoteId: q.quoteId }, 'load-capitals')).body).toMatchObject({ id, state: 'settled', credited: q.total });
+    expect(await spentKey(q.quoteId)).toBe('load-capitals');
+    expect((await db.query<{ n: number }>('select count(*)::int as n from ops.transfer where to_party_id = $1', [child])).rows[0]).toEqual({ n: 1 });
+    expect(await purse(child, 'ILS')).toBe(BigInt(q.total.minor));
+  });
+
+  it('a transfer left created with its quote claimed is finished by a repeat in capitals (T-2385)', async () => {
+    const child = await kid('capitals-left');
+    const q = await quoted('q-capitals-left', { memberPartyId: child });
+    // The first step alone: the transfer is inserted and the quote claimed, and nothing is submitted.
+    await app.services.loads.begin({ payerPartyId: member, memberPartyId: child, method: 'apple_pay', paymentMethodId: 'pm_ok', amount: money(10_000n, 'USD'), purse: 'ILS', quoteId: q.quoteId }, 'load-capitals-left', NOW);
+    const left = (await byKey('load-capitals-left'))!;
+    expect(left.state).toBe('created');
+    expect(await spentKey(q.quoteId)).toBe('load-capitals-left');
+    const again = await load({ memberPartyId: child.toUpperCase(), quoteId: q.quoteId }, 'load-capitals-left');
+    expect(again.body).toMatchObject({ id: left.id, state: 'settled', credited: q.total });
+    expect(await purse(child, 'ILS')).toBe(BigInt(q.total.minor));
+  });
+
   it('a replay of a quoted load without its quote is a conflict', async () => {
     const q = await quoted('q-replay-bare');
     expect((await load({ quoteId: q.quoteId }, 'load-replay-bare')).status).toBe(201);
