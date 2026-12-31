@@ -1,6 +1,6 @@
 // M03 sign in / sign up view model (T-0113). Passkey is the default credential (REQ-AUTH-002); the
 // OTP path exists for sign-up and recovery only (REQ-AUTH-001, REQ-AUTH-003). Pure over injected deps.
-import { errorIs, problemOf, subjectOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi, type SocialApi, type SocialProvider } from '../../src/api.ts';
+import { errorIs, problemOf, subjectOf, type AuthApi, type LegalApi, type OtpPurpose, type PasskeyRegisterResult, type RecipientProfileApi, type SocialApi, type SocialProvider } from '../../src/api.ts';
 import type { BrowserSignIn } from '../../src/browser-sign-in.ts';
 import { routeIfPending, type ConsentGate } from '../../src/consent.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
@@ -10,7 +10,25 @@ import { NoPasskey, PasskeyCancelled, type Authenticator } from '../../src/passk
 import type { Session, TokenPair } from '../../src/session.ts';
 import { PROFILE_HREF, routeIfProfileUnset } from './profile.model.ts';
 
-export type SignInMode = 'passkey' | 'recovery' | 'signup' | 'verify' | 'locked' | 'enrol' | 'done';
+export type SignInMode = 'passkey' | 'recovery' | 'signup' | 'verify' | 'locked' | 'birth' | 'enrol' | 'done';
+
+/** The date of birth as it is typed (T-2303). Digits only. */
+export interface BirthFields {
+  day: string;
+  month: string;
+  year: string;
+}
+const NO_DATE: BirthFields = { day: '', month: '', year: '' };
+
+/** `YYYY-MM-DD` of a real date from 1900 to today, or undefined. */
+function birthDate({ day, month, year }: BirthFields, now: Date): string | undefined {
+  if (!/^\d{4}$/.test(year) || !day || !month) return undefined;
+  const iso = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  const at = new Date(`${iso}T00:00:00.000Z`);
+  // A day that the month does not have either fails to parse or rolls over to another date.
+  if (Number.isNaN(at.getTime()) || at.toISOString().slice(0, 10) !== iso) return undefined;
+  return year >= '1900' && at.getTime() <= now.getTime() ? iso : undefined;
+}
 
 export interface SignInState {
   mode: SignInMode;
@@ -22,6 +40,14 @@ export interface SignInState {
   attemptsLeft: number;
   busy: boolean;
   error?: CopyKey | undefined;
+  /** A line that is no failure: the number typed on sign-up has an account (T-2303). */
+  notice?: CopyKey | undefined;
+  /** The date step of a first sign-in (T-2303). Emptied once the call with it has answered, and when the step is left. */
+  birth: BirthFields;
+  /** The dates that can still be tried, as the API counts them. */
+  triesLeft: number;
+  /** The API was asked, and this recovery will have its 24 h hold: the passkey step says so. */
+  holdAhead: boolean;
   /** Set after a recovery sign-in: 24 h restriction (REQ-AUTH-003). */
   recoveryHold: boolean;
   /** An optional referral code (T-1110), typed or carried by a link. Sent once, with the sign-up's passkey step; never shown back as known or unknown. */
@@ -79,7 +105,7 @@ export const normalisePhone = (raw: string): string => {
   return digits.startsWith('+') ? `+${digits.slice(1).replace(/\+/g, '')}` : digits.replace(/\+/g, '');
 };
 
-const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, recoveryHold: false, referralCode: '', referralFieldShown: false, socialOffered: false };
+const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, birth: NO_DATE, triesLeft: 0, holdAhead: false, recoveryHold: false, referralCode: '', referralFieldShown: false, socialOffered: false };
 
 /** Offered together or not at all (REQ-AUTH-004), in this order. */
 export const SOCIAL_BUTTONS = ['apple', 'google'] as const satisfies readonly SocialProvider[];
@@ -102,6 +128,9 @@ export interface SignInModel {
   resendCode(): Promise<void>;
   submitCode(): Promise<void>;
   createPasskey(): Promise<void>;
+  setBirth(part: keyof BirthFields, value: string): void;
+  /** Sends the typed date of a first sign-in and, when it is the one on file, makes the passkey (T-2303). */
+  submitBirth(): Promise<void>;
   /** Goes on from the words about a hold (T-2202): consent, profile, home. */
   continueAfterHold(): void;
   /** The screen is gone, so there is no Continue to press: a step owed is not held back. */
@@ -180,7 +209,10 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     store.patch({ busy: true });
     goOn();
   };
+  /** Counts the times the code's own steps were left: an answer that comes after that is dropped (T-2303). */
+  let left = 0;
   const backToPasskey = () => {
+    left += 1;
     afterHold = undefined;
     store.set({ ...start, referralFieldShown: fieldShown(), socialOffered: store.get().socialOffered });
   };
@@ -242,22 +274,79 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     }
   };
 
-  const createPasskey = async (): Promise<void> => {
+  // The name goes both times: the server takes it from the request that brings the response.
+  const named = (purpose: OtpPurpose) => ({ purpose, ...(deps.deviceName ? { deviceName: deps.deviceName } : {}) });
+
+  /** Where a recovery goes after an answer without tokens: the date step of a first sign-in, or the passkey step with its hold (T-2303). */
+  const goOnFrom = ({ firstSignIn }: PasskeyRegisterResult) => {
+    const at = { busy: false, code: '', birth: NO_DATE, triesLeft: firstSignIn?.triesLeft ?? 0 };
+    const asks = firstSignIn?.dateOfBirth;
+    if (asks === 'required') return store.patch({ ...at, mode: 'birth', error: undefined });
+    if (asks === 'no_match') return store.patch({ ...at, mode: 'birth', error: 'signin.first.noMatch' });
+    if (asks === 'matched') return store.patch({ ...at, mode: 'birth', error: 'signin.first.passkeyFailed' });
+    store.patch({ ...at, mode: 'enrol', holdAhead: true, error: asks === 'spent' ? 'signin.first.spent' : undefined });
+  };
+
+  /** Asked as soon as the code is right, so that the hold is not announced to a person who will have none. */
+  const askIfFirst = async (): Promise<void> => {
+    const since = left;
+    try {
+      const answer = await deps.api.registerPasskey(named('recovery'));
+      if (since === left) goOnFrom(answer);
+    } catch (e) {
+      // Not known: nothing is said of a hold, and Create passkey asks again.
+      if (since === left) fail(apiFailure(e), { mode: 'enrol', code: '' });
+    }
+  };
+
+  const submitBirth = async (): Promise<void> => {
+    const s = store.get();
+    if (s.mode !== 'birth' || s.busy) return;
+    const dateOfBirth = birthDate(s.birth, deps.now());
+    if (dateOfBirth === undefined) return fail('signin.first.dateInvalid');
+    const since = left;
     store.patch({ busy: true, error: undefined });
     try {
-      // A recovery verification's otp-session enrols through the recovery ceremony (REQ-AUTH-003).
-      const { purpose, referralCode } = store.get();
-      // The name goes both times: the server takes it from the request that brings the response.
-      const named = { purpose, ...(deps.deviceName ? { deviceName: deps.deviceName } : {}) };
-      const first = await deps.api.registerPasskey(named);
+      const dated = { ...named('recovery'), dateOfBirth };
+      const first = await deps.api.registerPasskey(dated);
+      if (since !== left) return;
+      if (first.firstSignIn?.dateOfBirth !== 'matched' || !first.options) return goOnFrom(first);
+      store.patch({ birth: NO_DATE });
+      const response = await deps.authenticator.create(first.options);
+      if (since !== left) return;
+      const done = await deps.api.registerPasskey({ ...dated, response });
+      if (since !== left) return void (done.tokens && endUnused(done.tokens));
+      if (!done.tokens) return goOnFrom(done);
+      finish(done.tokens);
+    } catch (e) {
+      if (since !== left) return;
+      // The code has run out, or the account changed meanwhile: a new code settles both.
+      if (errorIs(e, { code: 'UNAUTHENTICATED' })) return fail('verify.expired', { mode: 'recovery', birth: NO_DATE });
+      fail(e instanceof PasskeyCancelled ? 'signin.first.passkeyFailed' : apiFailure(e), { birth: NO_DATE });
+    }
+  };
+
+  const createPasskey = async (): Promise<void> => {
+    store.patch({ busy: true, error: undefined });
+    // A recovery verification's otp-session enrols through the recovery ceremony (REQ-AUTH-003).
+    const { purpose, referralCode } = store.get();
+    try {
+      const first = await deps.api.registerPasskey(named(purpose));
+      // Without the date the passkey would bring the hold (T-2303).
+      if (purpose === 'recovery' && first.firstSignIn?.dateOfBirth === 'required') return goOnFrom(first);
       if (!first.options) return fail('verify.passkey.failed');
       const response = await deps.authenticator.create(first.options);
       // A referral code rides only on a brand-new account's last step; a recovery never carries one.
-      const done = await deps.api.registerPasskey({ ...named, response, ...(purpose === 'register' && referralCode ? { referralCode } : {}) });
+      const done = await deps.api.registerPasskey({ ...named(purpose), response, ...(purpose === 'register' && referralCode ? { referralCode } : {}) });
       if (!done.tokens) return fail('verify.passkey.failed');
       finish(done.tokens);
     } catch (e) {
       if (e instanceof PasskeyCancelled) return fail('verify.passkey.failed');
+      // The API says so only to the holder of the code (T-2303). That code was for a sign-up; signing in takes its own.
+      if (purpose === 'register' && errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) {
+        deps.session.setOtpSession(undefined);
+        return store.patch({ mode: 'recovery', purpose: 'recovery', busy: false, code: '', notice: 'signin.hasAccount' });
+      }
       fail(apiFailure(e));
     }
   };
@@ -295,18 +384,18 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
 
     cantUsePasskey() {
       endSocial();
-      store.patch({ mode: 'recovery', purpose: 'recovery', error: undefined, code: '' });
+      store.patch({ mode: 'recovery', purpose: 'recovery', error: undefined, notice: undefined, code: '' });
     },
 
     startSignUp() {
       endSocial();
-      store.patch({ mode: 'signup', purpose: 'register', error: undefined, code: '' });
+      store.patch({ mode: 'signup', purpose: 'register', error: undefined, notice: undefined, code: '' });
     },
 
     backToPasskey,
 
     setPhone(phone) {
-      store.patch({ phone, error: undefined });
+      store.patch({ phone, error: undefined, notice: undefined });
     },
 
     setCode(code) {
@@ -324,7 +413,7 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       store.patch({ busy: true, error: undefined, phone });
       try {
         const start = await deps.api.startOtp({ phone, locale: deps.locale });
-        store.patch({ mode: 'verify', busy: false, otpId: start.otpId, expiresAt: start.expiresAt, attemptsLeft: start.attemptsAllowed, code: '' });
+        store.patch({ mode: 'verify', busy: false, notice: undefined, holdAhead: false, otpId: start.otpId, expiresAt: start.expiresAt, attemptsLeft: start.attemptsAllowed, code: '' });
       } catch (e) {
         fail(apiFailure(e));
       }
@@ -341,17 +430,21 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       if (s.mode !== 'verify' || !s.otpId) return;
       if (s.code.length !== 6) return; // the input only enables submit at 6 digits
       if (s.expiresAt && deps.now().getTime() > Date.parse(s.expiresAt)) return fail('verify.expired', { code: '' });
+      const since = left;
       store.patch({ busy: true, error: undefined });
       try {
         const r = await deps.api.verifyOtp({ otpId: s.otpId, code: s.code, purpose: s.purpose });
+        if (since !== left) return;
         if (r.verified && r.otpSessionToken) {
           deps.session.setOtpSession(r.otpSessionToken);
+          if (s.purpose === 'recovery') return await askIfFirst();
           store.patch({ mode: 'enrol', busy: false, code: '' });
           return;
         }
         if (r.attemptsLeft <= 0) return fail('verify.locked', { mode: 'locked', attemptsLeft: 0, code: '' });
         fail('verify.wrong', { attemptsLeft: r.attemptsLeft, code: '' });
       } catch (e) {
+        if (since !== left) return;
         if (errorIs(e, { code: 'RATE_LIMITED' }) || errorIs(e, { status: 429 })) return fail('verify.locked', { mode: 'locked', attemptsLeft: 0, code: '' });
         fail(apiFailure(e), { code: '' });
       }
@@ -359,10 +452,18 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
 
     createPasskey: () => asWayIn(createPasskey()),
 
+    setBirth(part, value) {
+      store.patch({ birth: { ...store.get().birth, [part]: value.replace(/\D/g, '').slice(0, part === 'year' ? 4 : 2) }, error: undefined });
+    },
+
+    submitBirth: () => asWayIn(submitBirth()),
+
     continueAfterHold: goOnAfterHold,
 
     leave() {
       gone = true;
+      left += 1;
+      if (store.get().birth !== NO_DATE) store.patch({ birth: NO_DATE });
       goOnAfterHold();
     },
   };
