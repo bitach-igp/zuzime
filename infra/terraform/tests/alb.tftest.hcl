@@ -688,7 +688,7 @@ run "sso_rate_rules_by_default" {
         && length(r.action[0].block) == 1
         && r.statement[0].rate_based_statement[0].limit == 20
         && r.statement[0].rate_based_statement[0].aggregate_key_type == "IP"
-        && r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string == "^/v1/institutions/[^/]+/sso(/link)?/start/?$"
+        && r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string == "^(/v1)?/institutions/[^/]+/sso(/link)?/start/?$"
       ) if r.name == "sso-start-rate-limit"
     ])
     error_message = "T-1133: the start rule blocks past 20 requests per IP in 5 minutes on the SSO start paths only, at priority 2"
@@ -701,7 +701,7 @@ run "sso_rate_rules_by_default" {
         && length(r.action[0].block) == 1
         && r.statement[0].rate_based_statement[0].limit == 100
         && r.statement[0].rate_based_statement[0].aggregate_key_type == "IP"
-        && r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string == "^/v1/sso/(callback|exchange)/?$"
+        && r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string == "^(/v1)?/sso/(callback|exchange)/?$"
       ) if r.name == "sso-rate-limit"
     ])
     error_message = "T-1133: the callback and exchange keep their own budget of 100 per IP in 5 minutes, at priority 3"
@@ -764,10 +764,10 @@ run "join_rate_rule_by_default" {
         && r.statement[0].rate_based_statement[0].limit == 300
         && r.statement[0].rate_based_statement[0].aggregate_key_type == "IP"
         && length(r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].field_to_match[0].uri_path) == 1
-        && [for t in r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].text_transformation : t.type] == ["URL_DECODE"]
+        && { for t in r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].text_transformation : tostring(t.priority) => t.type } == { "0" = "URL_DECODE", "1" = "NORMALIZE_PATH_WIN" }
       ) if r.name == "join-rate-limit"
     ])
-    error_message = "T-2297: the rule blocks past 300 requests per IP in 5 minutes, on the decoded path"
+    error_message = "T-2297: the rule blocks past 300 requests per IP in 5 minutes, on the decoded and normalized path"
   }
 
   assert {
@@ -809,6 +809,41 @@ run "join_rate_rule_by_default" {
       can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "join-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string, jsondecode("\"${replace(path, "%", "\\u00")}\""))) == counted
     ])
     error_message = "T-2297: the rule counts the public join paths, with and without /v1 and with an encoded slash, and not the staff's join-requests"
+  }
+}
+
+# T-2390: the rules that count by path decode it (priority 0) and then normalize it (priority 1), as the API's URL parser reads dot segments and
+# backslashes. The webhook and large-body rules read the path as sent.
+run "path_counting_rules_decode_then_normalize_and_the_others_read_the_path_as_sent" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    webhook_listener  = { allowed_cidrs = ["198.51.100.0/24"] }
+    large_body_routes = [{ host = "api-il-internal.test.example", path_regex = "^/v1/institutions/[0-9a-f-]+/rosters$" }]
+  }
+
+  assert {
+    condition = alltrue([
+      for name in ["sso-start-rate-limit", "sso-rate-limit", "join-rate-limit"] : {
+        for t in one([for r in aws_wafv2_web_acl.this.rule : r if r.name == name]).statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].text_transformation :
+        tostring(t.priority) => t.type
+      } == { "0" = "URL_DECODE", "1" = "NORMALIZE_PATH_WIN" }
+    ])
+    error_message = "T-2390: each of the three rules decodes the path at priority 0 and normalizes it at priority 1, and does nothing else to it"
+  }
+
+  assert {
+    condition     = [for t in one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].text_transformation : t.type] == ["NONE"]
+    error_message = "T-2390: the webhook allow-list reads the path as sent"
+  }
+
+  assert {
+    condition     = [for t in one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "body-size-outside-exempt-path-0"]).statement[0].and_statement[0].statement[3].not_statement[0].statement[0].regex_match_statement[0].text_transformation : t.type] == ["NONE"]
+    error_message = "T-2390: the large-body path rule reads the path as sent"
   }
 }
 
