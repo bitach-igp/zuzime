@@ -1287,7 +1287,7 @@ run "staging_funding_crowded_passes_the_hosted_load_set" {
           m.environment["CROWDED_PAGE_TTL_MINUTES"] == "1440",
           m.environment["CROWDED_REDIRECT_HOSTS"] == "app.staging.zuz.example,staging.zuz.example",
           !anytrue([for k in ["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"] : contains(keys(m.environment), k)]),
-          !contains(keys(m.environment), "CROWDED_BINDING"),
+          m.environment["CROWDED_BINDING"] == "sandbox",
           !contains(keys(m.environment), "CROWDED_NONPROFIT_CHAPTER_ID"),
         ]
       ]
@@ -1450,6 +1450,7 @@ run "prod_funding_crowded_passes_the_hosted_load_set" {
     markets               = ["il", "us"]
     provider_funding      = "crowded"
     crowded_ach_hold_days = 3
+    crowded_binding       = "sandbox"
   }
 
   assert {
@@ -1463,7 +1464,7 @@ run "prod_funding_crowded_passes_the_hosted_load_set" {
           m.environment["CROWDED_PAGE_TTL_MINUTES"] == "1440",
           m.environment["CROWDED_REDIRECT_HOSTS"] == "app.zuz.example,zuz.example",
           !anytrue([for k in ["CROWDED_BASE_URL", "CROWDED_API_TOKEN", "CROWDED_WEBHOOK_SECRETS", "CROWDED_MEMBER_HMAC_KEY", "CROWDED_FUNDING_HMAC_KEY"] : contains(keys(m.environment), k)]),
-          !contains(keys(m.environment), "CROWDED_BINDING"),
+          m.environment["CROWDED_BINDING"] == "sandbox",
           !contains(keys(m.environment), "CROWDED_NONPROFIT_CHAPTER_ID"),
         ]
       ]
@@ -1584,6 +1585,7 @@ run "prod_no_stripe_anywhere" {
     markets               = ["il", "us"]
     provider_funding      = "crowded"
     crowded_ach_hold_days = 3
+    crowded_binding       = "sandbox"
   }
 
   assert {
@@ -2161,4 +2163,262 @@ run "prod_refuses_a_member_app_url_with_a_path" {
   }
 
   expect_failures = [var.member_app_url]
+}
+
+# T-2299: each environment states its bank binding, and prod states it whenever Crowded is chosen. The key goes to the api and worker only.
+run "staging_refuses_a_live_bank_binding" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+    crowded_binding       = "live"
+  }
+
+  expect_failures = [var.crowded_binding]
+}
+
+run "prod_refuses_crowded_without_a_stated_binding" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+  }
+
+  expect_failures = [terraform_data.crowded_funding_required]
+}
+
+run "prod_refuses_an_unknown_bank_binding" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+    crowded_binding       = "production"
+  }
+
+  expect_failures = [var.crowded_binding]
+}
+
+run "prod_passes_a_stated_live_binding_to_api_and_worker" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets               = ["il", "us"]
+    provider_funding      = "crowded"
+    crowded_ach_hold_days = 3
+    crowded_binding       = "live"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker] : toset(keys(svc)) == toset(["il", "us"]) && alltrue([for m in values(svc) : m.environment["CROWDED_BINDING"] == "live"])])
+    error_message = "T-2299: every prod api and worker container gets the binding as it is stated"
+  }
+
+  assert {
+    condition     = length([for m in values(module.jit) : m if contains(keys(m.environment), "CROWDED_BINDING")]) == 0
+    error_message = "T-2299: the card decision service is not given the binding"
+  }
+}
+
+run "prod_passes_no_binding_without_crowded" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    provider_funding = "sim"
+    crowded_binding  = "live"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for m in values(svc) : !contains(keys(m.environment), "CROWDED_BINDING")])])
+    error_message = "T-2299: with funding on the simulator no service is given a binding"
+  }
+}
+
+# T-2299: the markets whose institutions the one worker covers. Only the worker is given the key, and only where one market is built.
+run "staging_passes_no_institution_markets_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets = ["il", "us"]
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for m in values(svc) : !contains(keys(m.environment), "INSTITUTION_MARKETS")])])
+    error_message = "T-2299: with no institution markets set no service is given the key"
+  }
+}
+
+run "staging_passes_the_institution_markets_to_the_worker_only" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets             = ["il"]
+    institution_markets = ["us", "il"]
+  }
+
+  assert {
+    condition     = toset(keys(module.worker)) == toset(["il"]) && module.worker["il"].environment["INSTITUTION_MARKETS"] == "IL,US"
+    error_message = "T-2299: the one worker gets both market codes, in the form its config reads"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.jit] : alltrue([for m in values(svc) : !contains(keys(m.environment), "INSTITUTION_MARKETS")])])
+    error_message = "T-2299: neither the api nor the card decision service is given the key"
+  }
+}
+
+run "staging_refuses_institution_markets_with_both_markets_built" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    markets             = ["il", "us"]
+    institution_markets = ["il", "us"]
+  }
+
+  expect_failures = [terraform_data.institution_markets_one_worker]
+}
+
+run "staging_refuses_institution_markets_without_il" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    institution_markets = ["us"]
+  }
+
+  expect_failures = [var.institution_markets]
+}
+
+run "staging_refuses_an_unknown_institution_market" {
+  command = plan
+
+  module {
+    source = "./envs/staging"
+  }
+
+  variables {
+    institution_markets = ["il", "fr"]
+  }
+
+  expect_failures = [var.institution_markets]
+}
+
+run "prod_passes_no_institution_markets_by_default" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets = ["il", "us"]
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.worker, module.jit] : alltrue([for m in values(svc) : !contains(keys(m.environment), "INSTITUTION_MARKETS")])])
+    error_message = "T-2299: with no institution markets set no service is given the key"
+  }
+}
+
+run "prod_passes_the_institution_markets_to_the_worker_only" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets             = ["il"]
+    institution_markets = ["us", "il"]
+  }
+
+  assert {
+    condition     = toset(keys(module.worker)) == toset(["il"]) && module.worker["il"].environment["INSTITUTION_MARKETS"] == "IL,US"
+    error_message = "T-2299: the one worker gets both market codes, in the form its config reads"
+  }
+
+  assert {
+    condition     = alltrue([for svc in [module.api, module.jit] : alltrue([for m in values(svc) : !contains(keys(m.environment), "INSTITUTION_MARKETS")])])
+    error_message = "T-2299: neither the api nor the card decision service is given the key"
+  }
+}
+
+run "prod_refuses_institution_markets_with_both_markets_built" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    markets             = ["il", "us"]
+    institution_markets = ["il", "us"]
+  }
+
+  expect_failures = [terraform_data.institution_markets_one_worker]
+}
+
+run "prod_refuses_institution_markets_without_il" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    institution_markets = ["us"]
+  }
+
+  expect_failures = [var.institution_markets]
+}
+
+run "prod_refuses_an_unknown_institution_market" {
+  command = plan
+
+  module {
+    source = "./envs/prod"
+  }
+
+  variables {
+    institution_markets = ["il", "fr"]
+  }
+
+  expect_failures = [var.institution_markets]
 }

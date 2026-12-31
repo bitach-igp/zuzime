@@ -187,3 +187,26 @@ variable "member_app_url" {
     error_message = "member_app_url must be one bare https origin: https://, a lower-case host name, and no port, path, trailing slash or wildcard."
   }
 }
+
+variable "crowded_binding" {
+  description = "The bank binding prod states with provider_funding = crowded: sandbox or live (CROWDED_BINDING, api and worker). It changes the recorded mode only: the base address and the token are secrets. No default: provider_funding = crowded refuses to plan without it, and without crowded it is not passed."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.crowded_binding == null ? true : contains(["sandbox", "live"], var.crowded_binding)
+    error_message = "crowded_binding must be sandbox or live."
+  }
+}
+
+variable "institution_markets" {
+  description = "Markets whose institutions this environment's one worker covers, lower-case codes (INSTITUTION_MARKETS, worker only). The default [] passes nothing and the worker covers its own market. Must contain \"il\", and is refused where var.markets builds both markets."
+  type        = set(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = length(var.institution_markets) == 0 || (contains(tolist(var.institution_markets), "il") && length(setsubtract(var.institution_markets, ["il", "us"])) == 0)
+    error_message = "institution_markets must be empty, or contain \"il\" and only name \"il\" and \"us\"."
+  }
+}

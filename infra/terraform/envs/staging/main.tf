@@ -235,6 +235,8 @@ locals {
   # T-2187: the console's https origin, on the host its service answers on, for the api and worker only. The staff invite links and the
   # staff sign-in return use it.
   console_origin_env = tomap({ CONSOLE_WEB_ORIGIN = "https://${local.hosts.console}" })
+  # T-2299: the markets whose institutions the one worker covers, for the worker only, and only when some are named. The config reads upper-case codes.
+  institution_markets_env = length(var.institution_markets) == 0 ? tomap({}) : tomap({ INSTITUTION_MARKETS = join(",", [for m in sort(var.institution_markets) : upper(m)]) })
   # T-1152: the AWS notification adapters (SES, End User Messaging SMS) sign with the task IAM role, so their sets are plain values, not
   # secrets, and pass as environment. A set is passed only for the chosen adapter; a null value is dropped, so a missing one reaches the
   # config as absent and the process refuses to boot naming the key. The configuration sets are optional and pass whenever set. The
@@ -263,12 +265,14 @@ locals {
   # worker (jit runs funding on sim, where the config refuses the funding-only keys). Choosing crowded binds member-account and
   # institution-banking to Crowded too (the config refuses funding without them). The hold days have no default: a null is dropped and
   # terraform_data.crowded_funding_required refuses the plan. CROWDED_PAGE_TTL_MINUTES is 1440 (owner decision F2). Not passed:
-  # CROWDED_BINDING (defaults to sandbox) and CROWDED_NONPROFIT_CHAPTER_ID (hosted loads pay into the institution chapter).
+  # CROWDED_NONPROFIT_CHAPTER_ID (hosted loads pay into the institution chapter).
+  # T-2299: CROWDED_BINDING is the bank binding the environment states; it is the recorded mode only, apart from the base address and the token.
   funding_plain_env = {
     for k, v in(var.provider_funding == "crowded" ? tomap({
       PROVIDER_MEMBER_ACCOUNT      = "crowded"
       PROVIDER_INSTITUTION_BANKING = "crowded"
       CROWDED_ACH_HOLD_DAYS        = var.crowded_ach_hold_days == null ? null : tostring(var.crowded_ach_hold_days)
+      CROWDED_BINDING              = var.crowded_binding
       CROWDED_PAGE_TTL_MINUTES     = "1440"
       CROWDED_REDIRECT_HOSTS       = join(",", [local.hosts.app, local.hosts.apex])
     }) : tomap({})) : k => v if v != null
@@ -633,6 +637,17 @@ resource "terraform_data" "crowded_funding_required" {
   }
 }
 
+# T-2299: with both markets built each worker covers its own market, so naming the institution markets there would have two workers cover one
+# institution.
+resource "terraform_data" "institution_markets_one_worker" {
+  lifecycle {
+    precondition {
+      condition     = length(var.institution_markets) == 0 || length(var.markets) == 1
+      error_message = "institution_markets is for an environment that builds one market: with both built, each worker covers its own."
+    }
+  }
+}
+
 module "ses" {
   source            = "../../modules/ses"
   count             = var.ses_enabled ? 1 : 0
@@ -878,7 +893,7 @@ module "worker" {
   desired_count              = 2
   min_capacity               = 2
   max_capacity               = 6
-  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.events_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.member_app_env, local.console_origin_env, local.funding_plain_env, local.notify_plain_env)
+  environment                = merge(local.common_env, { SERVICE_ROLE = "worker", MARKET = each.value.code }, local.social_env, local.events_env, local.auth_passkey_env, local.staff_auth_env, local.staff_alert_env, local.perdiem_test_env, local.member_app_env, local.console_origin_env, local.institution_markets_env, local.funding_plain_env, local.notify_plain_env)
   secrets                    = merge(local.common_secrets, local.provider_secrets)
   secret_kms_key_arns        = [module.kms_secrets.key_arn]
   database_access            = true
