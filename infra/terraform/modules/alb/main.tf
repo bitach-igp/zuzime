@@ -151,11 +151,12 @@ resource "aws_wafv2_ip_set" "webhook_providers" {
   tags               = var.tags
 }
 
-# T-1133: the paths the SSO rate rules count (RE2, matched after URL decoding). Starts: the public sign-in start and the link start. Other: the
-# callback and the exchange.
+# T-1133: the paths the SSO rate rules count (RE2). Starts: the public sign-in start and the link start. Other: the callback and the exchange.
+# T-2390: the SSO and join rules match the path after two steps: URL_DECODE, then NORMALIZE_PATH_WIN, which reads a backslash as a slash and
+# resolves `.`, `..` and repeated slashes. The API's URL parser (apps/api server.ts) reads dot segments and backslashes the same way.
 locals {
-  sso_start_path_regex = "^/v1/institutions/[^/]+/sso(/link)?/start/?$"
-  sso_other_path_regex = "^/v1/sso/(callback|exchange)/?$"
+  sso_start_path_regex = "^(/v1)?/institutions/[^/]+/sso(/link)?/start/?$"
+  sso_other_path_regex = "^(/v1)?/sso/(callback|exchange)/?$"
   # T-2297: the public join operations. The API serves a path with and without /v1, so both are counted. The staff's
   # /v1/institutions/{id}/join-requests is not one of them.
   join_path_regex = "^(/v1)?/join/"
@@ -254,6 +255,10 @@ resource "aws_wafv2_web_acl" "this" {
                 priority = 0
                 type     = "URL_DECODE"
               }
+              text_transformation {
+                priority = 1
+                type     = "NORMALIZE_PATH_WIN"
+              }
             }
           }
         }
@@ -287,6 +292,10 @@ resource "aws_wafv2_web_acl" "this" {
               text_transformation {
                 priority = 0
                 type     = "URL_DECODE"
+              }
+              text_transformation {
+                priority = 1
+                type     = "NORMALIZE_PATH_WIN"
               }
             }
           }
@@ -323,6 +332,10 @@ resource "aws_wafv2_web_acl" "this" {
               text_transformation {
                 priority = 0
                 type     = "URL_DECODE"
+              }
+              text_transformation {
+                priority = 1
+                type     = "NORMALIZE_PATH_WIN"
               }
             }
           }
