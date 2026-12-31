@@ -1614,3 +1614,17 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2324](T-2324.md) | SEC | Move ws and js-yaml to their patched releases (reviewer-money) | REQ-SEC | phase 1 · P0 · CODED 2026-12-31 |
 | [T-2322](T-2322.md) | ADM | Outside production one Zuz person can approve their own proposal; staff changes and institutions' own approvals still take two (after T-2124, T-2295; reviewer-money) | REQ-ADM-002, REQ-AUTH-011 | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
+| [T-2330](T-2330.md) | AUTH | A text message tells a person that their first sign-in is done (after T-2302; reviewer-money) | REQ-AUTH-003, REQ-NOT-001 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2331](T-2331.md) | INS | The second-approver limit is one named value for shekels and one for dollars, and the console shows the right one (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2332](T-2332.md) | INS | A funding run pays exactly the count and total that its preview showed (after T-2331; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2333](T-2333.md) | INS | An approval of a funding run covers the count and total it was given for (after T-2332; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2334](T-2334.md) | ADM | An admin finds the person to give an institution role to by phone or roster name (after T-1801; reviewer-money) | REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2335](T-2335.md) | ADM | Customer search finds a person by the name they gave in the app (after T-2334; reviewer-money) | REQ-ADM-004 | phase 1 · P2 · SLICED 2026-12-31 |
+| [T-2336](T-2336.md) | SETUP | The local demo has a simulated per-diem bank (after T-2279, T-2319; reviewer-money) | REQ-WAL-002, REQ-INS-022 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2337](T-2337.md) | SETUP | The demo seed makes a US non-profit ready to fund a beneficiary (after T-2336) | REQ-INS-022, REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2338](T-2338.md) | ADM | Compliance can end the link between a KYB person and a Zuz account (after T-2310; reviewer-money) | REQ-INS-011 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2339](T-2339.md) | ADM | The admin KYB page ends a person's account link (after T-2338; reviewer-money) | REQ-INS-011, REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2340](T-2340.md) | LED | The nightly projection check reads each account through its institution's market (after T-2298; reviewer-money) | REQ-LED-004, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2341](T-2341.md) | INS | The US account screen gives an institution under Zuz's company its own next step (after T-2308) | REQ-INS-022 | phase 1 · P2 · SLICED 2026-12-31 |
+| [T-2342](T-2342.md) | ADM | A flag's page says when it last changed, and who only when it knows (after T-2322, T-2325) | REQ-ADM-002 | phase 1 · P2 · SLICED 2026-12-31 |
+| [T-2343](T-2343.md) | SETUP | RUN-19 and the reconciliation flag name each other, and the money step names its card (after T-2323) | REQ-INS-022, REQ-ADM-002 | phase 1 · P1 · SLICED 2026-12-31 |
