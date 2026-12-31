@@ -111,6 +111,33 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(done.paid).toBe(2);
   });
 
+  it.each([['ILS', 500_000n], ['USD', 125_000n]] as const)('in %s a run just below or at the value starts on one approval, and just above it waits, with nobody asked to pay before the second (T-2331)', async (currency, value) => {
+    for (const [minor, second] of [[value - 1n, false], [value, false], [value + 1n, true]] as const) {
+      const total = money(minor, currency);
+      const id = uuidv7();
+      const pay = vi.fn(async () => ({ status: 'paid' as const }));
+      const start = vi.fn(async () => 0);
+      const a: AllowanceActivities = {
+        loadSchedule: async () => ({ institutionId, amount: total, memberFilter: [], active: true }),
+        listMembers: async () => [{ memberPartyId: uuidv7() }],
+        recordRun: async () => undefined,
+        // The real approvals, as the activities ask them.
+        isApproved: (wf, t, by) => activities.isApproved(wf, t, by),
+        startRun: start,
+        payMember: pay,
+        recordPayment: async () => undefined,
+        emitSummary: async () => undefined,
+      };
+      expect((await preview(a, id, '2026-11-01')).requiresSecondApproval, `${minor}`).toBe(second);
+      if (second) {
+        for (let ask = 0; ask < 2; ask++) await expect(run(a, id, '2026-11-01', finance1)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        expect([start, pay].map((f) => f.mock.calls.length)).toEqual([0, 0]);
+      }
+      expect(await run(a, id, '2026-11-01', second ? finance2 : finance1), `${minor}`).toMatchObject({ status: 'completed', paid: 1, total });
+      expect(pay).toHaveBeenCalledTimes(1);
+    }
+  });
+
   const paidRows = async (wf: string) => ({
     payments: (await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount,
     transfers: (await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount,

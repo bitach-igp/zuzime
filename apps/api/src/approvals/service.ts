@@ -12,8 +12,8 @@ import type { Standing } from './standing.ts';
 export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change' | 'risk_tier_change' | 'fx_conversion_end' | 'addon_resolution' | 'closure_refund' | 'payout_end';
 export type ApprovalStatus = 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
 
-/** ₪5,000 (REQ-INS-004): institution money over this needs a second finance approver. */
-export const SECOND_APPROVER_THRESHOLD_ILS_MINOR = 500_000n;
+/** REQ-INS-004: institution money over ₪5,000.00 or $1,250.00 needs a second finance approver; at the value one is enough. The one place it is written. */
+export const SECOND_APPROVER_THRESHOLD_MINOR: Readonly<Record<Currency, bigint>> = { ILS: 500_000n, USD: 125_000n };
 const DEFAULT_TTL_MS = 7 * 86_400_000;
 
 export interface ApprovalRequest {
@@ -54,8 +54,7 @@ interface Row {
 /** How many distinct approvers an action needs. */
 export function approversRequired(kind: ApprovalKind, amount?: Money): number {
   if (kind === 'flag_flip' || kind === 'provider_binding' || kind === 'ledger_correction' || kind === 'fx_rate' || kind === 'staff_grant' || kind === 'institution_deposit' || kind === 'credit_limit' || kind === 'kyb_decision' || kind === 'price_rule' || kind === 'plan_version' || kind === 'legal_publish' || kind === 'zuz_staff_change' || kind === 'risk_tier_change' || kind === 'fx_conversion_end' || kind === 'addon_resolution' || kind === 'closure_refund' || kind === 'payout_end') return 2;
-  if (amount && amount.currency === 'ILS' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR) return 2;
-  if (amount && amount.currency === 'USD' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR / 4n) return 2; // ~₪5,000 at 1:4 as a conservative floor
+  if (amount && amount.minor > SECOND_APPROVER_THRESHOLD_MINOR[amount.currency]) return 2;
   return 1;
 }
 
@@ -107,7 +106,7 @@ export class ApprovalService {
         where kind = 'payout' and scope = $1 and currency = 'ILS' and created_at > $2 and status not in ('rejected', 'expired')`,
       [input.scope, new Date(now.getTime() - 24 * 3_600_000)],
     );
-    return BigInt(r.rows[0]?.total ?? '0') + input.amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR ? 2 : 1;
+    return BigInt(r.rows[0]?.total ?? '0') + input.amount.minor > SECOND_APPROVER_THRESHOLD_MINOR.ILS ? 2 : 1;
   }
 
   /**

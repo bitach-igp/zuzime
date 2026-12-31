@@ -32,7 +32,7 @@ import { createSchedule as createAction, runAllowance } from '../app/allowances/
 import { NewSchedule } from '../app/allowances/Allowances.tsx';
 import { RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
-import { canApprove, checkSchedule, cohortText, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
+import { canApprove, checkSchedule, cohortText, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
 import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
 import type { Kept } from './keyed.ts';
 import { encodeLanding } from './session.ts';
@@ -203,12 +203,14 @@ describe('a new schedule takes a step-up (T-1886, REQ-AUTH-006)', () => {
 });
 
 describe('the second-approver note before a run (T-0676, REQ-INS-004)', () => {
-  it('a preview over ₪5,000.00 says a second finance member approves; at exactly ₪5,000.00, or in dollars, it does not', () => {
-    expect(needsSecondApprover({ minor: 500_001n, currency: 'ILS' })).toBe(true);
-    expect(needsSecondApprover({ minor: 500_000n, currency: 'ILS' })).toBe(false);
-    expect(needsSecondApprover({ minor: 9_000_000n, currency: 'USD' })).toBe(false);
-    for (const l of ['en', 'he'] as const) expect(t('allowances.preview.approver', l)).toBeTruthy();
-    expect(t('allowances.preview.approver', 'en')).toContain('5,000');
+  it('the note and the waiting line name the amount they are given, in both languages, and no amount of their own (T-2331)', () => {
+    for (const key of ['allowances.preview.approver', 'allowances.run.waiting'] as const) {
+      for (const l of ['en', 'he'] as const) {
+        expect(COPY[l][key]).toContain('{above}');
+        expect(COPY[l][key]).not.toMatch(/\d/);
+      }
+      expect(t(key, 'en', { above: '$1.00' })).toMatch(/^Over \$1\.00: /);
+    }
   });
 });
 
