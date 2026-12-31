@@ -3,10 +3,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Result } from './api.ts';
 import type { RunResult, RunSummary, Schedule, ScheduleRequest } from './allowances.ts';
-import { checkAmount, fundMember, isOpen, newPayment, showFund, type FundDeps, type FundView } from './fund-member.ts';
+import { fundStore, type FundLocks, type FundStorage } from './fund-member-store.ts';
+import { checkAmount, fundMember, isOpen, newPayment, recall, showFund, type FundDeps, type FundView } from './fund-member.ts';
 import { UNCONFIRMED } from './keyed.ts';
 
-type Fault = 'lost before' | 'lost after' | 'unconfirmed' | { code: string };
+/** `gone before` and `gone after`: the page goes, so the call never answers, before or after the API acted. */
+type Fault = 'lost before' | 'lost after' | 'unconfirmed' | 'gone before' | 'gone after' | { code: string };
+
+/** The browser's storage, in memory. */
+function memory(): FundStorage & { items: Map<string, string> } {
+  const items = new Map<string, string>();
+  return { items, getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v), removeItem: (k) => void items.delete(k) };
+}
+const noLocks = (): FundLocks | undefined => undefined;
 
 /** The API's side: what it made and paid, and what goes wrong on the next calls. */
 function bank() {
@@ -28,7 +37,10 @@ function bank() {
   const faulty = async <T>(fault: Fault | undefined, act: () => Result<T>): Promise<Result<T>> => {
     if (fault === 'lost before') throw new Error('network down');
     if (typeof fault === 'object') return { ok: false, code: fault.code };
+    const gone = new Promise<never>(() => {});
+    if (fault === 'gone before') return gone;
     const r = act();
+    if (fault === 'gone after') return gone;
     if (fault === 'lost after') throw new Error('network down');
     return fault === 'unconfirmed' ? { ok: false, code: UNCONFIRMED } : r;
   };
@@ -78,13 +90,16 @@ function bank() {
       return faulty(b.faults.look.shift(), () => ({ ok: true, value: [...b.runs.values()].find((r) => r.scheduleId === scheduleId) }));
     },
     newKey: () => `key-${++n}`,
+    store: fundStore('i1', 'm1', () => storage, noLocks),
   };
-  return { b, deps, runOn };
+  const storage = memory();
+  return { b, deps, runOn, storage };
 }
 
 let world: ReturnType<typeof bank>;
 let payment: ReturnType<typeof newPayment>;
-const send = (amountText = '50.00'): Promise<FundView> => fundMember(world.deps, payment, { memberId: 'm1', name: 'Payment to Noa', amountText });
+const order = (amountText = '50.00') => ({ memberId: 'm1', memberName: 'Noa', locale: 'en' as const, amountText });
+const send = (amountText?: string): Promise<FundView> => fundMember(world.deps, payment, order(amountText));
 const fifty = { minor: 5000n, currency: 'USD' };
 beforeEach(() => {
   world = bank();
@@ -137,8 +152,8 @@ describe('one payment to one beneficiary (T-2307)', () => {
   });
 
   it('a long name fits the limit of a schedule', async () => {
-    await fundMember(world.deps, payment, { memberId: 'm1', name: `${'a'.repeat(79)}\u{1F600}`, amountText: '1' });
-    expect([...world.b.schedules.values()][0]!.body.name).toBe('a'.repeat(79));
+    await fundMember(world.deps, payment, { ...order('1'), memberName: `${'a'.repeat(68)}\u{1F600}` });
+    expect([...world.b.schedules.values()][0]!.body.name).toBe(`Payment to ${'a'.repeat(68)}`);
   });
 });
 
@@ -296,6 +311,111 @@ describe('the outcomes (T-2307)', () => {
     world.b.memberCount = 0;
     expect(await send()).toEqual({ kind: 'not_payable' });
     expect(world.b.keys.run).toEqual([]);
+  });
+});
+
+describe('a payment outlives the page (T-2384)', () => {
+  const noa = { memberId: 'm1', memberName: 'Noa' };
+  const record = () => world.deps.store.read();
+  /** The page goes while a press is under way, and the card is opened again. */
+  async function goneAt(calls: number): Promise<void> {
+    void send();
+    await vi.waitFor(() => expect(world.b.calls).toHaveLength(calls));
+    payment = newPayment();
+    recall(world.deps.store, payment, noa);
+  }
+
+  it.each([
+    ['the schedule, not yet at the API', { make: ['gone before' as const] }, 2],
+    ['the schedule, made', { make: ['gone after' as const] }, 2],
+    ['the run, not yet at the API', { run: ['gone before' as const] }, 3],
+    ['the run, made', { run: ['gone after' as const] }, 3],
+    ['the look for the run', { run: ['lost after' as const], look: ['gone before' as const] }, 4],
+  ])('stopped at %s, then opened again: one schedule, one payment, and the record is gone', async (_at, faults, calls) => {
+    Object.assign(world.b.faults, structuredClone(faults));
+    await goneAt(calls);
+    expect(isOpen(payment)).toBe(true);
+    expect(await send('70')).toEqual({ kind: 'paid', amount: fifty });
+    expect(world.b.schedules.size).toBe(1);
+    expect(world.b.runs.size).toBe(1);
+    expect(new Set(world.b.keys.make)).toEqual(new Set(['key-1']));
+    expect(new Set(world.b.keys.run).size).toBeLessThanOrEqual(1);
+    expect(record()).toBeUndefined();
+  });
+
+  it('a payment that is found is looked for before the passkey', async () => {
+    world.b.faults.run = ['gone after'];
+    await goneAt(3);
+    world.b.calls.length = 0;
+    expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+    expect(world.b.calls).toEqual(['look']);
+  });
+
+  it('a schedule that has a run is never run again, whatever the run says', async () => {
+    world.b.ends = 'running';
+    const look = world.deps.look;
+    vi.spyOn(world.deps, 'look').mockImplementation(async (id) => {
+      const r = await look(id);
+      return r.ok && r.value ? { ok: true, value: { ...r.value, pending: 0 } } : r;
+    });
+    world.b.faults.run = ['gone after'];
+    await goneAt(3);
+    world.b.calls.length = 0;
+    expect(await send()).toEqual({ kind: 'unknown' });
+    expect(world.b.calls).toEqual(['look']);
+    expect(record()).not.toBeUndefined();
+  });
+
+  it('a schedule made and run before the page knew of it is read, and not run from here', async () => {
+    world.b.faults.make = ['gone after'];
+    await goneAt(2);
+    world.runOn('s1', '2026-12-30');
+    world.b.today = '2026-12-31';
+    expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+    expect(world.b.keys.run).toEqual([]);
+    expect(record()).toBeUndefined();
+  });
+
+  it.each([
+    ['paid', () => {}],
+    ['refused', () => void (world.b.ends = 'failed')],
+    ['on its way', () => void (world.b.ends = 'running')],
+    ['waiting for the second approver', () => void (world.b.ends = 'awaiting_second_approval')],
+    ['refused at the schedule', () => void (world.b.faults.make = [{ code: 'FEATURE_OFF' }])],
+    ['refused at the run', () => void (world.b.faults.run = [{ code: 'FEATURE_OFF' }])],
+    ['not sent: another rail', () => void (world.b.rail = 'ledger')],
+    ['not sent: nobody to pay', () => void (world.b.memberCount = 0)],
+  ])('an outcome removes the record: %s', async (_outcome, arrange) => {
+    arrange();
+    await send();
+    expect(isOpen(payment)).toBe(false);
+    expect(world.storage.items.size).toBe(0);
+  });
+
+  it('a refused or cancelled passkey of a new payment writes nothing', async () => {
+    world.b.stepUps = [false, 'signed out'];
+    await send();
+    await send();
+    expect(world.storage.items.size).toBe(0);
+  });
+
+  it('a refused passkey keeps an open payment', async () => {
+    world.b.faults.make = ['gone after'];
+    await goneAt(2);
+    const kept = record();
+    world.b.stepUps = [false];
+    expect(await send()).toEqual({ kind: 'unmade' });
+    expect(record()).toEqual(kept);
+  });
+
+  it.each(['VALIDATION_FAILED', 'FEATURE_OFF', 'STEP_UP_REQUIRED', 'FORBIDDEN'])('a found payment refused with %s stays open', async (code) => {
+    world.b.faults.make = ['gone after'];
+    await goneAt(2);
+    world.b.faults.make = [{ code }];
+    expect(await send()).toEqual({ kind: 'unmade' });
+    expect(record()).not.toBeUndefined();
+    expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+    expect(world.b.schedules.size).toBe(1);
   });
 });
 
