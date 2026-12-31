@@ -128,8 +128,8 @@ export interface QualificationApi {
 export interface AuthApi {
   startOtp(input: { phone: string; locale: Locale }): Promise<OtpStart>;
   verifyOtp(input: { otpId: string; code: string; purpose: OtpPurpose }): Promise<OtpVerify>;
-  /** Two-step: no `response` returns options; with it, the credential and tokens. The binding adds this install's device id. */
-  registerPasskey(input: { deviceName?: string; purpose: OtpPurpose; response?: unknown; referralCode?: string }): Promise<PasskeyRegisterResult>;
+  /** Two-step: no `response` returns options; with it, the credential and tokens. The binding adds this install's device id. `dateOfBirth` (`YYYY-MM-DD`) goes on both steps of a first sign-in (T-2303). */
+  registerPasskey(input: { deviceName?: string; purpose: OtpPurpose; response?: unknown; referralCode?: string; dateOfBirth?: string }): Promise<PasskeyRegisterResult>;
   authenticatePasskey(input: { response?: unknown }): Promise<PasskeyAuthenticateResult>;
 }
 
@@ -792,8 +792,8 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     auth: {
       startOtp: ({ phone, locale }) => client.post('/auth/otp', { body: { phone, locale } }),
       verifyOtp: ({ otpId, code, purpose }) => client.post('/auth/otp/verify', { body: { otpId, code, purpose } }),
-      registerPasskey: ({ deviceName, purpose, response, referralCode }) =>
-        client.post('/auth/passkeys/register', { body: { deviceId: session.deviceId(), purpose, ...(deviceName !== undefined ? { deviceName } : {}), ...(response !== undefined ? { response: response as Record<string, never> } : {}), ...(referralCode ? { referralCode } : {}) } }),
+      registerPasskey: ({ deviceName, purpose, response, referralCode, dateOfBirth }) =>
+        client.post('/auth/passkeys/register', { body: { deviceId: session.deviceId(), purpose, ...(deviceName !== undefined ? { deviceName } : {}), ...(response !== undefined ? { response: response as Record<string, never> } : {}), ...(referralCode ? { referralCode } : {}), ...(dateOfBirth !== undefined ? { dateOfBirth } : {}) } }),
       authenticatePasskey: ({ response }) =>
         client.post('/auth/passkeys/authenticate', { body: { deviceId: session.deviceId(), ...(response !== undefined ? { response: response as Record<string, never> } : {}) } }),
     },
