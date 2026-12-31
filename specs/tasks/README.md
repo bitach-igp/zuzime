@@ -1603,7 +1603,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2309](T-2309.md) | INS | BLOCKED: a non-profit's finance staff reach the deposit details of its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · CODED 2026-12-30 (#1728) |
 | [T-2311](T-2311.md) | ADM | BLOCKED: the identity check of an institution's control person (after T-2310) | REQ-INS-011 | phase 1 · P0 · BLOCKED 2026-12-30 |
-| [T-2312](T-2312.md) | ADM | The new institution form asks for the country and says which currency follows | REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-30 |
+| [T-2312](T-2312.md) | ADM | The new institution form asks for the country and says which currency follows | REQ-ADM-004 | phase 1 · P1 · BUILT 2026-12-31 (#1757) |
 | [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · CODED 2026-12-30 (#1735) |
 | [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · BUILT 2026-12-31 (#1755) |
 | [T-2315](T-2315.md) | APP | With only the per-diem on, the app and the listing name nothing that is off (after T-2280) | REQ-WAL-013, REQ-CRD-011 | phase 1 · P1 · SLICED 2026-12-30 |
