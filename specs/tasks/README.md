@@ -1629,5 +1629,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2387](T-2387.md) | NOT | An email that the provider refuses for our credentials or permission is tried again (after T-2097) | REQ-NOT-001, REQ-NOT-003 | phase 1 · P2 · BUILT 2026-12-31 (#1774) |
 | [T-2386](T-2386.md) | ADM | A release of a mobile that is refused has its refusal on record (after T-2069; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · P2 · BUILT 2026-12-31 (#1772) |
 | [T-2393](T-2393.md) | API | The service answers a request only under a path that reads as a path (with T-2390; reviewer-money) | REQ-INS-031, REQ-AUTH-008 | phase 1 · P1 · BUILT 2026-12-31 (#1769) |
-| [T-2394](T-2394.md) | WAL | The load check and its cases know what finance recorded when it ended a per-diem load (after T-2381; reviewer-money) | REQ-WAL-016 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2394](T-2394.md) | WAL | The load check and its cases know what finance recorded when it ended a per-diem load (after T-2381; reviewer-money) | REQ-WAL-016 | phase 1 · P1 · BUILT 2026-12-31 (#1777) |
 | [T-2382](T-2382.md) | ADM | The console API lists the per-diem loads that wait for finance and takes the decisions that end one (after T-2381; reviewer-money) | REQ-WAL-016, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1776) |
