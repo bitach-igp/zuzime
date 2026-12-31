@@ -229,15 +229,15 @@ describe('marketplace and identity providers are opt-in in Terraform (T-0042)', 
 });
 
 // T-1480: Terraform can choose `provider_funding = "crowded"`. The hosted-load set is five Secrets Manager containers (mapped only when chosen)
-// and five plain values (api and worker only); jit and the previews stay on the simulator.
+// and six plain values (api and worker only); jit and the previews stay on the simulator.
 describe('Terraform can choose Crowded funding and passes the set the config needs (T-1480)', () => {
   const SECRET_ENV = ['CROWDED_API_TOKEN', 'CROWDED_BASE_URL', 'CROWDED_FUNDING_HMAC_KEY', 'CROWDED_MEMBER_HMAC_KEY', 'CROWDED_WEBHOOK_SECRETS'];
-  const PLAIN_ENV = ['CROWDED_ACH_HOLD_DAYS', 'CROWDED_PAGE_TTL_MINUTES', 'CROWDED_REDIRECT_HOSTS', 'PROVIDER_INSTITUTION_BANKING', 'PROVIDER_MEMBER_ACCOUNT'];
+  const PLAIN_ENV = ['CROWDED_ACH_HOLD_DAYS', 'CROWDED_BINDING', 'CROWDED_PAGE_TTL_MINUTES', 'CROWDED_REDIRECT_HOSTS', 'PROVIDER_INSTITUTION_BANKING', 'PROVIDER_MEMBER_ACCOUNT'];
   const moduleBody = (hcl: string, name: string) => hcl.slice(hcl.indexOf(`module "${name}" {`), hcl.indexOf('\nmodule "', hcl.indexOf(`module "${name}" {`) + 10));
   const FILES = ['infra/terraform/envs/staging/main.tf', 'infra/terraform/envs/prod/main.tf'];
 
   for (const file of FILES) {
-    it(`${file} V1: adapter_secrets.crowded maps exactly the five keys to their containers, funding_plain_env holds the five plain keys, and none is common`, () => {
+    it(`${file} V1: adapter_secrets.crowded maps exactly the five keys to their containers, funding_plain_env holds the six plain keys, and none is common`, () => {
       const hcl = read(file);
       const names = new Set([...(/names\s*=\s*\[([\s\S]*?)\]/.exec(hcl.slice(hcl.indexOf('module "secrets"')))?.[1] ?? '').matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]!));
       const adapters = block(hcl, 'adapter_secrets');
@@ -280,7 +280,7 @@ describe('Terraform can choose Crowded funding and passes the set the config nee
     });
   }
 
-  it('V2: the ten keys Terraform passes load through the API and worker config, and every required one is needed', () => {
+  it('V2: the eleven keys Terraform passes load through the API and worker config, and every required one is needed', () => {
     const SECRETS = {
       CROWDED_BASE_URL: 'https://sandbox.crowded.example',
       CROWDED_API_TOKEN: 'crowded-token-0123456789',
@@ -292,6 +292,7 @@ describe('Terraform can choose Crowded funding and passes the set the config nee
       PROVIDER_MEMBER_ACCOUNT: 'crowded',
       PROVIDER_INSTITUTION_BANKING: 'crowded',
       CROWDED_ACH_HOLD_DAYS: '3',
+      CROWDED_BINDING: 'sandbox',
       CROWDED_PAGE_TTL_MINUTES: '1440',
       CROWDED_REDIRECT_HOSTS: 'app.zuzime.com,zuzime.com',
     };
@@ -514,8 +515,8 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
     expect(vars).toMatch(/default\s*=\s*\[\s*"AWSManagedRulesCommonRuleSet"/);
     expect(alb).toMatch(/managed_rule_group_statement\s*\{/);
     expect(alb).not.toMatch(/excluded_rule/);
-    // The only scope-downs are the two SSO rate rules' (T-1133) and the admin /auth/ rate rule's (T-1500): a managed group is never narrowed.
-    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(3);
+    // The only scope-downs are the two SSO rate rules' (T-1133), the join rate rule's (T-2297) and the admin /auth/ rate rule's (T-1500): a managed group is never narrowed.
+    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(4);
     const managed = alb.slice(alb.indexOf('for_each = { for i, g in var.managed_rule_groups'), alb.indexOf('body-size-outside-exempt-host'));
     expect(managed).not.toMatch(/scope_down_statement/);
     expect([...alb.matchAll(/rule_action_override\s*"?\s*\{/g)]).toHaveLength(1);
@@ -1002,6 +1003,56 @@ describe('TST-INS-002, TST-AGT-001: the api and worker get the origins their lin
     for (const v of ['', 'http://app.example.com', 'https://app.example.com/', 'https://app.example.com/welcome', 'https://app.example.com:443', 'https://*.example.com', 'https://APP.example.com']) {
       expect(rule.test(v), v).toBe(false);
     }
+  });
+});
+
+// T-2299: each environment states its bank binding, and the markets whose institutions its one worker covers.
+describe('TST-INS-028, TST-INS-022: each environment states its bank binding and the institution markets of its worker (T-2299)', () => {
+  const ENVS = ['staging', 'prod'];
+  const root = (env: string) => read(`infra/terraform/envs/${env}/main.tf`);
+  const variable = (env: string, name: string) => new RegExp(`variable "${name}" \\{[\\s\\S]*?\\n\\}`).exec(read(`infra/terraform/envs/${env}/variables.tf`))?.[0] ?? '';
+  const environment = (hcl: string, name: string): string => {
+    const start = hcl.indexOf(`\nmodule "${name}" {`);
+    expect(start, name).toBeGreaterThan(-1);
+    return /^ {2}environment\s*=\s*merge\([^\n]*/m.exec(hcl.slice(start, hcl.indexOf('\n}', start)))?.[0] ?? '';
+  };
+
+  it.each(ENVS)('%s passes the binding from its variable, with the Crowded set only', (env) => {
+    const hcl = root(env);
+    expect(block(hcl, 'funding_plain_env')).toMatch(/^\s*CROWDED_BINDING\s*=\s*var\.crowded_binding$/m);
+    expect(hcl.match(/\bCROWDED_BINDING\s*=/g)).toHaveLength(1);
+  });
+
+  it('staging states sandbox and takes no other value', () => {
+    expect(variable('staging', 'crowded_binding')).toMatch(/^\s*default\s*=\s*"sandbox"$/m);
+    expect(variable('staging', 'crowded_binding')).toMatch(/^\s*condition\s*=\s*var\.crowded_binding == "sandbox"$/m);
+  });
+
+  it('prod has no binding until one is stated, takes sandbox or live, and refuses Crowded without one', () => {
+    expect(variable('prod', 'crowded_binding')).toMatch(/^\s*default\s*=\s*null$/m);
+    expect(variable('prod', 'crowded_binding')).toMatch(/^\s*condition\s*=\s*var\.crowded_binding == null \? true : contains\(\["sandbox", "live"\], var\.crowded_binding\)$/m);
+    const required = /resource "terraform_data" "crowded_funding_required" \{[\s\S]*?\n\}/.exec(root('prod'))?.[0] ?? '';
+    expect(required).toMatch(/^\s*condition\s*=\s*var\.provider_funding != "crowded" \|\| var\.crowded_binding != null$/m);
+  });
+
+  it.each(ENVS)('%s gives the institution markets to the worker only, and refuses them where both markets are built', (env) => {
+    const hcl = root(env);
+    expect(hcl).toMatch(/^ {2}institution_markets_env\s*=\s*length\(var\.institution_markets\) == 0 \? tomap\(\{\}\) : tomap\(\{ INSTITUTION_MARKETS = join\(",", \[for m in sort\(var\.institution_markets\) : upper\(m\)\]\) \}\)$/m);
+    expect(environment(hcl, 'worker')).toContain('local.institution_markets_env');
+    // The definition and the worker's merge are the only uses, so no other service or shared map carries it.
+    expect(hcl.match(/\binstitution_markets_env\b/g)).toHaveLength(2);
+    expect(hcl.match(/\bINSTITUTION_MARKETS\s*=/g)).toHaveLength(1);
+    expect(variable(env, 'institution_markets')).toMatch(/^\s*default\s*=\s*\[\]$/m);
+    const rule = /resource "terraform_data" "institution_markets_one_worker" \{[\s\S]*?\n\}/.exec(hcl)?.[0] ?? '';
+    expect(rule).toMatch(/^\s*condition\s*=\s*length\(var\.institution_markets\) == 0 \|\| length\(var\.markets\) == 1$/m);
+  });
+
+  it('the worker config reads the value Terraform builds', () => {
+    expect(loadWorkerConfig({ ...VALID, APP_ENV: 'staging', PROVIDER_MODE_DEFAULT: 'sandbox', MARKET: 'IL', INSTITUTION_MARKETS: 'IL,US' }).INSTITUTION_MARKETS).toEqual(['IL', 'US']);
+  });
+
+  it('gives the previews neither setting', () => {
+    for (const file of ['infra/preview/main.tf', 'infra/preview/variables.tf']) expect(read(file), file).not.toMatch(/crowded_binding|institution_markets/i);
   });
 });
 

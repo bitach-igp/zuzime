@@ -143,6 +143,25 @@ variable "sso_rate_limits" {
   }
 }
 
+variable "join_rate_limits" {
+  description = <<-EOT
+    T-2297: requests per client IP per 5 minutes on the public join operations (`/join/*`, with and without `/v1`) before the WAF blocks. One
+    person on a phone needs about 50 with every retry (the link's 5 code starts, 5 tries of each code, and 10 each for opening the page again
+    and sending the form again). The default, 300, allows for many people behind one address, as at a sign-up event: 50 people with 4 requests
+    each, plus half again for retries. The application's own limits (T-2076) apply beside it. null leaves the rule out: an ALB whose clients
+    share one address (the internal ALB, whose every request comes from a console task) must not carry it.
+  EOT
+  type = object({
+    per_5_minutes = optional(number, 300)
+  })
+  default  = {}
+  nullable = true
+  validation {
+    condition     = var.join_rate_limits == null || try(var.join_rate_limits.per_5_minutes >= 10 && var.join_rate_limits.per_5_minutes <= 2000, false)
+    error_message = "The join rate limit must be between 10 (the WAF minimum) and 2000 (the global limit's default)."
+  }
+}
+
 variable "log_kms_key_arn" {
   type = string
 }

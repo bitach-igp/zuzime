@@ -5,11 +5,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { memoryAdminData } from '../data/memory.ts';
-import type { Deposit } from '../data/types.ts';
+import type { Deposit, InstitutionStaffRow, StaffGrantRow } from '../data/types.ts';
 import type * as Types from '../data/types.ts';
 import type { AdminData } from '../data/types.ts';
 import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
-import { canCreateInstitution, canDecide, errorWords, isFinance, newInstitutionProblemWords, parseDepositForm, parseNewInstitution, problemWords } from './view.ts';
+import { canCreateInstitution, canDecide, errorWords, isFinance, newInstitutionProblemWords, parseDepositForm, parseNewInstitution, problemWords, setupLines } from './view.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const FINN = { subject: 'staff-finance-1', roles: ['admin', 'finance'] };
@@ -204,7 +204,7 @@ describe('new institution (T-1800)', () => {
     const calls: string[] = [];
     for (const [code, field, status, words] of [
       ['FORBIDDEN', undefined, 403, 'Only admins create institutions.'],
-      ['INVALID', undefined, 422, 'The API refused the name, market or reason'],
+      ['INVALID', undefined, 422, 'The API refused the name, country or reason'],
       ['UNAVAILABLE', undefined, 503, 'unavailable'],
       ['CONFLICT', 'rate', 429, 'Too many tries'],
     ] as const) {
@@ -234,6 +234,100 @@ describe('new institution (T-1800)', () => {
     const shown = '<bdi>ישיבה &lt;i&gt;(Or)&lt;/i&gt;</bdi>';
     expect(await list()).toContain(shown);
     expect(await detail(made!.id)).toContain(shown);
+  });
+
+  // TST-ADM-004 (T-2312): the country is asked for, with nothing chosen at first.
+  const countrySelect = (html: string) => /<select[^>]*name="market"[^>]*>.*?<\/select>/.exec(html)![0];
+  const chosen = (html: string) => [...countrySelect(html).matchAll(/<option value="([^"]*)"[^>]*selected/g)].map((m) => m[1]);
+
+  it('asks for the country it is registered in, with nothing chosen, and says the choice is fixed', async () => {
+    const html = await formPage();
+    expect(html).toContain('Country it is registered in');
+    expect(html).not.toContain('Market');
+    expect(countrySelect(html)).toMatch(/<select[^>]*required=""/);
+    expect(chosen(html)).toEqual(['']);
+    expect(countrySelect(html)).toMatch(/<option value="" disabled="" selected="">/);
+    expect(countrySelect(html)).toContain('<option value="US">United States (payments in dollars)</option>');
+    expect(countrySelect(html)).toContain('<option value="IL">Israel (payments in shekels)</option>');
+    expect(html).toContain('This choice cannot be changed later.');
+    expect(html).toContain('A US non-profit that will fund beneficiaries’ cards is registered as United States.');
+  });
+
+  it('with none chosen creates nothing and says so beside the field', async () => {
+    const words = 'Choose the country it is registered in: United States or Israel.';
+    expect(newInstitutionProblemWords('market')).toBe(words);
+    const before = (await data.listInstitutions()).length;
+    for (const fields of [{ name: typed.name, reason: typed.reason, key: typed.key }, { ...typed, market: '' }]) {
+      const res = await send(fields);
+      expect(res.status).toBe(422);
+      const html = await res.text();
+      expect(countrySelect(html)).toMatch(/required aria-invalid="true" aria-describedby="market-error"/);
+      expect(html).toContain(`</select><br><span id="market-error" role="alert">${words}</span></label>`);
+      expect(html).not.toContain(`<p role="alert">${words}`);
+      expect(chosen(html)).toEqual(['']);
+      expect(keyOf(html)).toBe(typed.key);
+    }
+    const prompted = await send({ ...typed, market: '' }, true);
+    expect(((await prompted.json()) as { detail: string }).detail).toBe(words);
+    expect(await data.listInstitutions()).toHaveLength(before);
+  });
+
+  it('sends US for the United States and IL for Israel, and keeps the choice on a form given back', async () => {
+    for (const market of ['US', 'IL']) {
+      const res = await send({ name: `Chosen ${market}`, market, reason: 'r', key: `attempt-key-${market}-01` });
+      expect(res.status).toBe(303);
+      expect((await named(`Chosen ${market}`))[0]!.market).toBe(market);
+      const back = await (await send({ ...typed, market, name: ' ' })).text();
+      expect(chosen(back)).toEqual([market]);
+      expect(back).not.toContain('market-error');
+    }
+  });
+
+  const setupCard = (html: string) => /<div class="card" data-testid="institution-setup">.*?<\/ul><\/div>/.exec(html)![0];
+  const member = (role: InstitutionStaffRow['role'], phoneMasked: string, active = true): InstitutionStaffRow => ({ partyId: `party-${phoneMasked}`, role, active, phoneMasked });
+
+  it('setup for a new institution: nobody named, KYB not decided, the US account asked in their console', async () => {
+    await send(typed);
+    const [made] = await named('Yeshivat Or');
+    const card = setupCard(await detail(made!.id));
+    const base = `/institutions/${made!.id}`;
+    expect(card).toContain('<h2>Setup</h2>');
+    expect(card).toContain(`<a href="${base}/staff">Admin: Not named yet</a>`);
+    expect(card).toContain(`<a href="${base}/staff">Finance: Not named yet</a>`);
+    expect(card).toContain(`<a href="${base}/kyb">KYB: Not decided yet</a>`);
+    expect(card).toContain('<li>US account: Asked in their console</li>');
+    expect(card).not.toContain('tag green');
+  });
+
+  it('setup half done: a removed member or a staff role names nobody, and a grant still waiting says so', () => {
+    const grant = { id: 'g1', partyId: 'p9', role: 'finance', reason: 'r', requestedBy: 's', status: 'awaiting_second_approval', expiresAt: NOW.toISOString() } satisfies StaffGrantRow;
+    const lines = setupLines({ staff: [member('admin', '050***1'), member('finance', '050***2', false), member('staff', '050***3')], pendingGrants: [grant] }, { decision: { status: 'needs_more_info', reasons: [], decidedAt: NOW.toISOString() } });
+    expect(lines.map((l) => [l.label, l.words, l.done, l.page])).toEqual([
+      ['Admin', '050***1', true, 'staff'],
+      ['Finance', 'Waiting for a second admin', false, 'staff'],
+      ['KYB', 'Needs more information', false, 'kyb'],
+      ['US account', 'Asked in their console', undefined, undefined],
+    ]);
+    expect(setupLines({ staff: [], pendingGrants: [] }, { decision: { status: 'rejected', reasons: ['r'], decidedAt: NOW.toISOString() } })[2]).toMatchObject({ words: 'Rejected', done: false });
+    expect(setupLines({ staff: [], pendingGrants: [] }, undefined)[2]).toMatchObject({ words: 'Not decided yet', done: false });
+    // What the API answers before any decision.
+    expect(setupLines({ staff: [], pendingGrants: [] }, { decision: { status: 'needs_more_info', reasons: [] } })[2]).toMatchObject({ words: 'Not decided yet', done: false });
+  });
+
+  it('setup done: admin and finance named and KYB approved, each linked to the page that does it', async () => {
+    const staff = [member('admin', '050***1'), member('finance', '050***2'), member('finance', '050***4')];
+    for (const status of ['approved', 'approved_with_limits'] as const) {
+      const lines = setupLines({ staff, pendingGrants: [] }, { decision: { status, risk: 'low', reasons: [], decidedAt: NOW.toISOString() } });
+      expect(lines.map((l) => l.done)).toEqual([true, true, true, undefined]);
+      expect(lines[1]!.words).toBe('050***2, 050***4');
+    }
+    const [, kollel] = await data.listInstitutions();
+    const read = data.getInstitution.bind(data);
+    data.getInstitution = async (id, by) => ({ ...(await read(id, by))!, staff });
+    const card = setupCard(await detail(kollel!.id));
+    expect(card).toContain(`<span class="tag green">done</span> <a href="/institutions/${kollel!.id}/staff">Admin: 050***1</a>`);
+    expect(card).toContain(`<span class="tag green">done</span> <a href="/institutions/${kollel!.id}/kyb">KYB: Approved</a>`);
+    expect(card).not.toContain('tag amber');
   });
 
   it('the local store asks for the admin role, as the API does', async () => {

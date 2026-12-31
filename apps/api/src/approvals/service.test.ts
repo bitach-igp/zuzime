@@ -13,7 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
-import { ApprovalService, approversRequired, type ApprovalKind, type Approver } from './service.ts';
+import { ApprovalService, approversRequired, SECOND_APPROVER_THRESHOLD_MINOR, type ApprovalKind, type Approver } from './service.ts';
 import { roleStanding } from './standing.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
 
@@ -40,6 +40,12 @@ describe('approversRequired', () => {
     expect(approversRequired('allowance_run', money(500_000n, 'ILS'))).toBe(1);
     expect(approversRequired('allowance_run', money(500_001n, 'ILS'))).toBe(2);
     expect(approversRequired('payout', money(300_000n, 'ILS'))).toBe(1);
+  });
+
+  // T-2331: the values are written out here, so a change of one is a change of this test.
+  it.each([['ILS', 500_000n], ['USD', 125_000n]] as const)('%s has one named value: just below and at it one approver, just above it two', (currency, value) => {
+    expect(SECOND_APPROVER_THRESHOLD_MINOR[currency]).toBe(value);
+    for (const kind of ['allowance_run', 'payout'] as const) expect([value - 1n, value, value + 1n].map((minor) => approversRequired(kind, money(minor, currency))), kind).toEqual([1, 1, 2]);
   });
 });
 

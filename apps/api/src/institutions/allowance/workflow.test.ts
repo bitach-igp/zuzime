@@ -111,6 +111,59 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(done.paid).toBe(2);
   });
 
+  it.each([['ILS', 500_000n], ['USD', 125_000n]] as const)('in %s a run just below or at the value starts on one approval, and just above it waits, with nobody asked to pay before the second (T-2331)', async (currency, value) => {
+    for (const [minor, second] of [[value - 1n, false], [value, false], [value + 1n, true]] as const) {
+      const total = money(minor, currency);
+      const id = uuidv7();
+      const pay = vi.fn(async () => ({ status: 'paid' as const }));
+      const start = vi.fn(async () => 0);
+      const a: AllowanceActivities = {
+        loadSchedule: async () => ({ institutionId, amount: total, memberFilter: [], active: true }),
+        listMembers: async () => [{ memberPartyId: uuidv7() }],
+        recordRun: async () => undefined,
+        // The real approvals, as the activities ask them.
+        isApproved: (wf, t, by, count) => activities.isApproved(wf, t, by, count),
+        startRun: start,
+        payMember: pay,
+        recordPayment: async () => undefined,
+        emitSummary: async () => undefined,
+      };
+      expect((await preview(a, id, '2026-11-01')).requiresSecondApproval, `${minor}`).toBe(second);
+      if (second) {
+        for (let ask = 0; ask < 2; ask++) await expect(run(a, id, '2026-11-01', finance1)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+        expect([start, pay].map((f) => f.mock.calls.length)).toEqual([0, 0]);
+      }
+      expect(await run(a, id, '2026-11-01', second ? finance2 : finance1), `${minor}`).toMatchObject({ status: 'completed', paid: 1, total });
+      expect(pay).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('the numbers a run is asked for with are compared with the list it pays, read once, before any approval or start (T-2332)', async () => {
+    const amount = money(100n, 'USD');
+    const people = Array.from({ length: 3 }, () => ({ memberPartyId: uuidv7() }));
+    /** The list, and the amount, grow by one reading after another. */
+    const fake = (counts: number[], amounts = [amount]) => {
+      const calls = { recordRun: vi.fn(async () => undefined), isApproved: vi.fn(async () => true), startRun: vi.fn(async () => 0), payMember: vi.fn(async () => ({ status: 'paid' as const })) };
+      const next = <T>(xs: T[]): T => (xs.length > 1 ? xs.shift()! : xs[0]!);
+      const a: AllowanceActivities = { ...calls, loadSchedule: async () => ({ institutionId, amount: next(amounts), memberFilter: [], active: true }), listMembers: async () => people.slice(0, next(counts)), recordPayment: async () => undefined, emitSummary: async () => undefined };
+      return { a, calls };
+    };
+    const expected = (memberCount: number, minor: bigint, currency: 'USD' | 'ILS' = 'USD') => ({ memberCount, total: money(minor, currency) });
+    for (const wrong of [expected(1, 200n), expected(3, 200n), expected(2, 201n), expected(2, 200n, 'ILS'), expected(0, 0n)]) {
+      const { a, calls } = fake([2]);
+      await expect(run(a, 's', '2026-11-01', finance1, wrong)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'run_changed', current: { memberCount: 2, total: { minor: '200', currency: 'USD' } } } });
+      expect([calls.isApproved, calls.startRun, calls.payMember].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+      expect(calls.recordRun.mock.calls).toEqual([[expect.objectContaining({ memberCount: 2 }), 'preview']]);
+    }
+    // One cent apart, past what a JavaScript number tells apart.
+    const large = fake([1], [money(9_007_199_254_740_993n, 'USD')]);
+    await expect(run(large.a, 's', '2026-11-01', finance1, expected(1, 9_007_199_254_740_992n))).rejects.toMatchObject({ extra: { reason: 'run_changed', current: { total: { minor: '9007199254740993' } } } });
+    // The list and the amount compared are the ones paid, whatever a later reading would say.
+    const { a, calls } = fake([2, 3], [amount, money(999n, 'USD')]);
+    expect(await run(a, 's', '2026-11-01', finance1, expected(2, 200n))).toMatchObject({ status: 'completed', paid: 2, total: money(200n, 'USD') });
+    expect(calls.payMember.mock.calls.map((c) => (c as unknown[])[3])).toEqual([amount, amount]);
+  });
+
   const paidRows = async (wf: string) => ({
     payments: (await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount,
     transfers: (await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount,
