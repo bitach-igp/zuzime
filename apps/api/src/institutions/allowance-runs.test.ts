@@ -155,6 +155,32 @@ describe('POST /institutions/{id}/allowance-runs (TST-INS-003, T-0607)', () => {
     expect((await runAs(app, tokens.finance2, INST, body)).body).toMatchObject({ status: 'completed', total: { minor: '600000', currency: 'ILS' }, failures: 0 });
   });
 
+  it.each([['ILS', 500_000n], ['USD', 125_000n]] as const)('on the ledger rail in %s: at the value and just below it one finance member is enough, just above it two; the preview and the waiting run say so (T-2331)', async (currency, value) => {
+    if (currency === 'USD') {
+      const s = app.services;
+      await s.ledger.post({ idempotencyKey: 'fund-inst-usd:settle', kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await s.accounts.systemAccount('partner_settlement', 'USD'), currency, amountMinor: 1_000_000n }, { accountId: await s.accounts.institutionAccount(INST, 'USD'), currency, amountMinor: -1_000_000n }], metadata: { institutionId: INST } });
+    }
+    for (const [minor, second] of [[value - 1n, false], [value, false], [value + 1n, true]] as const) {
+      const s = await schedule(minor, 1);
+      await db.query('update org.allowance_schedule set currency = $2 where id = $1', [s.id, currency]);
+      const body = { scheduleId: s.id, date: '2026-11-13', dryRun: false };
+      const said = { needsSecondApproval: second, secondApprovalAbove: { minor: `${value}`, currency } };
+      const total = { minor: `${minor}`, currency };
+      expect((await runAs(app, tokens.finance1, INST, { ...body, dryRun: true })).body, `${minor}`).toMatchObject({ status: 'preview', rail: 'ledger', total, ...said });
+      const asked = (await runAs(app, tokens.finance1, INST, body)).body;
+      const transfers = async () => (await db.query(`select 1 from ops.transfer where idempotency_key like $1`, [`${workflowId(s.id, '2026-11-13')}:%`])).rowCount;
+      if (second) {
+        expect(asked).toMatchObject({ status: 'awaiting_second_approval', total, ...said });
+        expect(await transfers()).toBe(0);
+      }
+      const done = second ? (await runAs(app, tokens.finance2, INST, body)).body : asked;
+      expect(done, `${minor}`).toMatchObject({ status: 'completed', total, failures: 0 });
+      // A run that has started waits for nobody.
+      for (const field of ['needsSecondApproval', 'secondApprovalAbove']) expect(done).not.toHaveProperty(field);
+      expect(await transfers()).toBe(1);
+    }
+  });
+
   it('answers FEATURE_OFF while institutions.money is off', async () => {
     const s = await schedule(20_000n, 1);
     expect((await runAs(off, tokens.finance1, INST, { scheduleId: s.id, date: '2026-11-13', dryRun: true })).body).toMatchObject({ code: 'FEATURE_OFF' });
@@ -420,6 +446,40 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect(Object.fromEntries(pays.rows.map((x) => [x.member_party_id, [x.status, x.error]]))).toEqual({ [s.parties[0]!]: ['paid', null], [s.parties[1]!]: ['failed', 'no_per_diem_account'] });
     // The listing counts paid and failed; nothing pending; paidTotal has no ledger journal behind it on this rail.
     expect((await listPd(inst.id)).find((x) => x.workflowId === wf)).toMatchObject({ paid: 1, failed: 1, pending: 0 });
+  });
+
+  it('just below and at $1,250.00 one finance member is enough; just above it the bank is asked for nothing until a second one approves (T-2331, TST-INS-004, TST-INS-029)', async () => {
+    const inst = await institution(true);
+    sim.fundHome(inst.home, money(1_000_000n, 'USD'));
+    const two = await signUp(pd, '+972501230092');
+    await pd.services.identity.setUserRoles(two.partyId, ['member', 'org_finance']);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [two.partyId, inst.id]);
+    const token = (await pd.services.tokens.issue({ partyId: two.partyId, deviceId: 'web', roles: ['org_finance'] })).accessToken;
+    const principal = await pd.services.tokens.verifyAccess(token);
+    const stepUp = (await pd.services.stepUp.complete(principal, await two.device.authenticate((await pd.services.stepUp.start(principal)).options))).stepUpToken;
+    const pay = vi.spyOn(sim, 'move');
+    try {
+      for (const [minor, second] of [[124_999n, false], [125_000n, false], [125_001n, true]] as const) {
+        pay.mockClear();
+        const s = await pdSchedule(inst, 'USD', [true]);
+        await db.query('update org.allowance_schedule set amount_minor = $2 where id = $1', [s.id, minor.toString()]);
+        const body = { scheduleId: s.id, date: PD_DATE, dryRun: false };
+        const said = { rail: 'per_diem', total: { minor: `${minor}`, currency: 'USD' }, needsSecondApproval: second, secondApprovalAbove: { minor: '125000', currency: 'USD' } };
+        expect((await runPd(inst.id, { ...body, dryRun: true })).body, `${minor}`).toMatchObject({ status: 'preview', ...said });
+        let done = (await runPd(inst.id, body)).body;
+        if (second) {
+          expect(done).toMatchObject({ status: 'awaiting_second_approval', ...said });
+          expect((await runPd(inst.id, body)).body).toMatchObject({ status: 'awaiting_second_approval' });
+          expect(pay).not.toHaveBeenCalled();
+          expect((await db.query('select 1 from org.allowance_payment where workflow_id = $1', [workflowId(s.id, PD_DATE)])).rowCount).toBe(0);
+          done = (await runAs(pd, token, inst.id, body, undefined, stepUp)).body;
+        }
+        expect(done, `${minor}`).toMatchObject({ status: 'completed', rail: 'per_diem', failures: 0, total: { minor: `${minor}`, currency: 'USD' } });
+        expect(pay).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      pay.mockRestore();
+    }
   });
 
   it('the preview, the run, the schedule and the dashboard count the same people: active, and verified with an account (T-2304)', async () => {

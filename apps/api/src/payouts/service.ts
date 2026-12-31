@@ -47,7 +47,7 @@ import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
 import { PayoutError, type PayeeValidation, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
 import type { ApprovalService } from '../approvals/service.ts';
-import { approversRequired, SECOND_APPROVER_THRESHOLD_ILS_MINOR } from '../approvals/service.ts';
+import { approversRequired, SECOND_APPROVER_THRESHOLD_MINOR } from '../approvals/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
@@ -546,7 +546,7 @@ export class PayoutService implements PayoutActivities {
    */
   private refuseUnapprovable(source: PayoutSource, amount: Money): void {
     if (source.kind === 'member' && approversRequired('payout', amount) > 1) {
-      throw new DomainError('VALIDATION_FAILED', 'A payout this size needs a second approver, which a member payout does not have', { limit: { minor: SECOND_APPROVER_THRESHOLD_ILS_MINOR.toString(), currency: 'ILS' } });
+      throw new DomainError('VALIDATION_FAILED', 'A payout this size needs a second approver, which a member payout does not have', { limit: { minor: SECOND_APPROVER_THRESHOLD_MINOR[amount.currency].toString(), currency: amount.currency } });
     }
   }
 
