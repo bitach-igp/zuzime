@@ -20,6 +20,8 @@ export const unknownLoadKey = (transferId: string): string => `load-unknown:${tr
 export const creditCaseKey = (transferId: string): string => `load-credit:${transferId}`;
 /** The one case per transfer for money the vendor holds that a return or reversal now contradicts (T-0742). */
 export const returnedCaseKey = (transferId: string): string => `load-returned:${transferId}`;
+/** The nightly load check's `topup_missing` case of a load, under the key that check opens it with. */
+export const topUpMissingKey = (transferId: string): string => `hosted-load-recon:topup_missing:${transferId}`;
 
 /** The failure code of a hosted load whose payment page lapsed (T-1460): a transfer failure code, free text like `VENDOR_FAILED`, not an HTTP error. */
 export const PAGE_EXPIRED = 'PAGE_EXPIRED';
@@ -172,15 +174,29 @@ export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer,
   });
 }
 
+/** What the approved `topup_end` (T-2381) that ended this load as `outcome` holds; nothing for a proposal that is open, rejected or expired. */
+export async function approvedTopUpEnd(db: SqlClient, loadId: string, outcome: 'paid_by_hand' | 'payer_repaid'): Promise<{ approvalId: string; reference?: string; paidOn?: string } | undefined> {
+  const r = await db.query<{ id: string; reference: string | null; paid_on: string | null }>(
+    `select id::text as id, payload->>'reference' as reference, payload->>'paidOn' as paid_on from ops.approval_request
+      where kind = 'topup_end' and status = 'approved' and payload->>'transferId' = $1 and payload->>'outcome' = $2`,
+    [loadId, outcome],
+  );
+  const row = r.rows[0];
+  return row ? { approvalId: row.id, ...(row.reference ? { reference: row.reference } : {}), ...(row.paid_on ? { paidOn: row.paid_on } : {}) } : undefined;
+}
+
 /**
  * A payment on a load that failed (other than `PAGE_EXPIRED`, `MEMBER_CLOSED`), was cancelled or reversed (T-1473): one case, `load_paid_after_failure`, high, per
  * transfer, through `upsertPaymentCase` (a decided row reopens only on a payment id it has not stored). It posts nothing and moves nothing.
  * `reason` is `journal_reversed` for a load still live that a reversed journal leaves only to fail (T-2159).
+ * `repaid` is there when finance recorded that the payer has the money back (T-2394).
  */
 export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, paymentIds: readonly string[], now: Date, reason?: 'journal_reversed'): Promise<void> {
+  // Such a load became `failed` in the transaction that approved its end, so only a failed one is asked about.
+  const repaid = transfer.state === 'failed' ? await approvedTopUpEnd(db, transfer.id, 'payer_repaid') : undefined;
   await upsertPaymentCase(db, {
     kind: LOAD_PAID_AFTER_FAILURE_CASE, dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
-    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode, ...(reason ? { reason } : {}) },
+    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode, ...(reason ? { reason } : {}), ...(repaid ? { repaid } : {}) },
   });
 }
 

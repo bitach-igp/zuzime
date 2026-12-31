@@ -3,7 +3,7 @@
 // Approve as the second finance member. The decisions live in src/allowances.ts; this renders them.
 import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
-import { earlierRun, executeRun, fmt, needsSecondApprover, paidKey, previewRun, type PreviewView, type RunDeps, type RunSummary, type RunView } from '../../src/allowances.ts';
+import { earlierRun, executeRun, fmt, paidKey, previewRun, type PreviewView, type RunDeps, type RunNumbers, type RunSummary, type RunView } from '../../src/allowances.ts';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { passkeyStepUp } from '../step-up-flow.ts';
 import { previewAllowance, runAllowance } from './actions.ts';
@@ -23,21 +23,24 @@ function useDeps(): RunDeps {
 const errorKey = (code: string, otherwise: CopyKey = 'error.generic'): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FORBIDDEN' ? 'error.forbidden' : otherwise);
 
 /**
- * After the sign-in ended, or with an outcome that is not confirmed, the page is not loaded again: a load that goes to the sign-in,
- * or that fails too, would take the words with it.
+ * After the sign-in ended, with an outcome that is not confirmed, or with numbers that changed, the page is not loaded again: a load that goes to
+ * the sign-in, or that fails too, would take the words with it.
  */
-const keepsPage = (view: RunView): boolean => view.kind === 'unknown' || (view.kind === 'error' && view.code === 'UNAUTHENTICATED');
+const keepsPage = (view: RunView): boolean => view.kind === 'unknown' || view.kind === 'changed' || (view.kind === 'error' && view.code === 'UNAUTHENTICATED');
 
-function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
+/** `approving`: on a waiting run, whose numbers the approver cannot change. */
+function Outcome({ view, locale, approving = false }: { view: RunView; locale: Locale; approving?: boolean }) {
   switch (view.kind) {
     case 'completed':
       return <p role="status" data-testid="run-done">{t(paidKey('allowances.run.done', view.run.rail), locale, { paid: view.run.memberCount, total: fmt(view.run.total, locale) })}</p>;
     case 'failed':
       return <p role="status" className="error" data-testid="run-failed">{t('allowances.run.failed', locale, { failures: view.run.failures ?? 0 })}</p>;
     case 'waiting':
-      return <p role="status" data-testid="run-waiting">{t('allowances.run.waiting', locale)}</p>;
+      return <p role="status" data-testid="run-waiting">{view.run.secondApprovalAbove ? t('allowances.run.waiting', locale, { above: fmt(view.run.secondApprovalAbove, locale) }) : t('allowances.status.awaiting_second_approval', locale)}</p>;
     case 'running':
       return <p role="status" data-testid="run-running">{view.run.pending ? t('allowances.run.running.pending', locale, { pending: view.run.pending }) : t('allowances.run.running', locale)}</p>;
+    case 'changed':
+      return <p role="alert" className="error" data-testid="run-changed">{t(approving ? 'allowances.run.changed.waiting' : 'allowances.run.changed', locale, { count: view.now.memberCount, total: fmt(view.now.total, locale) })}</p>;
     case 'cancelled':
       return <p role="alert" className="error" data-testid="run-cancelled">{t('allowances.stepUp.cancelled', locale)}</p>;
     case 'unknown':
@@ -67,11 +70,13 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent 
     setPreview(await previewRun(deps, scheduleId, date));
     setBusy(false);
   };
-  const doRun = async () => {
+  const doRun = async (shown: RunNumbers) => {
     setBusy(true);
-    const view = await executeRun(deps, scheduleId, date);
+    const view = await executeRun(deps, scheduleId, date, shown);
     if (view.kind === 'unknown') setUnconfirmed((dates) => new Set(dates).add(date));
     else setOutcome(view);
+    // The old numbers leave the page: only a new preview offers the run again.
+    if (view.kind === 'changed') setPreview(undefined);
     setBusy(false);
     if (!keepsPage(view)) router.refresh();
   };
@@ -100,7 +105,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent 
               <div className="value" dir="ltr">{fmt(preview.run.total, locale)}</div>
             </div>
           </div>
-          {needsSecondApprover(preview.total) ? <p className="card" role="note" data-testid="preview-approver">{t('allowances.preview.approver', locale)}</p> : null}
+          {preview.run.needsSecondApproval && preview.run.secondApprovalAbove ? <p className="card" role="note" data-testid="preview-approver">{t('allowances.preview.approver', locale, { above: fmt(preview.run.secondApprovalAbove, locale) })}</p> : null}
           {preview.run.rows?.length ? (
             <table className="table" data-testid="preview-rows">
               <tbody>
@@ -115,7 +120,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent 
           ) : <p className="muted">{t(paidKey('allowances.preview.empty', preview.run.rail), locale)}</p>}
           <p data-testid="preview-total"><strong>{t(paidKey('allowances.preview.total', preview.run.rail), locale, { count: preview.run.memberCount, total: fmt(preview.run.total, locale) })}</strong></p>
           {canRun && !already && !spent && preview.run.memberCount > 0 && !outcome && !unconfirmed.has(date) ? (
-            <button className="primary" type="button" disabled={busy} onClick={() => void doRun()} data-testid="run-go">{t('allowances.run', locale)}</button>
+            <button className="primary" type="button" disabled={busy} onClick={() => void doRun(preview.run)} data-testid="run-go">{t('allowances.run', locale)}</button>
           ) : null}
         </>
       ) : preview?.kind === 'off' ? <Outcome view={{ kind: 'off' }} locale={locale} /> : preview ? (
@@ -128,20 +133,20 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent 
 }
 
 /**
- * The second finance member's Approve on a waiting run: the same run, posted again, with a step-up. A run that is still paying leaves the
+ * The second finance member's Approve on a waiting run: the same run, posted again with the numbers of its row (T-2332), with a step-up. A run that is still paying leaves the
  * list as it is: a running run has no Approve button, so a load would take the words with it.
  */
-export function ApproveButton({ scheduleId, runDate, locale }: { scheduleId: string; runDate: string; locale: Locale }) {
+export function ApproveButton({ scheduleId, runDate, asked, locale }: { scheduleId: string; runDate: string; asked: RunNumbers; locale: Locale }) {
   const deps = useDeps();
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<RunView | undefined>();
   return (
     <>
-      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!keepsPage(view) && view.kind !== 'running') router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
+      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate, asked); setOutcome(view); setBusy(false); if (!keepsPage(view) && view.kind !== 'running') router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
         {t('allowances.approve', locale)}
       </button>
-      {outcome ? <Outcome view={outcome} locale={locale} /> : null}
+      {outcome ? <Outcome view={outcome} locale={locale} approving /> : null}
     </>
   );
 }

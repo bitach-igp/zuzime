@@ -1588,7 +1588,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1745); reviewed after merge 2026-12-31: APPROVE. |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · BUILT 2026-12-31 (#1758) |
 | [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · CODED 2026-12-30 (#1732); reviewed after merge 2026-12-31: APPROVE. |
-| [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · BUILT 2026-12-31 (#1760) |
 | [T-2300](T-2300.md) | INS | BLOCKED: the join page shows the terms and privacy lines before a person sends their details (after T-2291) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2301](T-2301.md) | INS | A person who already has an account can take their place at an institution from the join request | REQ-INS-031, REQ-INS-002 | phase 1 · P2 · SLICED 2026-12-30 |
 | [T-2302](T-2302.md) | AUTH | The first sign-in of a person an institution approved has its own path (after T-2280; reviewer-money) | REQ-AUTH-003, REQ-AUTH-001, REQ-INS-031 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
@@ -1602,7 +1602,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · CODED 2026-12-30 (#1730) |
 | [T-2309](T-2309.md) | INS | BLOCKED: a non-profit's finance staff reach the deposit details of its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · CODED 2026-12-30 (#1728) |
-| [T-2311](T-2311.md) | ADM | BLOCKED: the identity check of an institution's control person (after T-2310) | REQ-INS-011 | phase 1 · P0 · BLOCKED 2026-12-30 |
+| [T-2311](T-2311.md) | ADM | The API records the bank's identity check of an institution's control person (after T-2310; reviewer-money) | REQ-INS-011 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2312](T-2312.md) | ADM | The new institution form asks for the country and says which currency follows | REQ-ADM-004 | phase 1 · P1 · BUILT 2026-12-31 (#1757) |
 | [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · CODED 2026-12-30 (#1735) |
 | [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · BUILT 2026-12-31 (#1755) |
@@ -1622,3 +1622,23 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2322](T-2322.md) | ADM | Outside production one Zuz person can approve their own proposal; staff changes and institutions' own approvals still take two (after T-2124, T-2295; reviewer-money) | REQ-ADM-002, REQ-AUTH-011 | phase 1 · CODED 2026-12-30; reviewed after merge 2026-12-31: APPROVE. |
 | [T-2323](T-2323.md) | SETUP | RUN-19 says what each step needs to know, and keeps the nightly reconciliation on when the flags go back (after T-2316) | REQ-INS-022, REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; reviewed after merge 2026-12-31: APPROVE. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
+| [T-2345](T-2345.md) | CRD | The JIT lock test waits long enough on a slow runner (after T-2126) | REQ-CRD-008 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2346](T-2346.md) | ADM | The console records the bank's identity check of a control person (after T-2311; reviewer-money) | REQ-INS-011 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2383](T-2383.md) | WAL | A payment page address works for as long as its page can be paid, and one payer has a limit of their own (after T-2083; reviewer-money) | REQ-WAL-002 | phase 1 · P1 · BUILT 2026-12-31 (#1773) |
+| [T-2380](T-2380.md) | INS | The nightly US reconciliation matches a per-diem top-up to its transfer (after T-2320, T-2087; reviewer-money) | REQ-INS-026, REQ-WAL-016 | phase 1 · P1 · BUILT 2026-12-31 (#1771) |
+| [T-2381](T-2381.md) | WAL | Two finance members end a per-diem load whose top-up the bank did not settle (after T-2087, T-2270, T-2380; reviewer-money) | REQ-WAL-016, REQ-WAL-011, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1775) |
+| [T-2385](T-2385.md) | WAL | A load names its member in one form, whatever the case of the letters sent (after T-2059; reviewer-money) | REQ-WAL-002 | phase 1 · P2 · BUILT 2026-12-31 (#1770) |
+| [T-2384](T-2384.md) | INS | An unconfirmed payment to a beneficiary is kept in the browser until its outcome is known (after T-2307; reviewer-money) | REQ-INS-029 | phase 1 · P0 · BUILT 2026-12-31 (#1767) |
+| [T-2389](T-2389.md) | AUTH | The test of a recovery after a first sign-in checks that one session is left (after T-2302; test only; reviewer-money) | REQ-AUTH-003 | phase 1 · P2 · BUILT 2026-12-31 (#1765) |
+| [T-2388](T-2388.md) | SETUP | RUN-19 says which night counts after a funding, and names the country as the form does (after T-2312, T-2323) | REQ-INS-022, REQ-INS-026 | phase 1 · P2 · BUILT 2026-12-31 (#1764) |
+| [T-2331](T-2331.md) | INS | Allowance runs: the approval limit (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2346](T-2346.md) | ADM | The console records the bank's identity check of a control person (after T-2311; reviewer-money) | REQ-INS-011 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2332](T-2332.md) | INS | Allowance runs: the run request (after T-2331; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2333](T-2333.md) | INS | Allowance runs: the approval record (after T-2332; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2391](T-2391.md) | APP | On a phone, a per-diem answer with no money sent asks the member to look first after a purse payment got no answer (after T-2031; reviewer-money; built by the session in apps/mobile; the triggers of `wallet.perDiem` and `p2p.enabled` add T-2391 in an app build in the stores, and `p2p.enabled` the Hebrew QR check of T-2023 on a real phone) | REQ-PAY-001, REQ-PAY-005 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2387](T-2387.md) | NOT | An email that the provider refuses for our credentials or permission is tried again (after T-2097) | REQ-NOT-001, REQ-NOT-003 | phase 1 · P2 · BUILT 2026-12-31 (#1774) |
+| [T-2386](T-2386.md) | ADM | A release of a mobile that is refused has its refusal on record (after T-2069; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · P2 · BUILT 2026-12-31 (#1772) |
+| [T-2393](T-2393.md) | API | The service answers a request only under a path that reads as a path (with T-2390; reviewer-money) | REQ-INS-031, REQ-AUTH-008 | phase 1 · P1 · BUILT 2026-12-31 (#1769) |
+| [T-2394](T-2394.md) | WAL | The load check and its cases know what finance recorded when it ended a per-diem load (after T-2381; reviewer-money) | REQ-WAL-016 | phase 1 · P1 · BUILT 2026-12-31 (#1777) |
+| [T-2382](T-2382.md) | ADM | The console API lists the per-diem loads that wait for finance and takes the decisions that end one (after T-2381; reviewer-money) | REQ-WAL-016, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1776) |
+| [T-2392](T-2392.md) | ADM | The console has a page where finance ends a per-diem load that waits for it (after T-2382; reviewer-money) | REQ-WAL-016, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1778) |

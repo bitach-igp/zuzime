@@ -142,7 +142,7 @@ run('club_jit on real Postgres', () => {
   const intents = (db: Database) => new IntentService(db, undefined as never, undefined as never, undefined as never, new StaticFlags());
 
   /** A database whose statements run in transactions that carry `name` and, when `hold`, stay open until released. */
-  const side = (base: PgDatabase, name: string, hold = false) => {
+  const side = (base: PgDatabase, name: string, hold = false, lockTimeout?: string) => {
     let enter!: () => void;
     let release!: () => void;
     const entered = new Promise<void>((r) => (enter = r));
@@ -150,6 +150,7 @@ run('club_jit on real Postgres', () => {
     const transaction = <T,>(fn: (tx: SqlClient) => Promise<T>) =>
       base.transaction(async (raw) => {
         await tagTransaction(raw, name);
+        if (lockTimeout) await raw.query(`select set_config('lock_timeout', $1, true)`, [lockTimeout]);
         const out = await fn({ query: <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => raw.query<R>(t, p) });
         if (hold) {
           enter();
@@ -176,7 +177,8 @@ run('club_jit on real Postgres', () => {
     const first = side(member, names.recovery, true);
     const recovering = recover(first.db, i.partyId);
     await first.entered;
-    const using = intents(side(jit, names.use).db).consumeAgentPurchase(i.id, 'auth-1');
+    // `club_jit` gives up a lock after 50 ms (db/roles.sql), less than it can take to see the wait here and end it: this use alone waits longer.
+    const using = intents(side(jit, names.use, false, '10s').db).consumeAgentPurchase(i.id, 'auth-1');
     const waited = await waits(names.use, names.recovery);
     first.release();
     await recovering;

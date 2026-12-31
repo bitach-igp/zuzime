@@ -3,6 +3,7 @@
 // mismatch, an outbound debit with no funding request, a payment for a page we never made); a rerun opens none; a provider page boundary
 // mid-day loses nothing; an outage is retried with back-off and then costs one case for the institution; the flag off asks the provider nothing.
 // T-2320 (TST-INS-026, TST-INS-029, TST-INS-022): a member's spending on a known per-diem account is no break; an allowance explains one debit on the home account.
+// T-2380 (TST-INS-026, TST-WAL-016): a per-diem top-up of a load explains one debit on the home account, as an allowance does.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, InstitutionBankingError, type AdvanceableClock, type BankTransaction, type CollectedPayment, type InstitutionBankingPort, type Market } from '@zuz/ports';
@@ -440,11 +441,11 @@ describe('per-diem accounts and allowances (T-2320, TST-INS-026, TST-INS-029, TS
     return id;
   }
   /** A per-diem allowance transfer as `creditPerDiem` makes it, or another one with `over`. */
-  async function allowance(over: { key?: string; minor?: bigint; state?: string; kind?: 'allowance' | 'p2p'; note?: string; of?: string; paymentRef?: string } = {}) {
+  async function allowance(over: { key?: string; minor?: bigint; currency?: 'USD' | 'ILS'; state?: string; kind?: 'allowance' | 'p2p' | 'topup'; note?: string; of?: string; paymentRef?: string } = {}) {
     n += 1;
     const key = over.key ?? `allowance:t2320:${String(n).padStart(4, '0')}`;
     const note = over.note ?? creditNote(over.of ?? enrolment, 'h:home');
-    const t = await app.services.transfers.create({ idempotencyKey: key, kind: over.kind ?? 'allowance', toPartyId: uuidv7(RUN), amount: money(over.minor ?? 5_000n, 'USD'), note }, RUN);
+    const t = await app.services.transfers.create({ idempotencyKey: key, kind: over.kind ?? 'allowance', toPartyId: uuidv7(RUN), amount: money(over.minor ?? 5_000n, over.currency ?? 'USD'), note }, RUN);
     await db.query('update ops.transfer set state = $2 where id = $1', [t.id, over.state ?? 'settled']);
     if (over.paymentRef) await linkRef(db, { entityType: 'perdiem_payment', entityId: t.id, provider: 'sim', externalId: over.paymentRef });
     return { id: t.id, key, memo: legMemo(key) };
@@ -618,5 +619,60 @@ describe('per-diem accounts and allowances (T-2320, TST-INS-026, TST-INS-029, TS
     expect(read).not.toHaveBeenCalled();
     read.mockRestore();
     expect(await pairs()).toBe(before);
+  });
+
+  describe('a per-diem top-up of a load (T-2380, TST-INS-026, TST-WAL-016)', () => {
+    const topUpNote = (of = enrolment) => `pdt1:${of}:${uuidv7(RUN)}:h=0123456789abcdef`;
+    /** A top-up transfer as `topUpPerDiem` makes it, or another one with `over`. */
+    const topUp = (over: NonNullable<Parameters<typeof allowance>[0]> = {}) => allowance({ key: `topup:${uuidv7(RUN)}:1`, kind: 'topup', ...over, note: over.note ?? topUpNote(over.of) });
+    const pairOf = async (id: string) => (await db.query<{ kind: string; value: string }>('select kind, value from ops.workflow_marker where subject_id = $1', [id])).rows;
+
+    it.each(['settled', 'submitted'])('a %s top-up explains its debit by its memo and by its payment ref, and a rerun opens no case', async (state) => {
+      const byMemo = await topUp({ state });
+      await topUp({ state, paymentRef: `p:home:top-${state}1` });
+      await topUp({ state, paymentRef: `p:home:top-${state}2` });
+      const rows = [debit(`Per diem ${byMemo.memo} (book)`), { ...debit(BANK_TEXT), transactionRef: `p:home:top-${state}1` }, debit(`Book p:home:top-${state}2`)];
+      const at = night();
+      for (let i = 0; i < 2; i++) expect(await run(rows, at)).toEqual({ broken: [], breaks: 0 });
+      expect(await pairOf(byMemo.id)).toEqual([{ kind: 'us_recon_allowance', value: rows[0]!.transactionRef }]);
+    });
+
+    it.each([
+      ['one cent more at the bank', async () => debit((await topUp({ minor: 4_999n })).memo)],
+      ['one cent less at the bank', async () => debit((await topUp({ minor: 5_001n })).memo)],
+      ['another institution\'s enrolment', async () => debit((await topUp({ of: await enrol(OTHER) })).memo)],
+      ...['created', 'pending', 'pending_hold', 'failed', 'reversed', 'cancelled'].map((state) => [`a ${state} top-up`, async () => debit((await topUp({ state })).memo)] as const),
+      ['a top-up in another currency', async () => debit((await topUp({ currency: 'ILS' })).memo)],
+      ['a debit in another currency', async () => ({ ...debit((await topUp()).memo), amount: money(5_000n, 'ILS') })],
+      ['a top-up with an allowance\'s note', async () => debit((await topUp({ note: creditNote(enrolment, 'h:home') })).memo)],
+      ['an allowance with a top-up\'s note', async () => debit((await allowance({ note: topUpNote() })).memo)],
+      ['part of a memo', async () => debit((await topUp()).memo.slice(0, -1))],
+    ] as const)('leaves the break: %s', async (_name, row) => {
+      const t = await row();
+      expect(await run([t])).toEqual({ broken: [t.transactionRef], breaks: 1 });
+    });
+
+    it('two debits with one memo: one is explained and one is a break, on one night and on two', async () => {
+      const a = await topUp();
+      const same = [debit(a.memo), debit(a.memo)];
+      expect(await run(same)).toEqual({ broken: [same[1]!.transactionRef], breaks: 1 });
+      const later = debit(a.memo);
+      expect(await run([later])).toEqual({ broken: [later.transactionRef], breaks: 1 });
+      expect(await pairOf(a.id)).toEqual([{ kind: 'us_recon_allowance', value: same[0]!.transactionRef }]);
+    });
+
+    it.each(['allowance first', 'top-up first'])('an allowance and a top-up of one amount on one night each explain their own debit: %s', async (order) => {
+      const [a, t] = [await allowance(), await topUp()];
+      const own = [debit(a.memo), debit(t.memo)];
+      expect(await run(order === 'allowance first' ? own : [...own].reverse())).toEqual({ broken: [], breaks: 0 });
+      expect((await pairOf(a.id)).map((p) => p.value)).toEqual([own[0]!.transactionRef]);
+      expect((await pairOf(t.id)).map((p) => p.value)).toEqual([own[1]!.transactionRef]);
+    });
+
+    it.each(['the allowance', 'the top-up'])('a debit that only %s fits gets it, beside an earlier listed one that both fit', async (which) => {
+      const [a, t] = [await allowance(), await topUp()];
+      const rows = [debit(`${a.memo} ${t.memo}`), debit(which === 'the allowance' ? a.memo : t.memo)];
+      expect(await run(rows)).toEqual({ broken: [], breaks: 0 });
+    });
   });
 });

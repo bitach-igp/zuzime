@@ -1,8 +1,8 @@
 'use server';
 // I07 server actions (T-0610): preview and run as the signed-in finance member (the step-up relay is in
 // app/step-up.ts), create a schedule (T-0627), and stop one (T-1812). Errors come back as codes: server actions do not throw across the wire.
-// A new schedule's answer that leaves it open comes back as unconfirmed (T-2223).
-import { runRefusal, stopRefusal, type Result, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
+// A run carries the numbers the person saw (T-2332). A new schedule's answer that leaves it open comes back as unconfirmed (T-2223).
+import { runRefusal, stopRefusal, type Result, type RunAnswer, type RunNumbers, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
 import { orUnconfirmed } from '../../src/keyed.ts';
 import { asStaff } from '../../src/request.ts';
 
@@ -11,10 +11,10 @@ export async function previewAllowance(scheduleId: string, date: string): Promis
 }
 
 /** Runs, or (for the second finance member) approves, the schedule's run for the date. */
-export async function runAllowance(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>> {
-  const r = await asStaff(async (api, id): Promise<Result<RunResult>> => {
+export async function runAllowance(scheduleId: string, date: string, idempotencyKey: string, expected: RunNumbers): Promise<Result<RunAnswer>> {
+  const r = await asStaff(async (api, id): Promise<Result<RunAnswer>> => {
     try {
-      return { ok: true, value: await api.runAllowance(id, { scheduleId, date, dryRun: false }, idempotencyKey) };
+      return { ok: true, value: await api.runAllowance(id, { scheduleId, date, dryRun: false, expected }, idempotencyKey) };
     } catch (e) {
       return runRefusal(e);
     }

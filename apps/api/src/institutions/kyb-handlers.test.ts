@@ -134,6 +134,21 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect(people.map((p) => [p.id, p.replaced])).toEqual([[first.id, true], [linked.id, undefined]]);
   });
 
+  it('compliance alone records the bank\'s identity check of a control person; support reads it (T-2311)', async () => {
+    const inst = await institution();
+    const url = `/v1/admin/institutions/${inst}/kyb/identity-checks`;
+    const person = (await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['control'] }, `t2311-p-${inst}`)).body as { id: string };
+    const body = { personId: person.id, note: 'Bank portal, case file' };
+    for (const who of [SAM, { sub: 'finance-fay', roles: ['finance'] }, { sub: 'admin-ada', roles: ['admin'] }]) expect((await call(who, 'POST', url, body, `t2311-x-${inst}`)).status).toBe(403);
+    expect((await call(CLEO, 'POST', url, body)).status).toBe(422);
+    expect(await call(CLEO, 'POST', url, { personId: person.id }, `t2311-n-${inst}`)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', field: 'note' } });
+    const done = await call(CLEO, 'POST', url, body, `t2311-c-${inst}`);
+    expect(done).toMatchObject({ status: 201, body: { ...body, counts: true } });
+    const read = (await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body as { people: { identityCheck?: unknown }[]; blocking: string[] };
+    expect(read.people[0]!.identityCheck).toEqual(done.body);
+    expect(read.blocking).not.toContain(`control_person_not_t2:${person.id}`);
+  });
+
   it('refuses bad input before writing, and an unknown institution or check is 404', async () => {
     const inst = await institution();
     expect((await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/checks`, { kind: 'credit_score', result: 'clear' })).status).toBe(422);

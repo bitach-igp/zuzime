@@ -5,7 +5,7 @@ import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { GATE_KEY_USED_COPY, missingGateWords } from '../providers/flag-errors.ts';
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type GateSignoff, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type GateSignoff, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow, type TopUpEndLoad, type TopUpEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -215,7 +215,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...(['clear', 'excepted'].includes(own('exempt_status') ?? '') ? [] : ['exempt_status_not_shown']),
     ...kyb.checks.filter((c) => screening(c.kind) && c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
-    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !p.replaced).map((p) => `control_person_not_t2:${p.id}`),
+    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !p.identityCheck?.counts && !p.replaced).map((p) => `control_person_not_t2:${p.id}`),
     // Screening is never excepted: a missing or excepted latest check is not a screening.
     ...[undefined, ...kyb.people.filter((p) => !p.replaced).map((p) => p.id)].flatMap((personId) =>
       (['sanctions', 'pep'] as const)
@@ -232,6 +232,13 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
   };
   /** The people added from the form, by its key, as the API answers a retry (T-1796). */
   const addedPeople = new Map<string, string>();
+  /** The bank's identity checks by the form's key (T-2346), and the decisions by theirs: a repeat is answered although the decision ended the checks. */
+  const bankChecks = new Map<string, string>();
+  const decisions = new Map<string, { asked: string; answer: 'decided' | 'awaiting_second_approval' }>();
+  /** A person's decision about the institution ends every bank check recorded before it. */
+  const endBankChecks = () => {
+    for (const p of kyb.people) if (p.identityCheck) p.identityCheck.counts = false;
+  };
   const requireCompliance = (by: AdminActor) => {
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance decides KYB');
   };
@@ -639,6 +646,27 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       kyb.people.push({ id, fullName, roles, linked: !!input.partyId, partyId: input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
     },
+    async recordKybIdentityCheck(institutionId, input, key, by, now) {
+      requireCompliance(by);
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+      const note = input.note.trim();
+      const reference = input.reference?.trim() || undefined;
+      if (!note || note.length > 500) throw new AdminDataError('INVALID', 'note must say where the evidence is, in 1 to 500 characters', 'note');
+      if (reference && reference.length > 200) throw new AdminDataError('INVALID', 'reference must be at most 200 characters', 'reference');
+      const person = kyb.people.find((p) => p.id === input.personId);
+      if (!person) throw new AdminDataError('NOT_FOUND', 'No such person in this institution\'s record');
+      const asked = JSON.stringify([person.id, note, reference]);
+      const again = bankChecks.get(key);
+      if (again) {
+        if (again !== asked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key recorded a different identity check');
+        return;
+      }
+      if (!person.roles.includes('control') || person.replaced) throw new AdminDataError('INVALID', 'An identity check is recorded for a control person whose entry was not replaced', 'personId');
+      bankChecks.set(key, asked);
+      person.identityCheck = { reference, note, recordedAt: now.toISOString(), counts: true };
+      log(by, 'institution.kyb.identity_check', yeshiva.id, now, note);
+    },
     async recordKybCheck(institutionId, input, by, now) {
       requireCompliance(by);
       if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
@@ -668,15 +696,24 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     async decideKyb(institutionId, input, by, now) {
       if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
       requireCompliance(by);
+      const asked = JSON.stringify([input.status, input.risk, input.reasons]);
+      const again = decisions.get(input.key);
+      if (again) {
+        if (again.asked !== asked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key made a different decision');
+        return again.answer;
+      }
       const approval = input.status === 'approved' || input.status === 'approved_with_limits';
       if (approval && (!input.risk || blocking().length)) throw new AdminDataError('INVALID', 'The KYB record does not support an approval yet');
       if (!approval && !input.reasons.length) throw new AdminDataError('INVALID', 'Say why');
       if (approval && input.risk === 'high') {
         pending = { id: `kyb-apr-${now.getTime()}`, status: 'awaiting_second_approval', outcome: input.status as 'approved' | 'approved_with_limits', risk: 'high', proposer: by.subject, reasons: input.reasons };
         log(by, 'institution.kyb.propose', yeshiva.id, now, input.status);
+        decisions.set(input.key, { asked, answer: 'awaiting_second_approval' });
         return 'awaiting_second_approval';
       }
       kyb.decision = { status: input.status, ...(approval ? { risk: input.risk } : {}), reasons: input.reasons, decidedAt: now.toISOString() };
+      endBankChecks();
+      decisions.set(input.key, { asked, answer: 'decided' });
       log(by, 'institution.kyb.decide', yeshiva.id, now, input.status);
       return 'decided';
     },
@@ -687,6 +724,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (blocking().length) throw new AdminDataError('INVALID', 'The KYB record no longer supports this approval');
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
+      endBankChecks();
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
     },
 
@@ -763,6 +801,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...memoryAddons(customers[0]!.partyId, opsCases, log, ownApproval),
     ...memoryClosureRefunds(customers[0]!.partyId, opsCases, log, ownApproval),
     ...memoryHeldPayouts(log, ownApproval),
+    ...memoryTopUpEnds(log, ownApproval),
     ...memoryLegal(log, ownApproval),
     ...memoryFxEnds(opsCases, log, ownApproval),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log, ownApproval),
@@ -1570,6 +1609,74 @@ function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: str
       row.status = 'rejected';
       log(by, 'payout_end.reject', payout.id, now, reason);
       return { ...row };
+    },
+  };
+}
+
+// The per-diem loads that wait for finance (T-2392): one finance can end and one only the bank can, with the rules of T-2381 that the page shows.
+function memoryTopUpEnds(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listTopUpEnds' | 'proposeTopUpEnd' | 'approveTopUpEnd' | 'rejectTopUpEnd'> {
+  const load = (tail: string, onlyBankCanEnd: boolean): TopUpEndLoad => {
+    const id = `01932e5a-0000-7000-8000-00000000${tail}`;
+    return { id, market: 'IL', amount: money(37_000n, 'ILS'), createdAt: '2026-10-27T09:00:00Z', topUp: money(10_000n, 'USD'), attempt: { number: 1, state: 'submitted', memo: `topup:${id}:1` }, returned: false, onlyBankCanEnd, ...(onlyBankCanEnd ? {} : { endableFrom: '2026-10-28T09:00:00Z' }) };
+  };
+  const loads = [load('fd01', false), load('fd02', true)];
+  const keys = new Map<string, { id: string; asked: string }>();
+  const made = new Map<string, TopUpEndRow & { loadId: string }>();
+  const requireRole = (by: AdminActor, ...roles: string[]) => {
+    if (!roles.some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', `Needs one of: ${roles.join(', ')}`);
+  };
+  const row = ({ loadId: _l, ...r }: TopUpEndRow & { loadId: string }): TopUpEndRow => r;
+  const decide = (loadId: string, proposalId: string, by: AdminActor, approving = false) => {
+    const kept = made.get(proposalId);
+    if (!kept || kept.loadId !== loadId) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
+    const found = loads.find((l) => l.id === loadId);
+    if (found?.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
+    if (found.proposal.requestedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    return { kept, found, proposal: found.proposal };
+  };
+  return {
+    async listTopUpEnds(_query, by) {
+      requireRole(by, 'admin', 'finance', 'ops');
+      return { markets: [{ market: 'IL', items: structuredClone(loads) }] };
+    },
+    async proposeTopUpEnd(input, by, now) {
+      requireRole(by, 'finance');
+      const { key, ...rest } = input;
+      const asked = createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      const prior = keys.get(key);
+      if (prior) {
+        if (prior.asked !== asked) throw new AdminDataError('CONFLICT', 'Key used', 'key_used');
+        return row(made.get(prior.id)!);
+      }
+      const found = loads.find((l) => l.id === input.loadId);
+      if (!found) throw new AdminDataError('CONFLICT', 'Not waiting', 'not_pending');
+      if (found.onlyBankCanEnd) throw new AdminDataError('CONFLICT', 'The bank answered', 'bank_answered');
+      if (found.proposal) throw new AdminDataError('CONFLICT', 'A proposal is open', 'proposal_open');
+      const id = `01932e5a-0000-7000-8000-00000000fe${String(made.size + 1).padStart(2, '0')}`;
+      found.proposal = { id, outcome: input.outcome, ...(input.reference ? { reference: input.reference } : {}), ...(input.paidOn ? { paidOn: input.paidOn } : {}), ...(found.attempt ? { attempt: found.attempt.number } : {}), requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.set(id, { id, loadId: found.id, status: 'awaiting_second_approval', outcome: input.outcome, loadState: 'pending' });
+      keys.set(key, { id, asked });
+      log(by, 'topup_end.propose', found.id, now);
+      return row(made.get(id)!);
+    },
+    async approveTopUpEnd({ loadId, proposalId }, by, now) {
+      requireRole(by, 'finance');
+      const done = made.get(proposalId);
+      // A repeat of an approval writes nothing more.
+      if (done?.loadId === loadId && done.status === 'approved') return row(done);
+      const { kept, found, proposal } = decide(loadId, proposalId, by, true);
+      loads.splice(loads.indexOf(found), 1);
+      Object.assign(kept, { status: 'approved', loadState: proposal.outcome === 'payer_repaid' ? 'failed' : 'settled' });
+      log(by, 'topup_end.approve', loadId, now);
+      return row(kept);
+    },
+    async rejectTopUpEnd({ loadId, proposalId, reason }, by, now) {
+      requireRole(by, 'finance');
+      const { kept, found } = decide(loadId, proposalId, by);
+      delete found.proposal;
+      kept.status = 'rejected';
+      log(by, 'topup_end.reject', loadId, now, reason);
+      return row(kept);
     },
   };
 }

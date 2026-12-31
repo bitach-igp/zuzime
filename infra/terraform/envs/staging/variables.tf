@@ -217,3 +217,26 @@ variable "provider_events" {
     error_message = "provider_events must be sim or in-house."
   }
 }
+
+variable "crowded_binding" {
+  description = "The bank binding staging states with provider_funding = crowded (CROWDED_BINDING, api and worker). It is sandbox, and no other value is taken."
+  type        = string
+  default     = "sandbox"
+
+  validation {
+    condition     = var.crowded_binding == "sandbox"
+    error_message = "crowded_binding must be sandbox in staging."
+  }
+}
+
+variable "institution_markets" {
+  description = "Markets whose institutions this environment's one worker covers, lower-case codes (INSTITUTION_MARKETS, worker only). The default [] passes nothing and the worker covers its own market. Must contain \"il\", and is refused where var.markets builds both markets."
+  type        = set(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = length(var.institution_markets) == 0 || (contains(tolist(var.institution_markets), "il") && length(setsubtract(var.institution_markets, ["il", "us"])) == 0)
+    error_message = "institution_markets must be empty, or contain \"il\" and only name \"il\" and \"us\"."
+  }
+}
