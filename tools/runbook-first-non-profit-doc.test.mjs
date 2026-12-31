@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const read = (p) => readFileSync(ROOT + p, 'utf8');
 const RUN_FILE = 'docs/runbooks/RUN-19-first-non-profit.md';
-const ORDER = ['institutions.usBanking', 'wallet.perDiem', 'phase1.joinPage', 'institutions.perDiemFunding'];
+const RECON = 'institutions.usBankingRecon';
+const ORDER = [RECON, 'institutions.usBanking', 'wallet.perDiem', 'phase1.joinPage', 'institutions.perDiemFunding'];
 /** A flag this card may name before the registry has it, and the card that adds it. */
 const ADDED_BY = new Map([['institutions.perDiemFunding', 'T-2305']]);
 
@@ -69,7 +70,7 @@ test('every flag, card and file RUN-19 names exists', () => {
   for (const [, n] of t.matchAll(/\bRUN-(\d\d)\b/g)) assert.ok(read('docs/runbooks/README.md').includes(`(RUN-${n}-`), `RUN-${n} is not a runbook`);
 });
 
-test('the four flags go on once each, in one order, in each environment', () => {
+test('the flags go on once each, in one order, in each environment', () => {
   const t = read(RUN_FILE);
   for (const env of ['Staging', 'Production']) assert.deepEqual(turnedOn(section(t, `${env}, in order`)), ORDER, env);
   assert.deepEqual(turnedOn(t), [...ORDER, ...ORDER], 'a flag is turned on outside the two orders');
@@ -174,4 +175,86 @@ test('RUN-19 keeps the public-repository rules: no id, number, address, amount o
   const t = read(RUN_FILE);
   assert.ok(!/\b\d{12}\b|arn:aws|[\w.+-]+@[\w-]+\.\w+|https?:\/\/|\+\d{6,}|PRV-\d|[$₪]\s?\d/i.test(t));
   assert.ok(!/\b[0-9a-f]{8}-[0-9a-f]{4}-/i.test(t));
+});
+
+// T-2323: what a step needs to know is on the page, and each fact is the one the code has.
+const NIGHT = 'What a clean night has read';
+const envSteps = (env) => steps(section(read(RUN_FILE), `${env}, in order`));
+
+test('the reconciliation has its own flag, on before US banking and left on when the flags go back', () => {
+  assert.ok(read('apps/worker/src/recon/us-banking.ts').includes(`US_BANKING_RECON_FLAG = '${RECON}'`));
+  const t = read(RUN_FILE);
+  for (const env of ['Staging', 'Production']) {
+    const list = envSteps(env);
+    assert.equal(stepOf(list, RECON), stepOf(list, 'institutions.usBanking'), env);
+  }
+  const back = section(t, 'Stop and go back').split('\n').find((l) => l.startsWith('- To go back'));
+  assert.ok(back.includes('`wallet.perDiem`, `institutions.usBanking`.'), 'US banking is not the last flag to go off');
+  assert.match(back, /check that `institutions\.usBankingRecon` is on.*Leave it on/);
+  const offAndOn = envSteps('Staging').at(-1);
+  assert.match(offAndOn, /`wallet\.perDiem`, `institutions\.usBanking`\. Leave `institutions\.usBankingRecon` on/);
+});
+
+test('a clean night counts once the run is shown to have read the institution', () => {
+  const s = section(read(RUN_FILE), NIGHT);
+  const worker = read('apps/worker/src/recon/us-banking.ts');
+  assert.ok(s.includes('`INSTITUTION_MARKETS`') && read('contracts/runtime-config/worker.json').includes('"INSTITUTION_MARKETS"'));
+  assert.ok(s.includes('`flag_off`') && worker.includes("skipped: 'flag_off'"));
+  const sql = s.match(/```sql\n([\s\S]*?)```/)[1];
+  assert.match(sql, /^begin transaction read only;[\s\S]*rollback;\n$/);
+  // The institutions are chosen as the run chooses them, and the pair is the one it keeps.
+  for (const part of ['select distinct on (institution_id) institution_id, status, shares_platform_account', "x.entity_type = 'institution_us_banking'", "e.status = 'approved' and not e.shares_platform_account"]) {
+    assert.ok(sql.includes(part) && worker.includes(part), part);
+  }
+  assert.ok(sql.includes("'us_recon_allowance'") && worker.includes("ALLOWANCE_PAIR = 'us_recon_allowance'"));
+  assert.ok(sql.includes('ops.job_run') && read('apps/worker/src/jobs.ts').includes('insert into ops.job_run (job, run_date, started_at, finished_at)'));
+  const staging = envSteps('Staging');
+  const production = envSteps('Production');
+  for (const step of [staging[stepOf(staging, 'institutions.perDiemFunding') + 1], production.at(-1)]) assert.ok(step.split('Seen: ')[1].includes(`"${NIGHT}"`), step);
+});
+
+test('in production the first night after the funding shows the allowance matched before more people are added', () => {
+  const production = envSteps('Production');
+  assert.equal(stepOf(production, 'institutions.perDiemFunding'), production.length - 2);
+  assert.match(production.at(-1).split('Seen: ')[1], /the first night after the funding of step 9 shows its allowance with `matched` true/);
+  assert.ok(section(read(RUN_FILE), NIGHT).includes('as matched'));
+});
+
+test('the first funding is the smallest amount for one person, and the amount is checked before the run, in each environment', () => {
+  for (const env of ['Staging', 'Production']) {
+    const list = envSteps(env);
+    const step = list[stepOf(list, 'institutions.perDiemFunding')].split('Seen: ')[0];
+    assert.match(step, /smallest amount/, env);
+    const check = step.search(/check that Preview shows one beneficiary and that amount/);
+    assert.ok(check >= 0 && check < step.indexOf('"Run with passkey"'), `${env}: the amount is not checked before the run`);
+  }
+});
+
+test('in staging each control person has an approved T2 identity check before the decision', () => {
+  assert.ok(read('apps/api/src/institutions/kyb.ts').includes('control_person_not_t2'));
+  const kyb = envSteps('Staging').find((s) => /KYB page/.test(s));
+  const t2 = kyb.search(/each control person has an approved T2 identity check/);
+  assert.ok(t2 >= 0 && t2 < kyb.indexOf('decides'));
+});
+
+test('staging says where the institution id comes from, and sets it for T-2257 before the application', () => {
+  const list = envSteps('Staging');
+  const made = list.findIndex((s) => s.includes('`/institutions/new`'));
+  const application = list.findIndex((s) => /opens `\/us-banking`/.test(s));
+  assert.ok(made >= 0 && made < application);
+  assert.match(list[made], /institution id is the last part of the address/);
+  const step = list[application];
+  const set = step.indexOf('`US_BANKING_SANDBOX_LINK`');
+  assert.ok(set >= 0 && set < step.indexOf('deploy') && step.indexOf('deploy') < step.search(/opens `\/us-banking`/), 'the setting and its deploy do not stand before the application');
+  assert.ok(read('contracts/runtime-config/api.json').includes('"US_BANKING_SANDBOX_LINK"'));
+});
+
+test('the first sign-in is told by the words of the app, and how sandbox money arrives', () => {
+  const list = envSteps('Staging');
+  const words = read('apps/mobile/src/i18n.ts');
+  const signIn = list.find((s) => /The person signs in/.test(s));
+  for (const w of ["Can't use passkey?", 'Send code', 'Create passkey']) assert.ok(signIn.includes(`"${w}"`) && words.includes(w), w);
+  assert.match(signIn, /account recovery/);
+  const money = list[stepOf(list, 'institutions.perDiemFunding') - 1].split('Seen: ')[0];
+  assert.match(money, /inside the bank's sandbox/);
 });
