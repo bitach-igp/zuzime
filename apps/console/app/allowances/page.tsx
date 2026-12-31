@@ -58,7 +58,7 @@ export default async function AllowancesPage() {
           {r.approvedBy.length ? <div className="muted">{t('allowances.approvedBy', locale, { names: r.approvedBy.map((a) => a.displayName).join(', ') })}</div> : null}
           {stoppedWhileWaiting(r, schedules) ? <div className="muted" data-testid="run-stopped">{t('allowances.run.stopped', locale)}</div> : null}
           {waitsInVain(r) ? <div className="muted" data-testid="run-once">{t('allowances.run.once.waiting', locale)}</div> : null}
-          {canApprove(r, landing.role, schedules) && !waitsInVain(r) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} locale={locale} /> : null}
+          {canApprove(r, landing.role, schedules) && !waitsInVain(r) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} asked={{ memberCount: r.memberCount, total: r.total }} locale={locale} /> : null}
         </div>
       ))}
     </>

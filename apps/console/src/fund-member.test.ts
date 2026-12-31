@@ -2,7 +2,7 @@
 // payment per schedule and date. A lost answer, a double press, a refusal and a change of day never make a second payment.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Result } from './api.ts';
-import type { RunResult, RunSummary, Schedule, ScheduleRequest } from './allowances.ts';
+import type { RunAnswer, RunNumbers, RunResult, RunSummary, Schedule, ScheduleRequest } from './allowances.ts';
 import { fundStore, type FundLocks, type FundStorage } from './fund-member-store.ts';
 import { checkAmount, fundMember, isOpen, newPayment, recall, showFund, type FundDeps, type FundView } from './fund-member.ts';
 import { UNCONFIRMED } from './keyed.ts';
@@ -24,6 +24,8 @@ function bank() {
     today: '2026-12-30',
     rail: 'per_diem' as Schedule['rail'],
     memberCount: 1,
+    /** How many the run pays when it is asked for: 0 once the beneficiary cannot be paid. */
+    payable: 1,
     /** How the bank answers a payment. */
     ends: 'completed' as RunResult['status'],
     stepUps: [] as (boolean | 'signed out' | 'throws')[],
@@ -33,6 +35,7 @@ function bank() {
     runs: new Map<string, RunSummary>(),
     keys: { make: [] as string[], run: [] as string[] },
     dates: [] as string[],
+    expected: [] as RunNumbers[],
   };
   const faulty = async <T>(fault: Fault | undefined, act: () => Result<T>): Promise<Result<T>> => {
     if (fault === 'lost before') throw new Error('network down');
@@ -76,11 +79,16 @@ function bank() {
         return { ok: true, value: { id: s.id, name: body.name, amount: body.amount, cadence: 'once', cohort: { kind: 'listed', memberCount: b.memberCount }, ...(b.rail ? { rail: b.rail } : {}), ...(ran ? {} : { nextDate: b.today }) } };
       });
     },
-    run: (scheduleId, date, key) => {
+    run: (scheduleId, date, key, expected) => {
       b.calls.push('run');
+      b.expected.push(expected);
       b.keys.run.push(key);
       b.dates.push(date);
-      return faulty(b.faults.run.shift(), () => {
+      return faulty<RunAnswer>(b.faults.run.shift(), () => {
+        const amount = amountOf(scheduleId);
+        const now: RunNumbers = { memberCount: b.payable, total: { minor: `${BigInt(amount.minor) * BigInt(b.payable)}`, currency: amount.currency } };
+        // The API compares the numbers with the list it would pay (T-2332); a run that was made keeps its list.
+        if (!b.runs.has(`allowance:${scheduleId}:${date}`) && JSON.stringify(expected) !== JSON.stringify(now)) return { ok: true, value: { status: 'changed', ...now } };
         const r = runOn(scheduleId, date);
         return { ok: true, value: { workflowId: r.workflowId, status: r.status, memberCount: r.memberCount, total: r.paidTotal, rail: 'per_diem', ...(r.pending ? { pending: r.pending } : {}) } };
       });
@@ -264,8 +272,8 @@ describe('the outcomes (T-2307)', () => {
 
   it('a completed run that paid nobody never reads as paid', async () => {
     const run = world.deps.run;
-    vi.spyOn(world.deps, 'run').mockImplementation(async (s, d, k) => {
-      const r = await run(s, d, k);
+    vi.spyOn(world.deps, 'run').mockImplementation(async (...args) => {
+      const r = await run(...args);
       return r.ok ? { ok: true, value: { ...r.value, total: { minor: '0', currency: 'USD' } } } : r;
     });
     expect(await send()).toEqual({ kind: 'refused', amount: fifty });
@@ -439,5 +447,117 @@ describe('who sees the card (T-2307)', () => {
     expect(show('finance', on, { ...open, status: 'active' })).toBe(true);
     for (const status of ['removed', 'invited', 'declined'] as const) expect(show('finance', on, { ...open, status })).toBe(false);
     expect(show('finance', on, open, 'IL')).toBe(false);
+  });
+});
+
+describe('the numbers of a payment (T-2332)', () => {
+  it('the run is asked for with one beneficiary and the amount', async () => {
+    expect(await send('1,250.00')).toMatchObject({ kind: 'paid' });
+    expect(world.b.expected).toEqual([{ memberCount: 1, total: { minor: '125000', currency: 'USD' } }]);
+  });
+
+  it('a beneficiary who cannot be paid any more: it says so, nothing is held open, and it is not sent again by itself', async () => {
+    world.b.payable = 0;
+    expect(await send()).toEqual({ kind: 'not_payable' });
+    expect(isOpen(payment)).toBe(false);
+    expect(world.b.expected).toHaveLength(1);
+    expect(world.b.runs.size).toBe(0);
+    // The next press is the person's own, and once they can be paid it pays once.
+    world.b.payable = 1;
+    expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+    expect([world.b.schedules.size, world.b.runs.size]).toEqual([1, 1]);
+  });
+
+  it('after a run with no clear answer it stays not confirmed, and the run is looked for', async () => {
+    world.b.faults.run = ['lost before'];
+    expect(await send()).toEqual({ kind: 'unknown' });
+    world.b.payable = 0;
+    expect(await send()).toEqual({ kind: 'unknown' });
+    expect(world.b.calls.at(-1)).toBe('look');
+    expect(isOpen(payment)).toBe(true);
+  });
+
+  describe('with the payment kept in the browser (T-2384)', () => {
+    const noa = { memberId: 'm1', memberName: 'Noa' };
+    const numbers = { memberCount: 1, total: { minor: '5000', currency: 'USD' } };
+    const stored = () => world.deps.store.read();
+    /** The page goes with this payment's run under way, and the card is opened again. */
+    async function reloadedAtRun(fault: 'gone before' | 'gone after'): Promise<void> {
+      world.b.faults.run = [fault];
+      void send();
+      await vi.waitFor(() => expect(world.b.calls).toEqual(['step-up', 'make', 'run']));
+      payment = newPayment();
+      expect(recall(world.deps.store, payment, noa)).toBe('open');
+    }
+
+    it('a payment found after a reload is run with the numbers, the keys and the date of the first press, whatever is typed', async () => {
+      await reloadedAtRun('gone before');
+      world.b.today = '2026-12-31';
+      expect(await send('70')).toEqual({ kind: 'paid', amount: fifty });
+      expect(world.b.expected).toEqual([numbers, numbers]);
+      expect(world.b.keys).toEqual({ make: ['key-1'], run: ['key-2', 'key-2'] });
+      expect(world.b.dates).toEqual(['2026-12-30', '2026-12-30']);
+      expect([world.b.schedules.size, world.b.runs.size]).toEqual([1, 1]);
+      expect(stored()).toBeUndefined();
+    });
+
+    it('a payment found before its schedule was known is made and run with the same amount and keys', async () => {
+      world.b.faults.make = ['gone after'];
+      void send();
+      await vi.waitFor(() => expect(world.b.calls).toEqual(['step-up', 'make']));
+      payment = newPayment();
+      recall(world.deps.store, payment, noa);
+      expect(await send('70')).toEqual({ kind: 'paid', amount: fifty });
+      expect(world.b.expected).toEqual([numbers]);
+      expect(world.b.keys).toEqual({ make: ['key-1', 'key-1'], run: ['key-2'] });
+      expect([world.b.schedules.size, world.b.runs.size]).toEqual([1, 1]);
+    });
+
+    it('changed numbers on a new payment: not payable, nothing is stored or open, and a reload finds nothing', async () => {
+      world.b.payable = 0;
+      expect(await send()).toEqual({ kind: 'not_payable' });
+      expect(world.b.calls).toEqual(['step-up', 'make', 'run']);
+      expect(isOpen(payment)).toBe(false);
+      expect(world.storage.items.size).toBe(0);
+      expect(recall(world.deps.store, newPayment(), noa)).toBe('none');
+      expect(world.b.runs.size).toBe(0);
+    });
+
+    it('changed numbers on a found payment: it is looked for, stays not confirmed and stored, and is paid once when it can be', async () => {
+      await reloadedAtRun('gone before');
+      const kept = stored();
+      world.b.payable = 0;
+      world.b.calls.length = 0;
+      expect(await send()).toEqual({ kind: 'unknown' });
+      expect(world.b.calls).toEqual(['look', 'step-up', 'run', 'look']);
+      expect(isOpen(payment)).toBe(true);
+      expect(stored()).toEqual(kept);
+      world.b.payable = 1;
+      expect(await send('70')).toEqual({ kind: 'paid', amount: fifty });
+      expect(new Set(world.b.keys.run)).toEqual(new Set(['key-2']));
+      expect([world.b.schedules.size, world.b.runs.size]).toEqual([1, 1]);
+      expect(stored()).toBeUndefined();
+    });
+
+    it('changed numbers on a found payment that was paid meanwhile: the run history says so, and it is not paid again', async () => {
+      await reloadedAtRun('gone before');
+      vi.spyOn(world.deps, 'run').mockImplementationOnce(async (scheduleId, date) => {
+        world.runOn(scheduleId, date);
+        return { ok: true, value: { status: 'changed', memberCount: 0, total: { minor: '0', currency: 'USD' } } };
+      });
+      expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+      expect(world.b.runs.size).toBe(1);
+      expect(isOpen(payment)).toBe(false);
+      expect(stored()).toBeUndefined();
+    });
+
+    it('a payment that was sent and then cannot be paid any more is read as paid, and not run again', async () => {
+      await reloadedAtRun('gone after');
+      world.b.payable = 0;
+      expect(await send()).toEqual({ kind: 'paid', amount: fifty });
+      expect(world.b.keys.run).toEqual(['key-2']);
+      expect(world.b.runs.size).toBe(1);
+      expect(stored()).toBeUndefined();
+    });
   });
 });

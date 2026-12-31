@@ -3,9 +3,10 @@
 // payment is held, with its schedule, its date and its two keys, until its outcome is known: the next press is the same payment whatever is
 // typed, and it is first looked for in the run history. It is kept in the browser (T-2384, src/fund-member-store.ts) before its first call and
 // before its run, so that it outlives the page. A schedule that is not on the per-diem rail is never run from here, because its money would not
-// come from the institution's US account. The API's answer says that a payment failed, not why.
+// come from the institution's US account. The run is asked for with one beneficiary and the amount (T-2332). The API's answer says that a
+// payment failed, not why.
 import { fromWire, money, type Money } from '@zuz/domain';
-import { checkSchedule, type Role, type RunResult, type RunSummary, type Schedule, type ScheduleRequest } from './allowances.ts';
+import { checkSchedule, type Role, type RunAnswer, type RunNumbers, type RunResult, type RunSummary, type Schedule, type ScheduleRequest } from './allowances.ts';
 import type { Result } from './api.ts';
 import type { FundStore, Stored } from './fund-member-store.ts';
 import { t, type CopyKey, type Locale } from './i18n.ts';
@@ -81,7 +82,7 @@ export interface FundDeps {
   /** The passkey step-up ceremony; false when the person cancelled or it failed. `signedOut` is told when the sign-in had ended. */
   stepUp(signedOut: () => void): Promise<boolean>;
   makeSchedule(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>>;
-  run(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>>;
+  run(scheduleId: string, date: string, idempotencyKey: string, expected: RunNumbers): Promise<Result<RunAnswer>>;
   /** The run the schedule has had, if any; a preview is not a run. */
   look(scheduleId: string): Promise<Result<RunSummary | undefined>>;
   newKey(): string;
@@ -243,13 +244,19 @@ async function pay(d: FundDeps, p: Payment, order: Order, press: { waited: boole
   const stop = keep();
   if (stop) return stop === 'changed' ? again() : stop;
   const { scheduleId, date } = h.made;
-  const r = await d.run(scheduleId, date!, h.keys.run).catch((): Result<RunResult> => ({ ok: false, code: UNCONFIRMED }));
+  const r = await d.run(scheduleId, date!, h.keys.run, { memberCount: 1, total: h.body.amount }).catch((): Result<RunAnswer> => ({ ok: false, code: UNCONFIRMED }));
   if (!r.ok && r.code !== UNCONFIRMED && !h.open) {
     // Nothing was sent. The card keeps the schedule for the same amount.
     forget();
     return refusal(r.code);
   }
-  const view = r.ok ? outcomeOf(r.value.status, fromWire(r.value.total), r.value.pending ?? 0, amount) : undefined;
+  const ran = r.ok && r.value.status !== 'changed' ? r.value : undefined;
+  if (r.ok && !ran && !h.open) {
+    // The run would not pay this beneficiary now, and paid nobody: as a refusal. After a call with no clear answer it is looked for, as any other.
+    forget();
+    return { kind: 'not_payable' };
+  }
+  const view = ran ? outcomeOf(ran.status, fromWire(ran.total), ran.pending ?? 0, amount) : undefined;
   if (view) return ended(view);
   const seen = await look(scheduleId);
   return typeof seen === 'object' ? seen : unknown();
