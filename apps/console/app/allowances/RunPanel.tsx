@@ -3,7 +3,7 @@
 // Approve as the second finance member. The decisions live in src/allowances.ts; this renders them.
 import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
-import { earlierRun, executeRun, fmt, needsSecondApprover, paidKey, previewRun, type PreviewView, type RunDeps, type RunSummary, type RunView } from '../../src/allowances.ts';
+import { earlierRun, executeRun, fmt, paidKey, previewRun, type PreviewView, type RunDeps, type RunSummary, type RunView } from '../../src/allowances.ts';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { passkeyStepUp } from '../step-up-flow.ts';
 import { previewAllowance, runAllowance } from './actions.ts';
@@ -35,7 +35,7 @@ function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
     case 'failed':
       return <p role="status" className="error" data-testid="run-failed">{t('allowances.run.failed', locale, { failures: view.run.failures ?? 0 })}</p>;
     case 'waiting':
-      return <p role="status" data-testid="run-waiting">{t('allowances.run.waiting', locale)}</p>;
+      return <p role="status" data-testid="run-waiting">{view.run.secondApprovalAbove ? t('allowances.run.waiting', locale, { above: fmt(view.run.secondApprovalAbove, locale) }) : t('allowances.status.awaiting_second_approval', locale)}</p>;
     case 'running':
       return <p role="status" data-testid="run-running">{view.run.pending ? t('allowances.run.running.pending', locale, { pending: view.run.pending }) : t('allowances.run.running', locale)}</p>;
     case 'cancelled':
@@ -100,7 +100,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs, spent 
               <div className="value" dir="ltr">{fmt(preview.run.total, locale)}</div>
             </div>
           </div>
-          {needsSecondApprover(preview.total) ? <p className="card" role="note" data-testid="preview-approver">{t('allowances.preview.approver', locale)}</p> : null}
+          {preview.run.needsSecondApproval && preview.run.secondApprovalAbove ? <p className="card" role="note" data-testid="preview-approver">{t('allowances.preview.approver', locale, { above: fmt(preview.run.secondApprovalAbove, locale) })}</p> : null}
           {preview.run.rows?.length ? (
             <table className="table" data-testid="preview-rows">
               <tbody>
