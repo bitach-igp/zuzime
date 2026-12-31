@@ -17,7 +17,7 @@ import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
-import { returnedCaseKey } from './load-cases.ts';
+import { returnedCaseKey, topUpMissingKey } from './load-cases.ts';
 import { OPEN_SETTLE_MS } from './member-accounts.ts';
 import { legMemo, lockLeg, PAYMENT_REF, REJECTION_MARKER } from './per-diem-leg.ts';
 import { attemptsOf, ENROLMENT_MARKER, isPerDiemRail, perDiemRailSql, RETURNED_MARKER, topUpCaseKey, topUpKey, topUpNote, type Attempt } from './per-diem-topup.ts';
@@ -309,7 +309,7 @@ export class TopUpEnds {
     else await transfers.apply(load.id, 'settle', now, { reason });
 
     // A repaid payer closes the case of the returned payment too; after the other two it keeps its own decision.
-    const cases = [topUpCaseKey(load.id), ...(outcome === 'payer_repaid' ? [returnedCaseKey(load.id)] : [])];
+    const cases = [topUpCaseKey(load.id), topUpMissingKey(load.id), ...(outcome === 'payer_repaid' ? [returnedCaseKey(load.id)] : [])];
     await tx.query(
       `update ops.case set status = 'resolved', decided_by = $2, decided_at = $3, decision_note = $4, resolved_at = $3, resolved_by = $5::uuid, resolution = $4
         where dedupe_key = any($1::text[]) and status in ('open', 'investigating')`,

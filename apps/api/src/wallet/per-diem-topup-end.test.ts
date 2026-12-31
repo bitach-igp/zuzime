@@ -12,7 +12,7 @@ import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { unresolvedPerDiemMoney } from './closure.ts';
-import { openReturnedCase, returnedCaseKey } from './load-cases.ts';
+import { openPaidAfterFailureCase, openReturnedCase, paidAfterFailureKey, returnedCaseKey } from './load-cases.ts';
 import { OPEN_SETTLE_MS, PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { PerDiemLoads } from './per-diem-load.ts';
 import { PAYMENT_REF, REJECTION_MARKER } from './per-diem-leg.ts';
@@ -361,6 +361,32 @@ describe('TopUpEnds (T-2381)', () => {
     const other = await world();
     await dismiss(other);
     await expect(ends.approve(other.load.id, p.id, second, AT)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('T-2394: the case of a payment on a load whose payer was repaid holds `repaid`, when it opens and when it reopens; no other load’s does', async () => {
+    const open = async (w: World, paymentId: string) => openPaidAfterFailureCase(db, (await new TransferService(db).get(w.load.id))!, 'ld-1', 'succeeded', [paymentId], AT);
+    const row = async (w: World) => (await db.query<{ status: string; payload: Record<string, unknown> }>('select status, payload from ops.case where dedupe_key = $1', [paidAfterFailureKey(w.load.id)])).rows[0]!;
+
+    // A load that came back: the approval has no reference and no day.
+    const back = await world('absent');
+    await comeBack(back);
+    const p = await end(back, { outcome: 'payer_repaid' });
+    await open(back, 'p:1');
+    expect((await row(back)).payload['repaid']).toEqual({ approvalId: p.id });
+    await db.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [paidAfterFailureKey(back.load.id)]);
+    await open(back, 'p:2');
+    expect(await row(back)).toMatchObject({ status: 'open', payload: { paymentIds: ['p:1', 'p:2'], repaid: { approvalId: p.id } } });
+
+    // Another outcome, and a load that no one ended, though each has failed.
+    const byHand = await world('absent');
+    await dismiss(byHand);
+    await end(byHand, HAND);
+    const plain = await world('absent');
+    await db.query(`update ops.transfer set state = 'failed', failure_code = 'RETURNED' where id = any($1::uuid[])`, [[byHand.load.id, plain.load.id]]);
+    for (const w of [byHand, plain]) {
+      await open(w, 'p:1');
+      expect((await row(w)).payload).not.toHaveProperty('repaid');
+    }
   });
 
   it('a proposal is checked for shape: the outcome, a reference that is no account number, and the day', async () => {
