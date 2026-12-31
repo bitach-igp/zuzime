@@ -1618,3 +1618,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2323](T-2323.md) | SETUP | RUN-19 says what each step needs to know, and keeps the nightly reconciliation on when the flags go back (after T-2316) | REQ-INS-022, REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; reviewed after merge 2026-12-31: APPROVE. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
 | [T-2380](T-2380.md) | INS | The nightly US reconciliation matches a per-diem top-up to its transfer (after T-2320, T-2087; reviewer-money) | REQ-INS-026, REQ-WAL-016 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2381](T-2381.md) | WAL | Two finance members end a per-diem load whose top-up the bank did not settle (after T-2087, T-2270, T-2380; reviewer-money) | REQ-WAL-016, REQ-WAL-011, REQ-ADM-005 | phase 1 · P1 · SLICED 2026-12-31 |
