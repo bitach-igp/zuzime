@@ -1,8 +1,8 @@
-// A09 new institution (T-1800, REQ-ADM-004): a Zuz admin names an institution, its market and why. The form carries its
+// A09 new institution (T-1800, REQ-ADM-004): a Zuz admin names an institution, the country it is registered in and why. The form carries its
 // attempt key, the Idempotency-Key, so pressing twice makes one institution. Anyone else reads that only admins create them.
 import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
-import { canCreateInstitution, NEW_CONFLICT_WORDS } from '../../../src/institutions/view.ts';
+import { canCreateInstitution, COUNTRIES, COUNTRY_FIXED_WORDS, COUNTRY_LABEL, COUNTRY_PLACEHOLDER, NEW_CONFLICT_WORDS } from '../../../src/institutions/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 
 export default async function NewInstitutionPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -29,11 +29,17 @@ export default async function NewInstitutionPage({ searchParams }: { searchParam
               <input name="name" dir="auto" maxLength={120} required />
             </label>
             <label>
-              Market
+              {COUNTRY_LABEL}
               <br />
-              <select name="market" defaultValue="IL">
-                <option value="IL">IL</option>
-                <option value="US">US</option>
+              <select name="market" defaultValue="" required>
+                <option value="" disabled>
+                  {COUNTRY_PLACEHOLDER}
+                </option>
+                {COUNTRIES.map((c) => (
+                  <option key={c.market} value={c.market}>
+                    {c.words}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
@@ -42,6 +48,7 @@ export default async function NewInstitutionPage({ searchParams }: { searchParam
               <input name="reason" dir="auto" maxLength={500} required />
             </label>
           </div>
+          <p className="muted">{COUNTRY_FIXED_WORDS}</p>
           <p>
             <button type="submit" className="primary">
               Create institution
