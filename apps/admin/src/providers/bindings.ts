@@ -6,6 +6,15 @@ import { PORTS, type Market, type PortDescriptor } from '@zuz/ports';
 import type { FlagState, ProviderBinding } from '../data/types.ts';
 import { evaluateFlip, gatesFor } from './release-gates.ts';
 
+/** What a list says about one flag. */
+export interface FlagRow {
+  key: string;
+  on: boolean;
+  gatesTicked: number;
+  gatesTotal: number;
+  pending: boolean;
+}
+
 export interface ProviderRow {
   capability: string;
   market: Market;
@@ -15,12 +24,23 @@ export interface ProviderRow {
   vendors: readonly string[];
   degraded: boolean;
   contractGreenNights: number;
-  flags: { key: string; on: boolean; gatesTicked: number; gatesTotal: number; pending: boolean }[];
+  flags: FlagRow[];
   /** "live" when a flag is on and a vendor is bound in this market; "ready" when at least one flag could go live now; "simulator" when nothing is bound yet. */
   status: 'live' | 'degraded' | 'ready' | 'simulator' | 'blocked';
 }
 
 const MARKETS: readonly Market[] = ['IL', 'US'];
+
+const flagRow = (key: string, f: FlagState | undefined): FlagRow => {
+  const gates = gatesFor(key);
+  return { key, on: f?.on ?? false, gatesTicked: gates.filter((g) => f?.gatesTicked.includes(g.id)).length, gatesTotal: gates.length, pending: f?.pendingFlip !== undefined };
+};
+
+/** The flags that none of these port rows shows, by key (T-2325), so that every flag has a link on A07. */
+export function otherFlagRows(rows: readonly ProviderRow[], flags: readonly FlagState[]): FlagRow[] {
+  const shown = new Set(rows.flatMap((r) => r.flags.map((f) => f.key)));
+  return flags.filter((f) => !shown.has(f.key)).map((f) => flagRow(f.key, f)).sort((a, b) => (a.key < b.key ? -1 : 1));
+}
 
 export function providerRows(bindings: readonly ProviderBinding[], flags: readonly FlagState[]): ProviderRow[] {
   const byKey = new Map(flags.map((f) => [f.key, f]));
@@ -28,11 +48,7 @@ export function providerRows(bindings: readonly ProviderBinding[], flags: readon
   const markets = MARKETS.filter((m) => bindings.some((x) => x.market === m));
   return PORTS.flatMap((p) => markets.map((market) => {
     const b = bindings.find((x) => x.capability === p.capability && x.market === market);
-    const rows = p.flags.map((key) => {
-      const f = byKey.get(key);
-      const total = gatesFor(key).length;
-      return { key, on: f?.on ?? false, gatesTicked: f ? f.gatesTicked.filter((g) => gatesFor(key).some((x) => x.id === g)).length : 0, gatesTotal: total, pending: f?.pendingFlip !== undefined };
-    });
+    const rows = p.flags.map((key) => flagRow(key, byKey.get(key)));
     const anyOn = rows.some((r) => r.on);
     const anyReady = rows.some((r) => !r.on && evaluateFlip(r.key, byKey.get(r.key)?.gatesTicked ?? [], []).gatesComplete);
     const bound = b !== undefined && b.binding !== 'simulator';
