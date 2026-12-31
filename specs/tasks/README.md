@@ -1630,6 +1630,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2385](T-2385.md) | WAL | A load names its member in one form, whatever the case of the letters sent (after T-2059; reviewer-money) | REQ-WAL-002 | phase 1 · P2 · BUILT 2026-12-31 (#1770) |
 | [T-2384](T-2384.md) | INS | An unconfirmed payment to a beneficiary is kept in the browser until its outcome is known (after T-2307; reviewer-money) | REQ-INS-029 | phase 1 · P0 · BUILT 2026-12-31 (#1767) |
 | [T-2389](T-2389.md) | AUTH | The test of a recovery after a first sign-in checks that one session is left (after T-2302; test only; reviewer-money) | REQ-AUTH-003 | phase 1 · P2 · BUILT 2026-12-31 (#1765) |
+| [T-2390](T-2390.md) | INF | The edge rules that count by path read the path the way the service reads it (after T-2297; reviewer-money; plan read) | REQ-INS-031, REQ-AUTH-008 | phase 1 · P1 · BUILT 2026-12-31 (#1768) |
 | [T-2388](T-2388.md) | SETUP | RUN-19 says which night counts after a funding, and names the country as the form does (after T-2312, T-2323) | REQ-INS-022, REQ-INS-026 | phase 1 · P2 · BUILT 2026-12-31 (#1764) |
 | [T-2331](T-2331.md) | INS | Allowance runs: the approval limit (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2346](T-2346.md) | ADM | The console records the bank's identity check of a control person (after T-2311; reviewer-money) | REQ-INS-011 | phase 1 · P0 · SLICED 2026-12-31 |
