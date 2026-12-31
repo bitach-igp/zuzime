@@ -16,7 +16,7 @@ const STAFF_KINDS: [ApprovalKind, string][] = [
   ['flag_flip', 'admin'], ['provider_binding', 'admin'], ['staff_grant', 'admin'], ['credit_limit', 'admin'], ['legal_publish', 'admin'],
   ['kyb_decision', 'compliance'], ['risk_tier_change', 'compliance'],
   ['ledger_correction', 'finance'], ['fx_rate', 'finance'], ['fx_conversion_end', 'finance'], ['institution_deposit', 'finance'], ['price_rule', 'finance'],
-  ['plan_version', 'finance'], ['addon_resolution', 'finance'], ['closure_refund', 'finance'], ['payout_end', 'finance'],
+  ['plan_version', 'finance'], ['addon_resolution', 'finance'], ['closure_refund', 'finance'], ['payout_end', 'finance'], ['topup_end', 'finance'],
 ];
 /** The two kinds whose proposal is not itself an approval: two other people approve them in production. */
 const NO_FIRST = ['ledger_correction', 'fx_conversion_end'];
