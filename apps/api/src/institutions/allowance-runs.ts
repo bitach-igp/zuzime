@@ -32,7 +32,7 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, latestApprovalOf, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
 import { preview, requireExpected, run, type ExpectedRun } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
 
@@ -297,7 +297,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
                 (select array_agg(dd.decided_by order by dd.at) from ops.approval_decision dd where dd.request_id = a.id and dd.decision = 'approve') as approvers
            from org.allowance_run r
            join org.allowance_schedule s on s.id = r.schedule_id
-           left join ops.approval_request a on a.kind = 'allowance_run' and a.subject = r.workflow_id
+           left join lateral (${latestApprovalOf('r.workflow_id')}) a on true
           where s.institution_id = $1
           order by r.run_date desc, r.created_at desc limit ${HISTORY_LIMIT}`,
         [institutionId],

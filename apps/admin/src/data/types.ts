@@ -255,11 +255,21 @@ export interface KybCheckView {
   disposition?: { outcome: 'false_positive' | 'true_match'; note: string; decidedBy: string; decidedAt: string } | undefined;
 }
 
+/** The latest identity check the bank made of a person, as compliance recorded it (T-2346). The texts are staff-entered. */
+export interface KybIdentityCheckView {
+  reference?: string | undefined;
+  /** Where the evidence is; never a document or its number. */
+  note: string;
+  recordedAt: string;
+  /** False once a person decided about the institution after it. */
+  counts: boolean;
+}
+
 /** An institution's KYB record as compliance reviews it (T-0926). */
 export interface KybView {
   decision: { status: KybStatus; risk?: Risk | undefined; reasons: string[]; decidedAt?: string | undefined };
   /** Staff-entered names, shown as text, in the order they were added. `linked`: tied to a Zuz account, `partyId`; `replaced`: the API says a later, linked entry took its place (T-2310). */
-  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined }[];
+  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined; identityCheck?: KybIdentityCheckView | undefined }[];
   checks: KybCheckView[];
   /** The API's codes for what an approval would be refused for today; the screen puts them in words. */
   blocking: string[];
@@ -275,6 +285,13 @@ export interface KybPersonInput {
   roles: KybRole[];
   /** Their Zuz account, when it is known (T-2310). */
   partyId?: string | undefined;
+}
+
+/** The bank's identity check of a control person, as compliance records it (T-2346). */
+export interface KybIdentityCheckInput {
+  personId: string;
+  reference?: string | undefined;
+  note: string;
 }
 
 /** A check compliance records by hand (T-1797). The evidence reference says where the evidence is kept. */
@@ -582,6 +599,8 @@ export interface AdminData {
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
   /** Compliance adds a person (T-1796); a retry with the same key and body adds no second one. */
   addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance records that the bank's identity check of a control person passed (T-2346); a retry with the same key and body records no second one. */
+  recordKybIdentityCheck(institutionId: string, input: KybIdentityCheckInput, key: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance records a check by hand (T-1797): a new row each time. */
   recordKybCheck(institutionId: string, input: KybCheckInput, by: AdminActor, now: Date): Promise<void>;
   /** Compliance starts the provider checks (T-1797); throws `KybChecksOffError` while they are off. */

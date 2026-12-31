@@ -3,7 +3,7 @@
 // run waits until a second finance member asks for the same run (REQ-INS-004); each payment is an allowance
 // transfer keyed by the run and the member; a rerun pays nobody twice.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
@@ -547,6 +547,21 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect((await db.query(`select 1 from ops.approval_request where kind = 'allowance_run' and subject = $1`, [workflowId(s.id, PD_DATE)])).rowCount).toBe(0);
   });
 
+  it('a start that KYB refused after the approval: more people above the limit wait for a second person, and the bank is not asked (T-2333, TST-INS-029, TST-INS-004)', async () => {
+    const inst = await institution(true);
+    const s = await pdSchedule(inst, 'USD', [true, true, true]);
+    const wf = workflowId(s.id, PD_DATE);
+    const cohort = (parties: string[]) => db.query('update org.allowance_schedule set amount_minor = 62500, member_filter = $2::jsonb where id = $1', [s.id, JSON.stringify(parties)]);
+    await cohort(s.parties.slice(0, 2)); // $1,250.00: one person
+    const gate = vi.spyOn(pd.services.kybGate, 'require').mockRejectedValueOnce(new DomainError('FORBIDDEN', 'KYB is not approved'));
+    expect(await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false })).toMatchObject({ status: 403 });
+    gate.mockRestore();
+    expect(await pd.services.approvals.find('allowance_run', wf)).toMatchObject({ status: 'approved', required: 1 });
+    await cohort(s.parties);
+    expect((await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false })).body).toMatchObject({ status: 'awaiting_second_approval', memberCount: 3, total: { minor: '187500' } });
+    expect((await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount).toBe(0);
+  });
+
   it('a run with one paid and one pending bank leg ends running with pending: 1; paidTotal is exactly the paid payment, none of the pending one', async () => {
     const inst = await institution(true);
     const s = await pdSchedule(inst, 'USD', [true, true]);
@@ -803,10 +818,10 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
       for (const r of [await read(pd, pdFinance, `/institutions/${INST}/allowance-schedules`), await postPd(INST, `allowance-schedules/${s.id}/stop`, undefined), await postPd(INST, 'allowance-schedules', {})]) expect(r).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
     });
 
-    // The bank link ends after the handler has let the request in and before the run starts: here, as the run asks for its approval.
+    // The bank link ends after the handler has let the request in and before the run starts: here, as the start asks for its lock.
     const unlinkBeforeStart = (institution: string, meanwhile: () => void) => {
-      const real = pd.services.approvals.request.bind(pd.services.approvals);
-      return vi.spyOn(pd.services.approvals, 'request').mockImplementationOnce(async (...args) => {
+      const real = pd.services.institutionCredit.withLock.bind(pd.services.institutionCredit) as (...args: unknown[]) => Promise<unknown>;
+      return vi.spyOn(pd.services.institutionCredit, 'withLock').mockImplementationOnce(async (...args: unknown[]) => {
         const ref = (await pd.services.usBanking.account(institution))!.ref!;
         await pd.services.usBanking.onProviderApplication(ref, 'rejected', NOW);
         meanwhile();
@@ -1154,5 +1169,142 @@ describe('stop a schedule (T-1811, TST-INS-003)', () => {
     const after = await everything();
     expect(await stop(x.id)).toMatchObject(stopped(x.id));
     expect(await everything()).toEqual(after);
+  });
+});
+
+// T-2333: an approval covers the count and total it was given for; more than that is asked for again, by the rule for the new total.
+describe('a run is covered by the approval given for it (T-2333, TST-INS-004, REQ-INS-004)', () => {
+  beforeAll(async () => {
+    await app.services.ledger.post({ idempotencyKey: 'fund-t2333:settle', kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await app.services.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 10_000_000n }, { accountId: await app.services.accounts.institutionAccount(INST, 'ILS'), currency: 'ILS', amountMinor: -10_000_000n }], metadata: { institutionId: INST } });
+  });
+  type Item = RunItem & { memberCount: number; requestedByMe: boolean };
+  const ask = async (id: string, date: string, token = tokens.finance1) => (await runAs(app, token, INST, { scheduleId: id, date, dryRun: false })).body;
+  /** `count` more members in the schedule's cohort. */
+  const join = async (s: { id: string; members: string[] }, count: number) => {
+    const more = await schedule(1n, count);
+    s.members.push(...more.members);
+    await db.query('update org.allowance_schedule set member_filter = $2::jsonb where id = $1', [s.id, JSON.stringify(s.members)]);
+  };
+  /** The start of the next run is refused after its approval, as the bank or KYB would. */
+  const refuseStart = () => vi.spyOn(app.services.institutionCredit, 'withLock').mockRejectedValueOnce(new Error('start refused'));
+  const requests = async (wf: string) =>
+    (await db.query<{ subject: string; status: string; amount_minor: string; required: number; requested_by: string; payload: unknown }>(`select subject, status, amount_minor::text, required, requested_by, payload from ops.approval_request where kind = 'allowance_run' and subject like $1 order by length(subject), subject`, [`${wf}%`])).rows;
+  const paidOf = async (wf: string) => (await db.query<{ m: string }>(`select t.to_party_id as m from ledger.journal j join ops.transfer t on t.id = j.transfer_id where t.idempotency_key like $1 order by 1`, [`${wf}:%`])).rows.map((x) => x.m);
+  const item = async (wf: string, token = tokens.finance1) => ((await read(app, token, `/institutions/${INST}/allowance-runs`)).body as { items: Item[] }).items.filter((x) => x.workflowId === wf);
+  const [ONE, TWO] = [{ displayName: 'Finance •••• 0001' }, { displayName: 'Finance •••• 0002' }];
+
+  it('records the count and total an approval is for', async () => {
+    const s = await schedule(20_000n, 2);
+    await ask(s.id, '2026-12-01');
+    const wf = workflowId(s.id, '2026-12-01');
+    expect(await requests(wf)).toEqual([{ subject: wf, status: 'approved', amount_minor: '40000', required: 1, requested_by: F1, payload: { memberCount: 2 } }]);
+  });
+
+  it('approved by one person and not started: more people at the limit run with a new approval', async () => {
+    const s = await schedule(100_000n, 2);
+    const wf = workflowId(s.id, '2026-12-02');
+    refuseStart();
+    await ask(s.id, '2026-12-02');
+    expect([await paidOf(wf), (await requests(wf)).map((x) => x.status)]).toEqual([[], ['approved']]);
+    await join(s, 3); // exactly ₪5,000
+    expect(await ask(s.id, '2026-12-02', tokens.finance2)).toMatchObject({ status: 'completed', memberCount: 5 });
+    expect((await requests(wf)).map((x) => [x.status, x.amount_minor, x.required, x.requested_by, x.payload])).toEqual([['approved', '200000', 1, F1, { memberCount: 2 }], ['approved', '500000', 1, F2, { memberCount: 5 }]]);
+    expect(await item(wf)).toMatchObject([{ requestedBy: TWO, requestedByMe: false, approvedBy: [TWO] }]);
+  });
+
+  it('approved by one person and not started: more people above the limit wait for a second person, and the first cannot complete it alone', async () => {
+    const s = await schedule(200_000n, 2);
+    const wf = workflowId(s.id, '2026-12-03');
+    refuseStart();
+    await ask(s.id, '2026-12-03');
+    await join(s, 1); // ₪6,000
+    for (let i = 0; i < 2; i++) expect(await ask(s.id, '2026-12-03')).toMatchObject({ workflowId: wf, status: 'awaiting_second_approval', memberCount: 3 });
+    expect(await paidOf(wf)).toEqual([]);
+    expect(await item(wf)).toMatchObject([{ status: 'awaiting_second_approval', memberCount: 3, total: { minor: '600000' }, requestedBy: ONE, approvedBy: [ONE] }]);
+    expect(await ask(s.id, '2026-12-03', tokens.finance2)).toMatchObject({ status: 'completed', memberCount: 3 });
+    expect(await paidOf(wf)).toEqual([...s.members].sort());
+    expect(await item(wf)).toMatchObject([{ status: 'completed', requestedBy: ONE, approvedBy: [ONE, TWO] }]);
+  });
+
+  it('approved by two people and not started: with more people neither earlier approval counts, and the history names the latest request', async () => {
+    const s = await schedule(300_000n, 2);
+    const wf = workflowId(s.id, '2026-12-04');
+    await ask(s.id, '2026-12-04');
+    refuseStart();
+    await ask(s.id, '2026-12-04', tokens.finance2);
+    await join(s, 1);
+    for (let i = 0; i < 2; i++) expect(await ask(s.id, '2026-12-04', tokens.finance2)).toMatchObject({ status: 'awaiting_second_approval', memberCount: 3 });
+    expect(await paidOf(wf)).toEqual([]);
+    expect(await item(wf, tokens.finance2)).toMatchObject([{ requestedBy: TWO, requestedByMe: true, approvedBy: [TWO] }]);
+    expect(await ask(s.id, '2026-12-04')).toMatchObject({ status: 'completed', memberCount: 3 });
+    expect(await item(wf)).toMatchObject([{ requestedBy: TWO, requestedByMe: false, approvedBy: [TWO, ONE] }]);
+    expect(await paidOf(wf)).toEqual([...s.members].sort());
+  });
+
+  it('waiting: a second person who asks with more people starts a new request, and the one it replaces is expired and cannot be completed', async () => {
+    const s = await schedule(300_000n, 2);
+    const wf = workflowId(s.id, '2026-12-05');
+    await ask(s.id, '2026-12-05');
+    const first = (await app.services.approvals.find('allowance_run', wf))!;
+    await join(s, 1);
+    expect(await ask(s.id, '2026-12-05', tokens.finance2)).toMatchObject({ status: 'awaiting_second_approval', memberCount: 3 });
+    expect((await requests(wf)).map((x) => [x.status, x.requested_by, x.payload])).toEqual([['expired', F1, { memberCount: 2 }], ['awaiting_second_approval', F2, { memberCount: 3 }]]);
+    await expect(app.services.approvals.decide(first.id, { partyId: F2, role: 'finance' }, 'approve', NOW, { expectedKind: 'allowance_run' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await paidOf(wf)).toEqual([]);
+    expect(await ask(s.id, '2026-12-05')).toMatchObject({ status: 'completed', memberCount: 3 });
+    expect(await paidOf(wf)).toEqual([...s.members].sort());
+  });
+
+  it('waiting, with the numbers the history shows: a list that changed since is 409 and the request stays; the current numbers start or complete one by the same rule (T-2332)', async () => {
+    const s = await schedule(300_000n, 3);
+    const [wf, date] = [workflowId(s.id, '2026-12-08'), '2026-12-08'];
+    const cohort = (n: number) => db.query('update org.allowance_schedule set member_filter = $2::jsonb where id = $1', [s.id, JSON.stringify(s.members.slice(0, n))]);
+    const send = (token: string, expected: unknown) => runAs(app, token, INST, { scheduleId: s.id, date, dryRun: false, expected });
+    const shown = async () => {
+      const x = (await item(wf))[0]!;
+      return { memberCount: x.memberCount, total: x.total };
+    };
+    const statuses = async () => (await requests(wf)).map((x) => [x.status, x.payload]);
+    await cohort(2);
+    await ask(s.id, date);
+    await cohort(3);
+    // More people than the waiting row shows.
+    const refused = await send(tokens.finance2, await shown());
+    expect(refused).toMatchObject({ status: 409, body: { reason: 'run_changed', current: { memberCount: 3 } } });
+    expect(await statuses()).toEqual([['awaiting_second_approval', { memberCount: 2 }]]);
+    expect((await send(tokens.finance2, (refused.body as { current: unknown }).current)).body).toMatchObject({ status: 'awaiting_second_approval', memberCount: 3, needsSecondApproval: true });
+    expect(await statuses()).toEqual([['expired', { memberCount: 2 }], ['awaiting_second_approval', { memberCount: 3 }]]);
+    expect([(await shown()).memberCount, await paidOf(wf)]).toEqual([3, []]);
+    // Fewer than it shows: the request covers them.
+    await cohort(2);
+    const fewer = await send(tokens.finance1, await shown());
+    expect(fewer).toMatchObject({ status: 409, body: { reason: 'run_changed', current: { memberCount: 2 } } });
+    expect((await statuses()).at(-1)).toEqual(['awaiting_second_approval', { memberCount: 3 }]);
+    expect((await send(tokens.finance1, (fewer.body as { current: unknown }).current)).body).toMatchObject({ status: 'completed', memberCount: 2 });
+    expect(await paidOf(wf)).toEqual(s.members.slice(0, 2).sort());
+  });
+
+  it('fewer people, or the same, go on under the approval the run has', async () => {
+    const s = await schedule(300_000n, 3);
+    const wf = workflowId(s.id, '2026-12-06');
+    await ask(s.id, '2026-12-06');
+    await db.query('update org.allowance_schedule set member_filter = $2::jsonb where id = $1', [s.id, JSON.stringify(s.members.slice(0, 2))]);
+    expect(await ask(s.id, '2026-12-06')).toMatchObject({ status: 'awaiting_second_approval' });
+    expect(await ask(s.id, '2026-12-06', tokens.finance2)).toMatchObject({ status: 'completed', memberCount: 2 });
+    expect(await ask(s.id, '2026-12-06')).toMatchObject({ status: 'completed', memberCount: 2 });
+    expect(await requests(wf)).toHaveLength(1);
+    expect(await paidOf(wf)).toEqual(s.members.slice(0, 2).sort());
+  });
+
+  it('a run that paid its people and is asked for again with one more pays only that one, once, under the same keys', async () => {
+    const s = await schedule(200_000n, 2);
+    const wf = workflowId(s.id, '2026-12-07');
+    expect(await ask(s.id, '2026-12-07')).toMatchObject({ status: 'completed' });
+    const before = await paidOf(wf);
+    await join(s, 1);
+    expect(await ask(s.id, '2026-12-07')).toMatchObject({ status: 'awaiting_second_approval' });
+    expect(await paidOf(wf)).toEqual(before);
+    for (const token of [tokens.finance2, tokens.finance1]) expect(await ask(s.id, '2026-12-07', token)).toMatchObject({ workflowId: wf, status: 'completed', memberCount: 3 });
+    expect(await paidOf(wf)).toEqual([...s.members].sort());
   });
 });

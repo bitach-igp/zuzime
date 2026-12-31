@@ -7179,6 +7179,37 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/KybPerson" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/institutions/{id}/kyb/identity-checks:
+    post:
+      operationId: recordAdminKybIdentityCheck
+      tags: [admin]
+      summary: Record that the bank's identity check of a control person passed
+      description: >-
+        REQ-INS-011 (T-2311). Compliance. The bank makes the check outside this system. The record counts for the next
+        decision a person makes about the institution and for no other. A person who is not a control person, or whose
+        entry was replaced, is refused with 422 and field personId. A retry with the same key answers the same record.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [personId, note]
+              properties:
+                personId: { type: string, format: uuid }
+                reference: { type: string, maxLength: 200, description: "The bank's own reference, when it gives one; never the number of an identity document" }
+                note: { type: string, minLength: 1, maxLength: 500, description: "Where the evidence is; never the document itself, or its number" }
+      responses:
+        "201":
+          description: The record
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/KybIdentityCheck" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/institutions/{id}/kyb/checks:
     post:
       operationId: recordAdminKybCheck
@@ -8653,6 +8684,19 @@ components:
         partyId: { type: string, format: uuid }
         kycTier: { type: string, enum: [T1, T2], description: The highest KYC tier the linked member has passed (T-0926); absent before one is linked or approved }
         replaced: { type: boolean, description: "True when a later entry that compliance added, with the same name and roles and a linked account, took this unlinked one's place (T-2310; each such entry takes one place): an approval reads that entry, and a hit on this one still counts. Absent otherwise" }
+        identityCheck: { $ref: "#/components/schemas/KybIdentityCheck" }
+    KybIdentityCheck:
+      type: object
+      description: The latest identity check the bank made of a control person, as compliance recorded it (T-2311)
+      required: [id, personId, note, recordedBy, recordedAt, counts]
+      properties:
+        id: { type: string, format: uuid }
+        personId: { type: string, format: uuid }
+        reference: { type: string, description: Absent when the bank gave none }
+        note: { type: string, description: Staff-entered text }
+        recordedBy: { type: string }
+        recordedAt: { type: string, format: date-time }
+        counts: { type: boolean, description: "True until a person decides about the institution: the next approval then needs a new one" }
     KybCheck:
       type: object
       required: [id, kind, result, provider, detail, checkedAt]

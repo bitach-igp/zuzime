@@ -70,14 +70,14 @@ Snapshot of Tab 3 §2-3. Full Given/When/Then acceptance lives in the live spec;
 | REQ-INS-001 | P1 | Roster CSV import, all or nothing |
 | REQ-INS-002 | P1 | Invites and onboarding funnel |
 | REQ-INS-003 | P2 | Allowance runs with dry run, one workflow per date; a run names the count and total its preview showed and pays exactly that list |
-| REQ-INS-004 | P2 | Second finance approver over 5,000 ILS or 1,250 USD |
+| REQ-INS-004 | P2 | Second finance approver over 5,000 ILS or 1,250 USD; an allowance run is covered by the approval given for it (specified under PRV-207) |
 | REQ-INS-005 | P1 | No merchant-level spend for staff without consent |
 | REQ-INS-006 | P2 | Collections receipts and monthly export |
 | REQ-INS-007 | P2 | Recorded institution deposits post once, after a second finance approver |
 | REQ-INS-008 | P2 | Allowance runs stop at the institution's two-admin credit limit |
 | REQ-INS-009 | P2 | US institutions pull USD by ACH, held until the bank's hold date |
 | REQ-INS-010 | P1 | Deposits, allowances, credit and payouts follow the institution's KYB decision |
-| REQ-INS-011 | P1 | KYB approval rests on recorded evidence; high risk takes two reviewers |
+| REQ-INS-011 | P1 | KYB approval rests on recorded evidence, with an approved identity check of each control person: their own T2, or the bank's, recorded for that approval; high risk takes two reviewers |
 | REQ-INS-012 | P1 | Institution payouts only to the verified own-name account |
 | REQ-INS-013 | P2 | Daily sanctions rescreen; an open match suspends payouts and credit draws |
 | REQ-INS-014 | P2 | KYB refresh every 12/24/36 months by risk; overdue drops to approved with limits |

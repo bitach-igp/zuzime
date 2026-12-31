@@ -1268,6 +1268,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/institutions/{id}/kyb/identity-checks": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Record that the bank's identity check of a control person passed
+         * @description REQ-INS-011 (T-2311). Compliance. The bank makes the check outside this system. The record counts for the next decision a person makes about the institution and for no other. A person who is not a control person, or whose entry was replaced, is refused with 422 and field personId. A retry with the same key answers the same record.
+         */
+        readonly post: operations["recordAdminKybIdentityCheck"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/institutions/{id}/kyb/people": {
         readonly parameters: {
             readonly query?: never;
@@ -8202,11 +8222,28 @@ export interface components {
             /** @enum {string} */
             readonly status: "needs_more_info" | "approved_with_limits" | "approved" | "rejected";
         };
+        /** @description The latest identity check the bank made of a control person, as compliance recorded it (T-2311) */
+        readonly KybIdentityCheck: {
+            /** @description True until a person decides about the institution: the next approval then needs a new one */
+            readonly counts: boolean;
+            /** Format: uuid */
+            readonly id: string;
+            /** @description Staff-entered text */
+            readonly note: string;
+            /** Format: uuid */
+            readonly personId: string;
+            /** Format: date-time */
+            readonly recordedAt: string;
+            readonly recordedBy: string;
+            /** @description Absent when the bank gave none */
+            readonly reference?: string;
+        };
         readonly KybPerson: {
             /** @description Staff-entered text */
             readonly fullName: string;
             /** Format: uuid */
             readonly id: string;
+            readonly identityCheck?: components["schemas"]["KybIdentityCheck"];
             /**
              * @description The highest KYC tier the linked member has passed (T-0926); absent before one is linked or approved
              * @enum {string}
@@ -12062,6 +12099,43 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly recordAdminKybIdentityCheck: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Where the evidence is; never the document itself, or its number */
+                    readonly note: string;
+                    /** Format: uuid */
+                    readonly personId: string;
+                    /** @description The bank's own reference, when it gives one; never the number of an identity document */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The record */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["KybIdentityCheck"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };
