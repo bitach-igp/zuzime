@@ -213,13 +213,18 @@ test('a clean night counts once the run is shown to have read the institution', 
   for (const step of [staging[stepOf(staging, 'institutions.perDiemFunding') + 1], production.at(-1)]) assert.ok(step.split('Seen: ')[1].includes(`"${NIGHT}"`), step);
 });
 
+test('in production the first night after the funding shows the allowance matched before more people are added', () => {
+  const production = envSteps('Production');
+  assert.equal(stepOf(production, 'institutions.perDiemFunding'), production.length - 2);
+  assert.match(production.at(-1).split('Seen: ')[1], /the first night after the funding of step 9 shows its allowance with `matched` true/);
+  assert.ok(section(read(RUN_FILE), NIGHT).includes('as matched'));
+});
+
 test('the first funding is the smallest amount for one person, and the amount is checked before the run, in each environment', () => {
-  assert.match(read('apps/api/src/institutions/allowance/workflow.ts'), /requiresSecondApproval: total\.currency === 'ILS'/);
   for (const env of ['Staging', 'Production']) {
     const list = envSteps(env);
     const step = list[stepOf(list, 'institutions.perDiemFunding')].split('Seen: ')[0];
     assert.match(step, /smallest amount/, env);
-    assert.match(step, /dollar run starts with one press and asks no second person/, env);
     const check = step.search(/check that Preview shows one beneficiary and that amount/);
     assert.ok(check >= 0 && check < step.indexOf('"Run with passkey"'), `${env}: the amount is not checked before the run`);
   }

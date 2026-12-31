@@ -43,7 +43,7 @@ Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-
    Seen: the account and its card are shown, the card reads Frozen, then Active.
 10. **Money in the home account.** The institution's US account holds sandbox money for the first allowance. No page of Zuz puts it there, and the institution's staff do nothing. Someone in engineering with access to the bank's sandbox sends it, inside the bank's sandbox, from another test account of ours (`docs/vendors/crowded/README.md`, question 45). An account attached by T-2257's setting may hold enough already.
     Seen: `/us-banking` in the institution console shows a balance of at least the amount of the allowance.
-11. **Funding.** T-2320, the nightly match of a per-diem credit to its transfer, is deployed. Turn on `institutions.perDiemFunding`. In the institution console, on `/allowances`, finance makes a one-time schedule with the smallest amount that the form takes. A schedule pays every active beneficiary of the institution, and there is one. A dollar run starts with one press and asks no second person: before it, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
+11. **Funding.** T-2320, the nightly match of a per-diem credit to its transfer, is deployed. Turn on `institutions.perDiemFunding`. In the institution console, on `/allowances`, finance makes a one-time schedule with the smallest amount that the form takes. A schedule pays every active beneficiary of the institution, and there is one. Before the run, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
     Seen: the run says one beneficiary paid, and the person's account shows the credit once. After a reload of both pages it is still there once.
 12. **The night after.** Wait for one night of `us-banking-recon` after the funding.
     Seen: the run has finished by 06:00 Israel time, and `/ops?kind=recon_break&status=open` lists nothing. "What a clean night has read" shows that the run read the institution and matched the allowance.
@@ -69,10 +69,10 @@ Production starts when every step of staging is done, the clean night after its 
    Seen: the per-diem account is open, and the person sees the account and its card.
 8. **Money in the home account.** The institution puts money for the first allowance into its own US account.
    Seen: `/us-banking` in the institution console shows a balance of at least the amount of the allowance.
-9. **Funding.** T-2304, T-2305 and T-2320 are deployed. Turn on `institutions.perDiemFunding`. Start with the smallest amount, as in staging: finance makes a one-time schedule with the smallest amount that the form takes. A dollar run starts with one press and asks no second person: before it, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
+9. **Funding.** T-2304, T-2305 and T-2320 are deployed. Turn on `institutions.perDiemFunding`. Start with the smallest amount, as in staging: finance makes a one-time schedule with the smallest amount that the form takes. Before the run, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
    Seen: the run says one beneficiary paid, and the person's account shows the credit once.
 10. **More people.** Wait for two nights of `us-banking-recon`, then add the next people as in step 7.
-    Seen: both nights are clean, as in step 12 of staging, "What a clean night has read" shows for each that the run read the institution, and no case of the kinds below is open.
+    Seen: both nights are clean, as in step 12 of staging, "What a clean night has read" shows for each that the run read the institution, the first night after the funding of step 9 shows its allowance with `matched` true, and no case of the kinds below is open.
 
 ## What a clean night has read
 A night with no case is clean only when the run read the institution. A run covers the institutions of the worker's markets whose own US account the bank approved before 03:00, and it reads the day before. Engineering checks four things.
