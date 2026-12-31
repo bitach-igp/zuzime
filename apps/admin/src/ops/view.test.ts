@@ -322,6 +322,14 @@ describe('T-0931 ops queue model', () => {
     expect(hintOf(c)).not.toMatch(/not.paid|no such payout/i);
   });
 
+  it('T-2392 (TST-WAL-016, TST-ADM-005): the two cases of a per-diem load link to the page that ends it, and say to read the bank first', () => {
+    for (const kind of ['per_diem_topup_stuck', 'load_returned_after_release'] as const) {
+      const c = suspense({ kind, payload: {} });
+      expect(caseLink(c), kind).toEqual({ href: '/loads/topup-ends', words: 'Open the per-diem loads' });
+      expect(hintOf(c), kind).toContain('A dismissed load is ended on the per-diem loads page, by two finance members: read the bank first');
+    }
+  });
+
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
     const contract = /^ {4}OpsCaseKind:\n {6}type: string\n {6}enum: \[([^\]]+)\]/m.exec(readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8'))![1]!.split(/,\s*/).sort();
     expect([...KINDS].sort()).toEqual(contract);
