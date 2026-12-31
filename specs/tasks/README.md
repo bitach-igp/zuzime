@@ -1613,3 +1613,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2321](T-2321.md) | INS | A one-time allowance schedule pays on one date (after T-1811, T-2112, T-2304; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-30 (#1742); the review is owed. |
 | [T-2324](T-2324.md) | SEC | Move ws and js-yaml to their patched releases (reviewer-money) | REQ-SEC | phase 1 · P0 · CODED 2026-12-31 |
 | [T-2322](T-2322.md) | ADM | Outside production one Zuz person can approve their own proposal; staff changes and institutions' own approvals still take two (after T-2124, T-2295; reviewer-money) | REQ-ADM-002, REQ-AUTH-011 | phase 1 · CODED 2026-12-30; the review is owed. |
+| [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
