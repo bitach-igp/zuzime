@@ -6,6 +6,8 @@ import { money, uuidv7, type Money } from '@zuz/domain';
 import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
+import { ApprovalService } from '../approvals/service.ts';
+import { AuditService } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { linkRef } from '../ops/external-ref.ts';
@@ -17,6 +19,7 @@ import { returnedCaseKey } from './load-cases.ts';
 import { HostedLoadRecon, RECON_STUCK_AFTER_MS, RECON_TOPUP_GRACE_MS } from './load-recon.ts';
 import { LoadService } from './loads.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
+import { TopUpEnds } from './per-diem-topup-end.ts';
 import { PER_DIEM_RAIL, RAIL_MARKER, SEND_MARKER, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-28T03:00:00Z');
@@ -193,6 +196,52 @@ describe('topup_missing', () => {
     await db.query(`update ops.case set status = 'resolved'`);
     await night();
     expect(await reasons(r)).toEqual([]);
+  });
+});
+
+/** Two finance members over a load whose stuck case was dismissed: proposed, and approved too unless `left` says how it was left (T-2381). */
+async function ended(r: Rail, outcome: 'paid_by_hand' | 'payer_repaid', left?: 'open' | 'rejected' | 'expired'): Promise<string> {
+  const approvals = new ApprovalService(db);
+  const ends = new TopUpEnds({ db, approvals, audit: new AuditService(db), transfers: app.services.transfers });
+  const [first, second] = [0, 1].map(() => ({ partyId: uuidv7(), subject: uuidv7(), role: 'finance' }));
+  await caseRow('per_diem_topup_stuck', topUpCaseKey(r.id), 'dismissed');
+  await db.query('update ops.case set decided_at = $2 where dedupe_key = $1', [topUpCaseKey(r.id), ago(HOUR)]);
+  const p = await ends.propose(r.id, { outcome, reference: 'BNK 5678', paidOn: '2026-12-27' }, `end-${uuidv7()}`, first!, NOW);
+  if (!left) await ends.approve(r.id, p.id, second!, NOW);
+  if (left === 'rejected') await ends.reject(r.id, p.id, 'not at the bank', second!, NOW);
+  if (left === 'expired') await approvals.expire(p.id, new Date(NOW.getTime() + 30 * DAY));
+  return p.id;
+}
+
+describe('a load that finance ended (T-2394, TST-WAL-016)', () => {
+  it('ended as paid by hand, past the grace, opens nothing', async () => {
+    const r = await rail({ heldFor: 5 * DAY });
+    await ended(r, 'paid_by_hand');
+    expect(await night(2)).toMatchObject({ read: 1, clean: 1, breaks: {}, paymentCases: 0, errors: [] });
+    expect(await reasons(r)).toEqual([]);
+  });
+
+  it.each(['open', 'rejected', 'expired'] as const)('a proposal that is %s changes nothing: topup_missing opens', async (left) => {
+    const r = await rail({ heldFor: 5 * DAY });
+    await ended(r, 'paid_by_hand', left);
+    expect((await night()).breaks).toEqual({ topup_missing: 1 });
+  });
+
+  it.each(['paid_by_hand', 'payer_repaid'] as const)('ended as %s, a topup_missing that was already open is resolved with the load', async (outcome) => {
+    const r = await rail({ heldFor: 5 * DAY });
+    await night();
+    expect(await reasons(r)).toEqual(['topup_missing']);
+    await ended(r, outcome);
+    const cases = await db.query<{ status: string; resolution: string | null }>(`select status, resolution from ops.case where dedupe_key like 'hosted-load-recon:topup_missing:%'`);
+    expect(cases.rows).toEqual([{ status: 'resolved', resolution: expect.stringContaining(outcome) }]);
+  });
+
+  it('ended as repaid and still read paid opens load_paid_after_failure with what finance recorded', async () => {
+    const r = await rail({ heldFor: 5 * DAY });
+    const approvalId = await ended(r, 'payer_repaid');
+    expect(await night(2)).toMatchObject({ paymentCases: 1, breaks: {} });
+    const cases = await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'load_paid_after_failure'`);
+    expect(cases.rows.map((c) => c.payload['repaid'])).toEqual([{ approvalId, reference: 'BNK 5678', paidOn: '2026-12-27' }]);
   });
 });
 
