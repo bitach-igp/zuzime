@@ -1615,7 +1615,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2322](T-2322.md) | ADM | Outside production one Zuz person can approve their own proposal; staff changes and institutions' own approvals still take two (after T-2124, T-2295; reviewer-money) | REQ-ADM-002, REQ-AUTH-011 | phase 1 · CODED 2026-12-30; the review is owed. |
 | [T-2323](T-2323.md) | SETUP | RUN-19 says what each step needs to know, and keeps the nightly reconciliation on when the flags go back (after T-2316) | REQ-INS-022, REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
-| [T-2330](T-2330.md) | AUTH | A text message tells a person that their first sign-in is done (after T-2302; reviewer-money) | REQ-AUTH-003, REQ-NOT-001 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2330](T-2330.md) | AUTH | A text message and an email tell a person that their first sign-in is done (after T-2302; reviewer-money) | REQ-AUTH-003, REQ-NOT-001 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2331](T-2331.md) | INS | Allowance runs: the approval limit (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
 | [T-2332](T-2332.md) | INS | Allowance runs: the run request (after T-2331; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
 | [T-2333](T-2333.md) | INS | Allowance runs: the approval record (after T-2332; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · SLICED 2026-12-31 |
@@ -1629,3 +1629,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2341](T-2341.md) | INS | The US account screen gives an institution under Zuz's company its own next step (after T-2308) | REQ-INS-022 | phase 1 · P2 · SLICED 2026-12-31 |
 | [T-2342](T-2342.md) | ADM | A flag's page says when it last changed, and who only when it knows (after T-2322, T-2325) | REQ-ADM-002 | phase 1 · P2 · SLICED 2026-12-31 |
 | [T-2343](T-2343.md) | SETUP | RUN-19 and the reconciliation flag name each other, and the money step names its card (after T-2323) | REQ-INS-022, REQ-ADM-002 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2344](T-2344.md) | INS | The second approver: dollars from $10,000, and a day's allowance runs counted together (after T-2333; reviewer-money) | REQ-INS-004 | phase 1 · P1 · SLICED 2026-12-31 |
