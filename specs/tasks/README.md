@@ -1602,7 +1602,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2308](T-2308.md) | INS | The US account screen starts with the institution's own entity and shows only what is on | REQ-INS-022, REQ-INS-024 | phase 1 · P0 · CODED 2026-12-30 (#1730) |
 | [T-2309](T-2309.md) | INS | BLOCKED: a non-profit's finance staff reach the deposit details of its US account (after T-2308) | REQ-INS-022 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2310](T-2310.md) | ADM | Compliance links a person of an institution's KYB record to their Zuz account | REQ-INS-011, REQ-ADM-004 | phase 1 · P0 · CODED 2026-12-30 (#1728) |
-| [T-2311](T-2311.md) | ADM | BLOCKED: the identity check of an institution's control person (after T-2310) | REQ-INS-011 | phase 1 · P0 · BLOCKED 2026-12-30 |
+| [T-2311](T-2311.md) | ADM | The API records the bank's identity check of an institution's control person (after T-2310; reviewer-money) | REQ-INS-011 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2312](T-2312.md) | ADM | The new institution form asks for the country and says which currency follows | REQ-ADM-004 | phase 1 · P1 · BUILT 2026-12-31 (#1757) |
 | [T-2313](T-2313.md) | WEB | The site says what phase 1 does: accounts and cards that a non-profit funds | REQ-CRD-011 | phase 1 · P1 · CODED 2026-12-30 (#1735) |
 | [T-2314](T-2314.md) | INF | The interim page at the apex says what phase 1 does (after T-2313) | — | phase 1 · P1 · BUILT 2026-12-31 (#1755) |
@@ -1625,6 +1625,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2389](T-2389.md) | AUTH | The test of a recovery after a first sign-in checks that one session is left (after T-2302; test only; reviewer-money) | REQ-AUTH-003 | phase 1 · P2 · BUILT 2026-12-31 (#1765) |
 | [T-2388](T-2388.md) | SETUP | RUN-19 says which night counts after a funding, and names the country as the form does (after T-2312, T-2323) | REQ-INS-022, REQ-INS-026 | phase 1 · P2 · BUILT 2026-12-31 (#1764) |
 | [T-2331](T-2331.md) | INS | Allowance runs: the approval limit (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2346](T-2346.md) | ADM | The console records the bank's identity check of a control person (after T-2311; reviewer-money) | REQ-INS-011 | phase 1 · P0 · SLICED 2026-12-31 |
 | [T-2332](T-2332.md) | INS | Allowance runs: the run request (after T-2331; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2333](T-2333.md) | INS | Allowance runs: the approval record (after T-2332; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2391](T-2391.md) | APP | On a phone, a per-diem answer with no money sent asks the member to look first after a purse payment got no answer (after T-2031; reviewer-money; built by the session in apps/mobile; the triggers of `wallet.perDiem` and `p2p.enabled` add T-2391 in an app build in the stores, and `p2p.enabled` the Hebrew QR check of T-2023 on a real phone) | REQ-PAY-001, REQ-PAY-005 | phase 1 · P1 · SLICED 2026-12-31 |

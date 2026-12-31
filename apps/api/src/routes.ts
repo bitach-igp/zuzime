@@ -277,6 +277,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/admin/credit-limits/{id}/approve', operationId: 'approveAdminCreditLimit' },
   { method: 'GET', path: '/admin/institutions/{id}/kyb', operationId: 'getAdminInstitutionKyb' },
   { method: 'POST', path: '/admin/institutions/{id}/kyb/people', operationId: 'addAdminKybPerson' },
+  { method: 'POST', path: '/admin/institutions/{id}/kyb/identity-checks', operationId: 'recordAdminKybIdentityCheck' },
   { method: 'POST', path: '/admin/institutions/{id}/kyb/checks', operationId: 'recordAdminKybCheck' },
   { method: 'POST', path: '/admin/institutions/{id}/kyb/run', operationId: 'runAdminKybChecks' },
   { method: 'POST', path: '/admin/kyb/checks/{id}/dispose', operationId: 'disposeAdminKybCheck' },
