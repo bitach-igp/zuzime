@@ -278,6 +278,10 @@ describe('T-0931 ops queue model', () => {
     expect(hint).toContain("check the load's journals and the member's wallet");
   });
 
+  it('T-2394 (TST-WAL-016): the hint says what `repaid` in the payload means, and to check it before anything is refunded', () => {
+    expect(KIND_WORDS.load_paid_after_failure.hint).toMatch(/A payload with repaid means finance recorded that the payer has the money back: check that before anything is refunded, so that it is not paid twice\./);
+  });
+
   it('T-1833: the two eSIM kinds have a label and a hint that says what to check before anything else', () => {
     const { addon_fulfilment_unknown: unknown, addon_refund_closed: closed } = KIND_WORDS;
     expect(unknown.label).toBe('Travel eSIM purchase, outcome unknown');
