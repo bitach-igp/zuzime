@@ -65,4 +65,49 @@ describe('PostmarkNotifyAdapter specifics', () => {
       expect((e as { notTaken?: true }).notTaken).toBeUndefined();
     }
   });
+
+  const answered = async (fetchImpl: () => Promise<Response>, timeoutMs = 1_000) => {
+    const a = new PostmarkNotifyAdapter({ serverToken: 'server-token', from: 'club@zuz.example', templates, fetch: fetchImpl as typeof globalThis.fetch, timeoutMs });
+    return a.send({ channel: 'email', to: 'noa@example.com', template: 'money.received', locale: 'en', data: {}, category: 'money' }, 'k6').catch((e: unknown) => e);
+  };
+  const refusal = (ErrorCode: number) => async () => Response.json({ ErrorCode, Message: 'refused for noa@example.com' }, { status: 422 });
+
+  it('TST-NOT-001 says `notTaken` for a 401 or a 403, whatever the body is (T-2387)', async () => {
+    for (const status of [401, 403]) {
+      for (const body of ['{"ErrorCode":10,"Message":"refused for noa@example.com"}', '', '<html><body>refused</body></html>']) {
+        const e = await answered(async () => new Response(body, { status }));
+        expect(e, `${status} ${body}`).toMatchObject({ name: 'NotifyError', code: 'PROVIDER_UNAVAILABLE', message: `Postmark returned ${status}`, notTaken: true });
+      }
+    }
+  });
+
+  it('TST-NOT-001 says `notTaken` for an error code that refuses the token, the sender or the permission to send (T-2387)', async () => {
+    for (const code of [10, 412, 413, 1480]) {
+      expect(await answered(refusal(code)), `code ${code}`).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: `Postmark error ${code}`, notTaken: true });
+    }
+  });
+
+  it('keeps a refusal of the message itself apart and gives no mark when the mail may have gone (T-2387)', async () => {
+    expect(await answered(refusal(406))).toMatchObject({ status: 'failed', failureCode: 'INVALID_RECIPIENT' });
+    for (const code of [300, 1101]) {
+      const e = await answered(refusal(code));
+      expect(e, `code ${code}`).toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect((e as { notTaken?: true }).notTaken).toBeUndefined();
+    }
+    const others = [
+      await answered(async () => new Response('', { status: 500 })),
+      await answered(async () => new Response('', { status: 503 })),
+      await answered(() => Promise.reject(new TypeError('fetch failed'))),
+      await answered(() => new Promise<Response>(() => undefined), 5),
+      await answered(refusal(9999)),
+      // Numbers that the provider's list of error codes does not hold.
+      await answered(refusal(400)),
+      await answered(refusal(405)),
+      await answered(async () => new Response('<html></html>', { status: 422 })),
+    ];
+    for (const e of others) {
+      expect(e).toBeInstanceOf(Error);
+      expect((e as { notTaken?: true }).notTaken).toBeUndefined();
+    }
+  });
 });

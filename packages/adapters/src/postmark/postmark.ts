@@ -16,6 +16,8 @@ export interface PostmarkOptions {
 }
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Error codes that refuse the server token, the sender or the account's permission to send: the mail was not taken (T-2387). */
+const NOT_TAKEN = new Set([10, 412, 413, 1480]);
 
 export class PostmarkNotifyAdapter implements NotifyPort {
   private readonly fetchImpl: typeof fetch;
@@ -51,6 +53,8 @@ export class PostmarkNotifyAdapter implements NotifyPort {
       }
       // A 429 took no mail (T-2097); after a server error it may have gone.
       if (res.status === 429 || res.status >= 500) throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark returned ${res.status}`, res.status === 429 ? { notTaken: true } : {});
+      // A 401 or a 403 refuses who we are or what we may do, so the status alone says it: the body is not read (T-2387).
+      if (res.status === 401 || res.status === 403) throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark returned ${res.status}`, { notTaken: true });
       const body = (await res.json()) as { MessageID?: string; ErrorCode?: number; Message?: string };
       if (res.status === 422 || (body.ErrorCode ?? 0) !== 0) {
         const code = body.ErrorCode ?? 0;
@@ -61,7 +65,7 @@ export class PostmarkNotifyAdapter implements NotifyPort {
           return d;
         }
         if (code === 300 || code === 1101) throw new NotifyError('VALIDATION_FAILED', `Postmark rejected the message (code ${code})`);
-        throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark error ${code}`);
+        throw new NotifyError('PROVIDER_UNAVAILABLE', `Postmark error ${code}`, NOT_TAKEN.has(code) ? { notTaken: true } : {});
       }
       const d: Delivery = { messageId: body.MessageID ?? `pm_${idempotencyKey}`, channel: 'email', status: 'sent' };
       this.known.set(d.messageId, d);
