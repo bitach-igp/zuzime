@@ -1584,6 +1584,86 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/loads/{id}/topup-end-proposals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose what finance read at the bank about a per-diem load's top-up
+         * @description REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role. For a `pending` load of this market on the per-diem rail for which no further bank call can start; any other answers 409 with a `reason`, as does a load that only the bank's answer can end, and an outcome that does not fit the attempt. `topup_paid` (the bank shows the attempt's payment) and `paid_by_hand` (it shows none with that memo, and one made by hand to the per-diem) take the bank's reference and the day, from the day of the load to today in the market's time zone; `payer_repaid` takes both too, and may leave both out for a load whose payment came back. A reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal is the first of two approvals and ends nothing; one is open per load. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited. Works with `wallet.perDiemLoads` off too.
+         */
+        readonly post: operations["proposeAdminTopUpEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/loads/{id}/topup-end-proposals/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of a per-diem load, which ends the load
+         * @description REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409. The last attempt and the load end together, with no bank call and no journal. What a proposal needs is read again: a load that changed in the meantime answers 409 with a `reason` and nothing is written. A repeat on an approved proposal writes nothing. A `proposalId` that is not one of this load's answers 404. Audited. Works with `wallet.perDiemLoads` off too.
+         */
+        readonly post: operations["approveAdminTopUpEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/loads/{id}/topup-end-proposals/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of a per-diem load; nothing changes on the load
+         * @description REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The load, its attempt and its case stay as they are and a new proposal can be made. Audited. Works with `wallet.perDiemLoads` off too.
+         */
+        readonly post: operations["rejectAdminTopUpEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/loads/topup-ends": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The per-diem loads that wait for finance, oldest first, each with its open proposal
+         * @description REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `admin`, `finance` or `ops` role. The loads of this API's market on the per-diem rail that are `pending` and whose top-up case is dismissed or whose payment came back, oldest first; `nextCursor` is present while there are more. Each has its amount, what the top-up was to send, the last attempt with the memo the bank is asked by, whether the payment came back and with which code, from when it can be ended, whether only the bank's answer can end it, and the proposal that waits for its second finance member. No name, phone number or account number. A `cursor` this API did not give answers VALIDATION_FAILED. Answers with `wallet.perDiemLoads` off too.
+         */
+        readonly get: operations["listAdminTopUpEnds"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/mobile-releases": {
         readonly parameters: {
             readonly query?: never;
@@ -6701,6 +6781,67 @@ export interface components {
             /** @description The staff account that approved it, or `system`; absent while no level was ever set */
             readonly setBy?: string;
             readonly tier: components["schemas"]["RiskTierName"];
+        };
+        readonly AdminTopUpEnd: {
+            readonly approvals: number;
+            /** @description The number of the attempt the proposal was made on */
+            readonly attempt?: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** Format: uuid */
+            readonly loadId: string;
+            /** @enum {string} */
+            readonly loadState: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            /** @enum {string} */
+            readonly outcome: "topup_paid" | "paid_by_hand" | "payer_repaid";
+            /** Format: date */
+            readonly paidOn?: string;
+            /** @description Staff-entered text. Show it as plain text */
+            readonly reference?: string;
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+        };
+        readonly AdminTopUpEndLoad: {
+            readonly amount: components["schemas"]["Money"];
+            readonly attempt?: {
+                /** @description The memo of the payment: what the bank is asked by */
+                readonly memo: string;
+                readonly number: number;
+                /**
+                 * @description Absent when the attempt has no transfer
+                 * @enum {string}
+                 */
+                readonly state?: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            };
+            /** Format: date-time */
+            readonly createdAt: string;
+            /**
+             * Format: date-time
+             * @description From when a proposal is taken. Absent when onlyBankCanEnd, and when no time is stored to count from
+             */
+            readonly endableFrom?: string;
+            /**
+             * Format: uuid
+             * @description The load
+             */
+            readonly id: string;
+            /** @description The bank answered this top-up: the load ends from that answer, and no proposal is taken */
+            readonly onlyBankCanEnd: boolean;
+            readonly proposal?: components["schemas"]["AdminTopUpEnd"];
+            /** @description Present when returned. Text of the payment provider; show it as plain text */
+            readonly returnCode?: string;
+            /** @description The load's payment came back */
+            readonly returned: boolean;
+            readonly topUp?: components["schemas"]["Money"];
+        };
+        readonly AdminTopUpEndPage: {
+            readonly items: readonly components["schemas"]["AdminTopUpEndLoad"][];
+            readonly nextCursor?: string;
         };
         readonly AdminWebhookDelivery: {
             readonly endpoints: readonly {
@@ -12529,6 +12670,146 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminTopUpEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "topup_paid" | "paid_by_hand" | "payer_repaid";
+                    /**
+                     * Format: date
+                     * @description Goes with reference
+                     */
+                    readonly paidOn?: string;
+                    /** @description Letters, digits, spaces, dots, hyphens and slashes. Left out only with paidOn, for payer_repaid on a load whose payment came back */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminTopUpEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminTopUpEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the status of the load */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminTopUpEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminTopUpEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminTopUpEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminTopUpEnds: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of loads that wait for finance */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminTopUpEndPage"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

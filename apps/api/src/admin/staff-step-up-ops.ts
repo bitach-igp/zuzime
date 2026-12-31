@@ -36,6 +36,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'rejectAdminClosureRefundResolution',
   'approveAdminPayoutEnd',
   'rejectAdminPayoutEnd',
+  'approveAdminTopUpEnd',
+  'rejectAdminTopUpEnd',
   // The two-person proposals and the decisions on them.
   'proposeFlagFlip',
   // A sign-off of a flag's switch-on checklist (T-2294).
@@ -56,6 +58,7 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'proposeAdminAddonResolution',
   'proposeAdminClosureRefundResolution',
   'proposeAdminPayoutEnd',
+  'proposeAdminTopUpEnd',
   'decideAdminKyb',
   'recordAdminPayoutAccount',
   'decideAdminQualification',
