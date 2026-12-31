@@ -5,7 +5,8 @@
 // attempt with a payment ref or a refusal stored is ended by the bank's answer alone. No bank call is made here and no journal is posted.
 // Approval is ONE transaction. Lock order: the attempt's leg lock, the load's row, the attempt's row, the case, the request's row, the audit chain.
 // Under them everything is read again, then the attempt and the load end together with the decision, the cases and the audit entry.
-import { DomainError, isUuidShape } from '@zuz/domain';
+// The loads that wait for finance are listed here too (T-2382), oldest first, each with what finance reads at the bank and with its open proposal.
+import { DomainError, isUuidShape, toWire } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { readsAsAccount, isDay, type FinanceActor } from '../admin/closure-refunds.ts';
 import { ownApprovalNote } from '../approvals/own-approval.ts';
@@ -18,8 +19,8 @@ import { TransferService, type Transfer } from '../transfers/service.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 import { returnedCaseKey } from './load-cases.ts';
 import { OPEN_SETTLE_MS } from './member-accounts.ts';
-import { lockLeg, PAYMENT_REF, REJECTION_MARKER } from './per-diem-leg.ts';
-import { attemptsOf, ENROLMENT_MARKER, isPerDiemRail, RETURNED_MARKER, topUpCaseKey, topUpKey, topUpNote, type Attempt } from './per-diem-topup.ts';
+import { legMemo, lockLeg, PAYMENT_REF, REJECTION_MARKER } from './per-diem-leg.ts';
+import { attemptsOf, ENROLMENT_MARKER, isPerDiemRail, perDiemRailSql, RETURNED_MARKER, topUpCaseKey, topUpKey, topUpNote, type Attempt } from './per-diem-topup.ts';
 
 export const TOPUP_END_KIND = 'topup_end';
 /** The failure code of an attempt that finance read the bank has no payment for. */
@@ -58,6 +59,49 @@ export interface TopUpEnd extends TopUpEndProposal {
   loadState: TransferState;
 }
 
+/** A `pending` load on the per-diem rail that waits for finance, as staff read it. */
+export interface TopUpEndLoad {
+  id: string;
+  amount: ReturnType<typeof toWire>;
+  createdAt: string;
+  /** What the top-up was to send: the last attempt's amount, or the one its case holds. */
+  topUp?: ReturnType<typeof toWire>;
+  attempt?: { number: number; state?: TransferState; memo: string };
+  returned: boolean;
+  returnCode?: string;
+  /** A payment ref or a refusal of the bank is stored: the bank's answer ends the load. */
+  onlyBankCanEnd: boolean;
+  endableFrom?: string;
+  proposal?: TopUpEnd;
+}
+
+/** A place in the list: the last row's time and id. */
+interface Place {
+  at: string;
+  id: string;
+}
+const encodeCursor = (p: Place): string => Buffer.from(JSON.stringify(p)).toString('base64url');
+function decodeCursor(raw: string | undefined): Place | undefined {
+  if (!raw) return undefined;
+  try {
+    const { at, id } = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
+    if (typeof at === 'string' && typeof id === 'string' && /^[1-9]\d{3}-/.test(at) && iso(at) === at && isUuidShape(id)) return { at, id };
+  } catch {
+    // fall through
+  }
+  throw new DomainError('VALIDATION_FAILED', 'cursor is not one this API gave');
+}
+
+/** From when a load may be ended: OPEN_SETTLE_MS after the earlier of its return and its dismissal; `undefined` when neither has a time. */
+function endableFrom(...stored: (string | Date | null | undefined)[]): Date | undefined {
+  const times = stored.flatMap((at) => (at ? [new Date(at).getTime()] : []));
+  return times.length > 0 ? new Date(Math.min(...times) + OPEN_SETTLE_MS) : undefined;
+}
+
+/** Whether the bank's answer on an attempt's transfer is stored: a payment ref or a refusal. */
+const bankAnswered = async (db: SqlClient, transferId: string): Promise<boolean> =>
+  (await db.query('select 1 from ops.external_ref where entity_type = $1 and entity_id = $2', [PAYMENT_REF, transferId])).rows.length > 0 || (await getMarker(db, REJECTION_MARKER, transferId)) !== undefined;
+
 const refuse = (reason: string, message: string): never => {
   throw new DomainError('IDEMPOTENCY_CONFLICT', message, { reason });
 };
@@ -89,6 +133,54 @@ export class TopUpEnds {
     this.approvals = d.approvals;
     this.audit = d.audit;
     this.transfers = d.transfers;
+  }
+
+  /**
+   * This market's `pending` rail loads whose stuck case is dismissed or whose payment came back, oldest first: those `judge` does not refuse as
+   * one a bank call can still start for. A load it refuses for another reason is listed too.
+   */
+  async waiting(cursor: string | undefined, limit: number, now: Date): Promise<{ items: TopUpEndLoad[]; nextCursor?: string }> {
+    const after = decodeCursor(cursor);
+    const r = await this.db.query<{ id: string; return_code: string | null; returned_at: string | Date | null; dismissed_at: string | Date | null; case_minor: string | null; proposal_id: string | null }>(
+      `select t.id::text as id, r.value as return_code, r.created_at as returned_at, c.payload->'amount'->>'minor' as case_minor,
+              case when c.status = 'dismissed' then c.decided_at end as dismissed_at,
+              (select a.id::text from ops.approval_request a
+                where a.kind = $3 and a.payload->>'transferId' = t.id::text and a.status in ('pending', 'awaiting_second_approval') and a.expires_at > $4
+                order by a.created_at desc, a.id desc limit 1) as proposal_id
+         from ops.transfer t
+         left join ops.workflow_marker r on r.kind = $5 and r.subject_id = t.id and r.seq = 0
+         left join ops.case c on c.dedupe_key = $6 || t.id::text
+        where t.market = $1 and t.kind = 'load' and t.state = 'pending' and ${perDiemRailSql('t.id')}
+          and (r.subject_id is not null or c.status = 'dismissed')
+          and ($7::timestamptz is null or (t.created_at, t.id) > ($7::timestamptz, $8::uuid))
+        order by t.created_at, t.id limit $2`,
+      [this.transfers.market, limit + 1, TOPUP_END_KIND, now, RETURNED_MARKER, topUpCaseKey(''), after?.at ?? null, after?.id ?? null],
+    );
+    const items: TopUpEndLoad[] = [];
+    for (const row of r.rows.slice(0, limit)) {
+      const load = (await this.transfers.get(row.id))!;
+      const last = (await attemptsOf(this.db, row.id)).at(-1);
+      const t = last?.transfer;
+      const onlyBankCanEnd = !!t && t.state !== 'failed' && (await bankAnswered(this.db, t.id));
+      const from = onlyBankCanEnd ? undefined : endableFrom(row.returned_at, row.dismissed_at);
+      // The top-up is in dollars, as `attemptsOf` reads it.
+      const topUp = last?.amount ?? (row.case_minor ? { minor: BigInt(row.case_minor), currency: 'USD' as const } : undefined);
+      const open = row.proposal_id ? await this.approvals.get(row.proposal_id) : undefined;
+      items.push({
+        id: load.id,
+        amount: toWire(load.amount),
+        createdAt: iso(load.createdAt),
+        ...(topUp ? { topUp: toWire(topUp) } : {}),
+        ...(last ? { attempt: { number: last.n, ...(t ? { state: t.state } : {}), memo: legMemo(topUpKey(load.id, last.n)) } } : {}),
+        returned: row.return_code !== null,
+        ...(row.return_code !== null ? { returnCode: row.return_code } : {}),
+        onlyBankCanEnd,
+        ...(from ? { endableFrom: iso(from) } : {}),
+        ...(open ? { proposal: await this.view(open) } : {}),
+      });
+    }
+    const end = r.rows.length > limit ? items.at(-1) : undefined;
+    return { items, ...(end ? { nextCursor: encodeCursor({ at: end.createdAt, id: end.id }) } : {}) };
   }
 
   /** Finance proposes an outcome. Idempotent per key: a replay returns the same request and writes nothing. */
@@ -179,8 +271,8 @@ export class TopUpEnds {
     const dismissed = stuck?.status === 'dismissed';
     if (!returned && !dismissed) refuse('bank_call_may_start', 'A bank call for this top-up can still start: its case is dismissed first');
     // A call under way when it was stored has ended by now.
-    const stood = (at: string | Date | null | undefined): boolean => !!at && now.getTime() - new Date(at).getTime() >= OPEN_SETTLE_MS;
-    if (!stood(returned?.created_at) && !(dismissed && stood(stuck.decided_at))) refuse('too_soon', 'A bank call may still be under way; try again in a few minutes');
+    const from = endableFrom(returned?.created_at, dismissed ? stuck.decided_at : undefined);
+    if (!from || now.getTime() < from.getTime()) refuse('too_soon', 'A bank call may still be under way; try again in a few minutes');
 
     const last = (await attemptsOf(tx, loadId)).at(-1);
     const t = last?.transfer;
@@ -189,8 +281,7 @@ export class TopUpEnds {
       if (row.kind !== 'topup' || row.note !== topUpNote(await getMarker(tx, ENROLMENT_MARKER, loadId), loadId, last.home)) refuse('key_conflict', 'The key of this attempt names another transfer');
       if (t.state !== 'failed') {
         if (t.state !== 'created' && t.state !== 'submitted') refuse('attempt_ended', 'The top-up has its outcome: the load goes on by itself');
-        const ref = await tx.query('select 1 from ops.external_ref where entity_type = $1 and entity_id = $2', [PAYMENT_REF, t.id]);
-        if (ref.rows.length > 0 || (await getMarker(tx, REJECTION_MARKER, t.id)) !== undefined) refuse('bank_answered', 'The bank answered this top-up: it is read to its end from that answer');
+        if (await bankAnswered(tx, t.id)) refuse('bank_answered', 'The bank answered this top-up: it is read to its end from that answer');
       }
     }
     if (asked.outcome === 'topup_paid' && t?.state !== 'submitted') refuse('no_submitted_attempt', 'No attempt of this load was sent to the bank and waits for its answer');
