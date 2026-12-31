@@ -230,11 +230,17 @@ test('the first funding is the smallest amount for one person, and the amount is
   }
 });
 
-test('in staging each control person has an approved T2 identity check before the decision', () => {
+test('in staging each control person has an approved T2 or the recorded bank check before the decision', () => {
   assert.ok(read('apps/api/src/institutions/kyb.ts').includes('control_person_not_t2'));
+  const heading = 'Record the bank’s identity check';
+  assert.ok(read('apps/admin/app/institutions/[id]/kyb/page.tsx').includes(`<h3>${heading}</h3>`));
   const kyb = envSteps('Staging').find((s) => /KYB page/.test(s));
-  const t2 = kyb.search(/each control person has an approved T2 identity check/);
-  assert.ok(t2 >= 0 && t2 < kyb.indexOf('decides'));
+  const either = kyb.search(/each control person has one of two things: an approved T2 identity check[^.]*, or the bank's own identity check/);
+  assert.ok(either >= 0 && either < kyb.indexOf('decides'));
+  assert.ok(kyb.includes(`"${heading}"`) && kyb.indexOf(heading) < kyb.indexOf('decides'));
+  const live = envSteps('Production').find((s) => /its KYB are done/.test(s));
+  assert.match(live, /T2 approved or the bank's check recorded for each control person before the decision/);
+  assert.match(live, /T-2346/);
 });
 
 test('staging says where the institution id comes from, and sets it for T-2257 before the application', () => {

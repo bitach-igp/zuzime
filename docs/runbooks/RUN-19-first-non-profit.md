@@ -20,7 +20,7 @@ Reading only; nothing here changes anything.
 5. On `/ops?status=open`, check that no case of the kinds under "Stop and go back" is open.
 
 ## Staging, in order
-Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-2319 and T-2320 deployed, with the institution's market set (T-2299). Every person is a test person with made-up details.
+Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-2311, T-2319, T-2320 and T-2346 deployed, with the institution's market set (T-2299). Every person is a test person with made-up details.
 
 1. **The bank.** The bank is chosen with the sandbox binding, and its secrets are loaded (`docs/setup/deploy.md`, `docs/setup/secrets.md`). The jobs of T-2298 cover the institution's market. `PERDIEM_TEST_ENROLMENTS` is not set.
    Seen: the API and the worker start, and the smoke test of the deploy is green.
@@ -30,8 +30,11 @@ Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-
    Seen: both flags' pages say on. By 06:00 the run has finished, and `/ops?kind=recon_break&status=open` lists nothing. No institution has an account yet, so this night shows that the job runs, and no more.
 4. **The institution and its staff.** An admin creates the institution on `/institutions/new` with the market US. On its Staff page an admin adds one person as admin and one as finance, each by the party id of the Zuz account they already have. A person with no Zuz account first makes one in the app. A different Zuz admin approves each of the two roles. Write down the institution id for step 6: the institution id is the last part of the address of its page.
    Seen: both people are active with their role, no grant is open, and each of them can sign in to the institution console.
-5. **KYB.** On the institution's KYB page compliance adds the people, each control person linked to their Zuz account (T-2310), and records the checks. Before the decision each control person has an approved T2 identity check: they make it themselves in the app, with "Verify now" on Home, and it can take a business day, so ask for it when step 4 starts. The engineering lead says how a check is decided in the environment. Then compliance decides.
-   Seen: the KYC line on the customer page of each control person says approved and T2, and the KYB page says "Nothing blocks an approval" before the decision, and the outcome approved after it. A high risk also has its second reviewer.
+5. **KYB.** On the institution's KYB page compliance adds the people and records the checks. Before the decision each control person has one of two things: an approved T2 identity check of their linked Zuz account (T-2310), or the bank's own identity check, recorded by compliance (T-2311, T-2346). Either is enough.
+   For the T2, the person makes the check themselves in the app, with "Verify now" on Home, and it can take a business day, so ask for it when step 4 starts. The engineering lead says how a check is decided in the environment.
+   For the bank's check, compliance fills in "Record the bank’s identity check" on the KYB page once the bank says that it passed: the person, the bank's reference if there is one, and where the evidence is kept. No document and no document number is entered. The record counts until the next decision about the institution, whatever it is, so a new one is made after a decision that asks for more information.
+   Then compliance decides.
+   Seen: for each control person the KYB page shows the tag T2, or a bank's identity check that "counts for the next approval". The page says "Nothing blocks an approval" before the decision, and the outcome approved after it. A high risk also has its second reviewer.
 6. **The bank application.** Choose first between the bank's own form and T-2257's setting, which attaches an account that already exists in the bank's sandbox. For the setting, engineering puts the institution id of step 4 and the account holder's id at the bank in `US_BANKING_SANDBOX_LINK` (the variable `us_banking_sandbox_link`, `docs/setup/sandbox-contracts.md`), runs a deploy and waits until it is green. Nobody presses start before that: the setting acts only on an institution that has nothing linked. Then in the institution console the institution's admin opens `/us-banking` and starts the application under the institution's own US entity.
    Seen: the US bank account page says approved and shows the account's balance.
 7. **The per-diem.** Turn on `wallet.perDiem`, and no other wallet flag.
@@ -59,7 +62,7 @@ Production starts when every step of staging is done, the clean night after its 
    Seen: the API and the worker start, the smoke test of the deploy is green, and the SQL check answers 0 and 0.
 3. **US banking.** T-2308 is deployed. Turn on `institutions.usBankingRecon`, which stays on from here. Turn on `institutions.usBanking`. Wait for one night of `us-banking-recon`.
    Seen: the night is clean, as in step 3 of staging.
-4. **The institution.** T-2310 and T-2311 are deployed. The institution, its staff and its KYB are done as in steps 4 and 5 of staging, with the identity check of each control person approved before the decision. T-2257's setting is not used in production. Then its admin starts the application on `/us-banking`, under its own US entity and through the bank's own form.
+4. **The institution.** T-2310, T-2311 and T-2346 are deployed. The institution, its staff and its KYB are done as in steps 4 and 5 of staging, with the T2 approved or the bank's check recorded for each control person before the decision. T-2257's setting is not used in production. Then its admin starts the application on `/us-banking`, under its own US entity and through the bank's own form.
    Seen: KYB is approved. The US bank account page says approved; until it does, step 5 does not start.
 5. **The per-diem and its card.** T-2279, T-2280, T-2290, T-2302 and T-2303 are deployed, and an app build with T-2303 is in the stores. T-2292 comes before any holder of 14 to 17, and is a prerequisite of this step; it is built on T-2291, which is deployed with it. The SQL check of RUN-18 is run again. Turn on `wallet.perDiem`, and no other wallet flag.
    Seen: the SQL check answered 0 and 0 before the switch-on, the flag's page says on, and every other wallet flag is off.

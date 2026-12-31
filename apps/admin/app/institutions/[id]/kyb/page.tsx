@@ -1,6 +1,7 @@
 // An institution's KYB review (T-0926, REQ-INS-010, REQ-INS-011, ADR-017):
 // - the decision and what each money capability does under it;
 // - the people, with their KYC tier, and for compliance a form that adds one (T-1796), linked to their Zuz account when it is known (T-2310);
+// - the bank's identity check of a person, and for compliance a form that records it for a control person (T-2346);
 // - every check, with its result and evidence reference;
 // - for compliance, a form that records a check by hand and one that runs the provider checks (T-1797);
 // - Dispose on each open hit;
@@ -12,13 +13,14 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
+import { accountChoices, bankCheckChoices, bankCheckProblem, bankCheckProblemWords, bankCheckWords, blockingWords, canAddPerson, canApprove, canDispose, canRecordCheck, capabilities, CHECK_KINDS, checkProblem, checkProblemWords, hitsInTheWay, decisionProblem, decisionProblemWords, isCompliance, kindWords, kybErrorWords, personProblem, personProblemWords, RESULT_WORDS, ROLE_WORDS, runProblem, runProblemWords, STATUS_WORDS, subjectOf } from '../../../../src/institutions/kyb.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
 
 const DONE: Record<string, string> = {
   person_added: 'Added. The record below lists the person.',
+  bank_check_recorded: 'Recorded. The person’s line below shows the bank’s check.',
   check_recorded: 'Recorded. The checks below show it.',
   checks_run: 'The provider checks ran. The checks below show what was answered.',
   disposed: 'Disposed of. The record below shows the outcome.',
@@ -37,16 +39,18 @@ export default async function KybPage({ params, searchParams }: { params: Promis
   const error = kybErrorWords(one('error'));
   const problems = (one('problem') ?? '').split(',').map((p) => decisionProblem(p)).filter((p) => p !== undefined);
   const personProblems = (one('person') ?? '').split(',').map((p) => personProblem(p)).filter((p) => p !== undefined);
+  const bankProblems = (one('bank') ?? '').split(',').map((p) => bankCheckProblem(p)).filter((p) => p !== undefined);
   const checkProblems = (one('check') ?? '').split(',').map((p) => checkProblem(p)).filter((p) => p !== undefined);
   const runProblems = (one('run') ?? '').split(',').map((p) => runProblem(p)).filter((p) => p !== undefined);
   const done = DONE[one('done') ?? ''];
   if (!read) {
-    const words = [...problems.map(decisionProblemWords), ...personProblems.map(personProblemWords), ...checkProblems.map(checkProblemWords), ...runProblems.map(runProblemWords)];
+    const words = [...problems.map(decisionProblemWords), ...personProblems.map(personProblemWords), ...bankProblems.map(bankCheckProblemWords), ...checkProblems.map(checkProblemWords), ...runProblems.map(runProblemWords)];
     return <ReadFailed title="KYB" path={`/institutions/${encodeURIComponent(id)}/kyb`} query={sp} error={error} done={done} problems={words} />;
   }
   const [inst, k] = read.value;
   if (!inst || !k) notFound();
   const hits = hitsInTheWay(k);
+  const unchecked = bankCheckChoices(k);
   const subjects = [undefined, ...k.people.map((p) => p.id)];
   const action = `/institutions/${encodeURIComponent(inst.id)}/kyb/actions`;
   const compliance = isCompliance(actor);
@@ -95,6 +99,7 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                     </>
                   ) : null}
                   {p.replaced ? <span className="muted"> · replaced by the linked entry added later; a hit on this one still counts</span> : null}
+                  {p.identityCheck ? <div className="muted">{bankCheckWords(p)}</div> : null}
                 </li>
               ))}
             </ul>
@@ -142,6 +147,54 @@ export default async function KybPage({ params, searchParams }: { params: Promis
                 </ul>
               ) : null}
               <button type="submit">Add person</button>
+            </form>
+          ) : null}
+          {compliance ? (
+            <form method="post" action={action} aria-label="Record the bank’s identity check">
+              <h3>Record the bank’s identity check</h3>
+              {unchecked.length ? (
+                <>
+                  <input type="hidden" name="action" value="record-bank-check" />
+                  <input type="hidden" name="key" value={randomUUID()} />
+                  <label>
+                    Control person the bank checked
+                    <br />
+                    <select name="personId" required defaultValue="" aria-invalid={bankProblems.includes('person')}>
+                      <option value="">—</option>
+                      {unchecked.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.fullName} · {p.roles.join(', ')}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    The bank’s reference (optional)
+                    <br />
+                    <input name="reference" maxLength={200} autoComplete="off" aria-invalid={bankProblems.includes('reference_long')} />
+                  </label>
+                  <label>
+                    Note (where the evidence is kept)
+                    <br />
+                    <input name="note" required maxLength={500} autoComplete="off" aria-invalid={bankProblems.some((p) => p.startsWith('note'))} />
+                  </label>
+                  <p className="muted">
+                    Record it once the bank says that its check passed. Never enter an identity document or its number, here or in the reference. It counts until the next decision about the institution, whatever the decision is.
+                  </p>
+                </>
+              ) : (
+                <p className="muted">No control person needs a bank’s check now.</p>
+              )}
+              {bankProblems.length ? (
+                <ul role="alert">
+                  {bankProblems.map((p) => (
+                    <li key={p} className="tag red">
+                      {bankCheckProblemWords(p)}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {unchecked.length ? <button type="submit">Record the bank’s check</button> : null}
             </form>
           ) : null}
         </div>

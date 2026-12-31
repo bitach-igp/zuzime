@@ -215,7 +215,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...(['clear', 'excepted'].includes(own('exempt_status') ?? '') ? [] : ['exempt_status_not_shown']),
     ...kyb.checks.filter((c) => screening(c.kind) && c.result === 'hit' && !c.disposition).map((c) => `${c.kind}_hit_undisposed:${c.id}`),
     ...kyb.checks.filter((c) => c.kind === 'sanctions' && c.disposition?.outcome === 'true_match').map((c) => `sanctions_true_match:${c.id}`),
-    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !p.replaced).map((p) => `control_person_not_t2:${p.id}`),
+    ...kyb.people.filter((p) => p.roles.includes('control') && p.kycTier !== 'T2' && !p.identityCheck?.counts && !p.replaced).map((p) => `control_person_not_t2:${p.id}`),
     // Screening is never excepted: a missing or excepted latest check is not a screening.
     ...[undefined, ...kyb.people.filter((p) => !p.replaced).map((p) => p.id)].flatMap((personId) =>
       (['sanctions', 'pep'] as const)
@@ -232,6 +232,13 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
   };
   /** The people added from the form, by its key, as the API answers a retry (T-1796). */
   const addedPeople = new Map<string, string>();
+  /** The bank's identity checks by the form's key (T-2346), and the decisions by theirs: a repeat is answered although the decision ended the checks. */
+  const bankChecks = new Map<string, string>();
+  const decisions = new Map<string, { asked: string; answer: 'decided' | 'awaiting_second_approval' }>();
+  /** A person's decision about the institution ends every bank check recorded before it. */
+  const endBankChecks = () => {
+    for (const p of kyb.people) if (p.identityCheck) p.identityCheck.counts = false;
+  };
   const requireCompliance = (by: AdminActor) => {
     if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance decides KYB');
   };
@@ -639,6 +646,27 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       kyb.people.push({ id, fullName, roles, linked: !!input.partyId, partyId: input.partyId, ...(input.partyId && seed.t2People?.includes(input.partyId) ? { kycTier: 'T2' as const } : {}) });
       log(by, 'institution.kyb.person.add', yeshiva.id, now, id);
     },
+    async recordKybIdentityCheck(institutionId, input, key, by, now) {
+      requireCompliance(by);
+      if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
+      if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+      const note = input.note.trim();
+      const reference = input.reference?.trim() || undefined;
+      if (!note || note.length > 500) throw new AdminDataError('INVALID', 'note must say where the evidence is, in 1 to 500 characters', 'note');
+      if (reference && reference.length > 200) throw new AdminDataError('INVALID', 'reference must be at most 200 characters', 'reference');
+      const person = kyb.people.find((p) => p.id === input.personId);
+      if (!person) throw new AdminDataError('NOT_FOUND', 'No such person in this institution\'s record');
+      const asked = JSON.stringify([person.id, note, reference]);
+      const again = bankChecks.get(key);
+      if (again) {
+        if (again !== asked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key recorded a different identity check');
+        return;
+      }
+      if (!person.roles.includes('control') || person.replaced) throw new AdminDataError('INVALID', 'An identity check is recorded for a control person whose entry was not replaced', 'personId');
+      bankChecks.set(key, asked);
+      person.identityCheck = { reference, note, recordedAt: now.toISOString(), counts: true };
+      log(by, 'institution.kyb.identity_check', yeshiva.id, now, note);
+    },
     async recordKybCheck(institutionId, input, by, now) {
       requireCompliance(by);
       if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
@@ -668,15 +696,24 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     async decideKyb(institutionId, input, by, now) {
       if (institutionId !== yeshiva.id) throw new AdminDataError('NOT_FOUND', 'Institution not found');
       requireCompliance(by);
+      const asked = JSON.stringify([input.status, input.risk, input.reasons]);
+      const again = decisions.get(input.key);
+      if (again) {
+        if (again.asked !== asked) throw new AdminDataError('CONFLICT', 'This Idempotency-Key made a different decision');
+        return again.answer;
+      }
       const approval = input.status === 'approved' || input.status === 'approved_with_limits';
       if (approval && (!input.risk || blocking().length)) throw new AdminDataError('INVALID', 'The KYB record does not support an approval yet');
       if (!approval && !input.reasons.length) throw new AdminDataError('INVALID', 'Say why');
       if (approval && input.risk === 'high') {
         pending = { id: `kyb-apr-${now.getTime()}`, status: 'awaiting_second_approval', outcome: input.status as 'approved' | 'approved_with_limits', risk: 'high', proposer: by.subject, reasons: input.reasons };
         log(by, 'institution.kyb.propose', yeshiva.id, now, input.status);
+        decisions.set(input.key, { asked, answer: 'awaiting_second_approval' });
         return 'awaiting_second_approval';
       }
       kyb.decision = { status: input.status, ...(approval ? { risk: input.risk } : {}), reasons: input.reasons, decidedAt: now.toISOString() };
+      endBankChecks();
+      decisions.set(input.key, { asked, answer: 'decided' });
       log(by, 'institution.kyb.decide', yeshiva.id, now, input.status);
       return 'decided';
     },
@@ -687,6 +724,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
       if (blocking().length) throw new AdminDataError('INVALID', 'The KYB record no longer supports this approval');
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
+      endBankChecks();
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
     },
 
