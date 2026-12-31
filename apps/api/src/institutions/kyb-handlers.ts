@@ -14,7 +14,7 @@ const RESULTS: readonly CheckResult[] = ['clear', 'hit', 'missing', 'excepted'];
 
 const compliance = (req: HttpRequest): Approver => ({ ...staffActor(requireStaff(req, 'compliance')), role: 'compliance' });
 
-export function kybHandlers(kyb: InstitutionKyb, checks: KybChecks): Record<'getAdminInstitutionKyb' | 'addAdminKybPerson' | 'recordAdminKybCheck' | 'runAdminKybChecks' | 'disposeAdminKybCheck' | 'decideAdminKyb' | 'approveAdminKybDecision', Handler> {
+export function kybHandlers(kyb: InstitutionKyb, checks: KybChecks): Record<'getAdminInstitutionKyb' | 'addAdminKybPerson' | 'recordAdminKybIdentityCheck' | 'recordAdminKybCheck' | 'runAdminKybChecks' | 'disposeAdminKybCheck' | 'decideAdminKyb' | 'approveAdminKybDecision', Handler> {
   return {
     getAdminInstitutionKyb: route(async (req) => {
       const p = requireStaff(req);
@@ -27,6 +27,12 @@ export function kybHandlers(kyb: InstitutionKyb, checks: KybChecks): Record<'get
       const by = compliance(req);
       const b = (req.body ?? {}) as { fullName?: unknown; roles?: unknown; partyId?: unknown };
       return created(await kyb.addPerson(req.params['id'] ?? '', { fullName: b.fullName, roles: b.roles, ...(b.partyId !== undefined ? { partyId: b.partyId } : {}) }, requireIdempotencyKey(req), by, req.now));
+    }),
+
+    recordAdminKybIdentityCheck: route(async (req) => {
+      const by = compliance(req);
+      const b = (req.body ?? {}) as { personId?: unknown; reference?: unknown; note?: unknown };
+      return created(await kyb.recordIdentityCheck(req.params['id'] ?? '', { personId: b.personId, reference: b.reference, note: b.note }, requireIdempotencyKey(req), by, req.now));
     }),
 
     recordAdminKybCheck: route(async (req) => {

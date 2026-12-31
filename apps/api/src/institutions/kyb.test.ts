@@ -9,6 +9,7 @@
 // - decisions, checks and dispositions are insert-only, and a replayed key answers the same decision.
 // T-2115 (REQ-INS-011): a person's decision ends an earlier proposal, and a key is bound to the whole request.
 // T-2310 (REQ-INS-011): a later, linked entry of the same person takes the place of an unlinked one; its hits still count.
+// T-2311 (REQ-INS-011): the bank's identity check of a control person, as compliance records it, opens one approval.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
@@ -832,5 +833,138 @@ describe('a later, linked entry takes the place of an unlinked one (T-2310, TST-
       expect(await refusal(kyb.addPerson(inst, { ...DOV, partyId }, key(), CLEO, NOW))).toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'partyId' } });
     }
     expect((await kyb.peopleAndChecks(inst)).people).toEqual([]);
+  });
+});
+
+describe('the identity check the bank made of a control person (T-2311, TST-INS-011)', () => {
+  let keys = 0;
+  const key = () => `t2311-kyb-${++keys}`;
+  const NOTE = 'Bank portal, case file of the institution';
+  const low = { status: 'approved', risk: 'low' };
+  const high = { status: 'approved', risk: 'high' };
+  const bank = (inst: string, personId: string, over: Record<string, unknown> = {}, k = key()) => kyb.recordIdentityCheck(inst, { personId, reference: 'BANK-REF-1', note: NOTE, ...over }, k, CLEO, NOW);
+  const rows = async (inst: string) => (await db.query('select 1 from org.kyb_identity_check i join org.kyb_person p on p.id = i.person_id where p.institution_id = $1', [inst])).rows.length;
+  const trail = async (inst: string) => (await audit.list(inst, 50)).filter((x) => x.action === 'institution.kyb.identity_check');
+  const blocking = async (inst: string) => (await kyb.record(inst)).blocking;
+  /** Two control persons with no Zuz account, everything else clear. */
+  async function unlinked(): Promise<{ inst: string; a: string; b: string }> {
+    const inst = await institution('Bank Checked School');
+    for (const k of ['registry', 'identifier', 'exempt_status', 'sanctions', 'pep'] as const) await check(inst, k, 'clear');
+    const [a, b] = [await kyb.addPerson(inst, { fullName: 'Avi Example', roles: ['control'] }, key(), CLEO, NOW), await kyb.addPerson(inst, { fullName: 'Bina Example', roles: ['control', 'board'] }, key(), CLEO, new Date(NOW.getTime() + 1))];
+    for (const p of [a, b]) for (const k of ['sanctions', 'pep'] as const) await check(inst, k, 'clear', p.id);
+    return { inst, a: a.id, b: b.id };
+  }
+
+  it('an approval is refused until each of two control persons has a check: the bank\'s, or their own approved T2', async () => {
+    const { inst, a, b } = await unlinked();
+    expect(await blocking(inst)).toEqual([`control_person_not_t2:${a}`, `control_person_not_t2:${b}`]);
+    await bank(inst, a);
+    expect((await refusal(kyb.decide(inst, low, key(), CLEO, NOW))).extra['blocking']).toEqual([`control_person_not_t2:${b}`]);
+    await bank(inst, b, { reference: undefined });
+    expect((await kyb.decide(inst, low, key(), CLEO, NOW)).decision).toMatchObject({ status: 'approved' });
+
+    const mixed = await readyAmuta();
+    const third = (await kyb.addPerson(mixed.inst, { fullName: 'Third Example', roles: ['control'] }, key(), CLEO, NOW)).id;
+    for (const k of ['sanctions', 'pep'] as const) await check(mixed.inst, k, 'clear', third);
+    await bank(mixed.inst, third);
+    expect(await blocking(mixed.inst)).toEqual([]);
+  });
+
+  it('the record and its audit entry hold the note and the reference, when there is one, and nothing else about the person', async () => {
+    const { inst, a, b } = await unlinked();
+    const done = await bank(inst, a, { note: `  ${NOTE} ` });
+    expect(done).toEqual({ id: done.id, personId: a, reference: 'BANK-REF-1', note: NOTE, recordedBy: CLEO.partyId, recordedAt: NOW.toISOString(), counts: true });
+    const bare = await bank(inst, b, { reference: '  ' });
+    expect(bare).not.toHaveProperty('reference');
+    expect((await kyb.record(inst)).people.map((p) => p.identityCheck)).toEqual([done, bare]);
+    expect((await trail(inst)).map((x) => [x.actorId, x.reason, x.payload])).toEqual(expect.arrayContaining([
+      [CLEO.partyId, NOTE, { personId: a, checkId: done.id, reference: 'BANK-REF-1' }],
+      [CLEO.partyId, NOTE, { personId: b, checkId: bare.id }],
+    ]));
+    const columns = await db.query<{ c: string }>(`select column_name as c from information_schema.columns where table_schema = 'org' and table_name = 'kyb_identity_check' order by 1`);
+    expect(columns.rows.map((r) => r.c)).toEqual(['after_decision', 'id', 'idempotency_key', 'note', 'person_id', 'recorded_at', 'recorded_by', 'reference', 'seq']);
+  });
+
+  it.each([
+    ['approved', low],
+    ['approved with limits', { status: 'approved_with_limits', risk: 'low' }],
+    ['rejected', { status: 'rejected', reasons: ['Closed'] }],
+    ['needs more information', { status: 'needs_more_info', reasons: ['Protocol missing'] }],
+  ] as const)('counts until a person decides (%s); the next approval needs a new one, and the used one still reads', async (_name, input) => {
+    const { inst, a, b } = await unlinked();
+    for (const p of [a, b]) await bank(inst, p);
+    const k = key();
+    await kyb.decide(inst, input, k, CLEO, NOW);
+    expect((await kyb.record(inst)).people.map((p) => p.identityCheck)).toMatchObject([{ note: NOTE, counts: false }, { note: NOTE, counts: false }]);
+    expect((await refusal(kyb.decide(inst, low, key(), CLEO, NOW))).extra['blocking']).toEqual([`control_person_not_t2:${a}`, `control_person_not_t2:${b}`]);
+    // The key that decided still answers its decision.
+    expect((await kyb.decide(inst, input, k, CLEO, NOW)).decision).toMatchObject({ status: input.status });
+    for (const p of [a, b]) await bank(inst, p);
+    expect((await kyb.decide(inst, low, key(), CLEO, NOW)).decision).toMatchObject({ status: 'approved' });
+  });
+
+  it('a repeat that did not see the first approval answers it, though that approval used the check', async () => {
+    const { inst, a, b } = await unlinked();
+    for (const p of [a, b]) await bank(inst, p);
+    const k = key();
+    await kyb.decide(inst, low, k, CLEO, NOW);
+    const blind: Database = { query: (t, p) => (t.includes('where idempotency_key = $1') ? Promise.resolve({ rows: [], rowCount: 0 }) : db.query(t, p)), transaction: (fn) => db.transaction(fn) };
+    expect((await new InstitutionKyb(blind, new ApprovalService(blind), audit).decide(inst, low, k, CLEO, NOW)).decision).toMatchObject({ status: 'approved' });
+  });
+
+  it('a high-risk approval uses it at the second review, not at the proposal; the lapse of an approval does not use it', async () => {
+    const { inst, a, b } = await unlinked();
+    for (const p of [a, b]) await bank(inst, p);
+    const proposed = (await kyb.decide(inst, high, key(), CLEO, NOW)).approval!;
+    expect(await blocking(inst)).toEqual([]);
+    expect((await kyb.approveDecision(proposed.id, CARL, NOW)).decision).toMatchObject({ status: 'approved' });
+    expect(await blocking(inst)).toHaveLength(2);
+    for (const p of [a, b]) await bank(inst, p);
+    expect(await kyb.refreshOverdue(new Date('2027-12-01T09:00:00Z'))).toContain(inst);
+    expect(await blocking(inst)).toEqual([]);
+  });
+
+  it('is for a control person of this institution whose entry holds its place, with a note, and a refusal writes nothing', async () => {
+    const { inst, a } = await unlinked();
+    const other = await unlinked();
+    const board = (await kyb.addPerson(inst, { fullName: 'Board Only', roles: ['board', 'signatory'] }, key(), CLEO, NOW)).id;
+    await kyb.addPerson(inst, { fullName: 'Avi Example', roles: ['control'], partyId: await member('T1') }, key(), CLEO, new Date(NOW.getTime() + 1000));
+    for (const personId of [other.a, uuidv7(), 'nope', undefined]) await expect(bank(inst, personId as string)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    for (const personId of [board, a]) await expect(bank(inst, personId)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'personId' } });
+    for (const note of [undefined, '  ', 7, 'x'.repeat(501)]) await expect(bank(other.inst, other.a, { note })).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'note' } });
+    for (const reference of [7, 'x'.repeat(201)]) await expect(bank(other.inst, other.a, { reference })).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'reference' } });
+    for (const i of [inst, other.inst]) expect([await rows(i), (await trail(i)).length]).toEqual([0, 0]);
+  });
+
+  it('a check on an entry that a linked one replaced later does not count for the linked one', async () => {
+    const { inst, a, b } = await unlinked();
+    for (const p of [a, b]) await bank(inst, p);
+    const later = (await kyb.addPerson(inst, { fullName: 'Avi Example', roles: ['control'], partyId: await member('T1') }, key(), CLEO, new Date(NOW.getTime() + 1000))).id;
+    expect(await blocking(inst)).toContain(`control_person_not_t2:${later}`);
+  });
+
+  it('a key answers its check once, also after a decision used it, and another request under it is refused', async () => {
+    const { inst, a, b } = await unlinked();
+    const k = key();
+    const first = await bank(inst, a, {}, k);
+    expect(await bank(inst, a, {}, k)).toEqual(first);
+    for (const [person, over] of [[b, {}], [a, { note: 'Elsewhere' }], [a, { reference: undefined }]] as const) await expect(bank(inst, person, over, k)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, key(), CLEO, NOW);
+    expect(await bank(inst, a, {}, k)).toEqual({ ...first, counts: false });
+    expect([await rows(inst), (await trail(inst)).length]).toEqual([1, 1]);
+  });
+
+  it('is written with its audit entry or not at all, and the app role cannot change or delete it', async () => {
+    const { inst, a } = await unlinked();
+    await db.query(`create or replace function public.t2311_fail() returns trigger language plpgsql as $$ begin raise exception 't2311 injected'; end $$`);
+    await db.query('create trigger t2311_fail before insert on audit.entry for each row execute function public.t2311_fail()');
+    try {
+      await expect(bank(inst, a)).rejects.toThrow('t2311 injected');
+    } finally {
+      await db.query('drop trigger t2311_fail on audit.entry');
+    }
+    expect(await rows(inst)).toBe(0);
+    const grants = await db.query<{ p: string }>(`select privilege_type as p from information_schema.role_table_grants where table_schema = 'org' and table_name = 'kyb_identity_check' and grantee = 'club_app' order by 1`);
+    expect(grants.rows.map((r) => r.p)).toEqual(['INSERT', 'SELECT']);
   });
 });

@@ -57,6 +57,7 @@ rows `for share` (`approvals/standing.ts`, T-2124); for a Zuz staff change the s
 |---|---|---|
 | `MemberAccountService.open` | `wallet/member-accounts.ts` | The `org.member` row `for update`; then the user row `for share`. |
 | The per-diem leg claim | `wallet/per-diem-leg.ts` | The advisory lock on the leg key; then the user rows `for share`. |
+| Finance's end of a stuck per-diem load | `wallet/per-diem-topup-end.ts` | (T-2381) The approval: the leg claim's advisory lock of the last attempt's key; the load's `ops.transfer` row; the attempt's row; the load's stuck `ops.case` row; the approval request's row (and its approvers' staff rows); a new attempt row for one that was only marked; the case of a returned payment; the audit chain last. A proposal takes an advisory lock on its Idempotency-Key, then the load's row; a rejection the load's row. None takes a user or balance row, and no bank call is made. |
 | `decide` (ops queue) | `admin/cases.ts` | The `ops.case` row; then what the decision writes with it (for an unconfirmed per-diem open, the `org.member` row `for update nowait`, so a held row refuses the decision); the audit chain last. |
 
 ## Closure

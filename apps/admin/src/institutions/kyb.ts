@@ -3,7 +3,7 @@
 // it is about, before anything is sent; compliance disposes of hits and decides, and a high-risk approval is
 // approved by a second compliance member, never its proposer; support reads the page and has no buttons.
 import { isUuidShape } from '@zuz/domain';
-import type { AdminActor, InstitutionStaffRow, KybCheckInput, KybCheckView, KybDecisionInput, KybPersonInput, KybRole, KybRunInput, KybStatus, KybView, Risk } from '../data/types.ts';
+import type { AdminActor, InstitutionStaffRow, KybCheckInput, KybCheckView, KybDecisionInput, KybIdentityCheckInput, KybPersonInput, KybRole, KybRunInput, KybStatus, KybView, Risk } from '../data/types.ts';
 
 export type Capability = 'deposits' | 'allowances' | 'credit' | 'payouts';
 export const CAPABILITIES: readonly Capability[] = ['deposits', 'allowances', 'credit', 'payouts'];
@@ -81,8 +81,8 @@ export function blockingWords(k: Pick<KybView, 'people' | 'checks'>, code: strin
       return 'Name at least one control person.';
     case 'control_person_not_t2':
       return k.people.find((p) => p.id === ref)?.linked
-        ? `${capital(subjectOf(k, ref))} is a control person linked to a Zuz account whose T2 identity check is not approved.`
-        : `${capital(subjectOf(k, ref))} is a control person not linked to a Zuz account. Add them again with the same name and roles, and their account.`;
+        ? `${capital(subjectOf(k, ref))} is a control person linked to a Zuz account whose T2 identity check is not approved. Record the bank’s identity check of them, or have the T2 of the linked account approved.`
+        : `${capital(subjectOf(k, ref))} is a control person not linked to a Zuz account. Record the bank’s identity check of them, or add them again with the same name and roles and a linked account whose T2 is approved.`;
     case 'pep_requires_high_risk':
       return 'A politically exposed person is a true match, so an approval must be rated high risk.';
     default:
@@ -165,6 +165,45 @@ const PERSON_PROBLEM_WORDS: Record<PersonProblem, string> = {
 };
 export const personProblemWords = (p: PersonProblem): string => PERSON_PROBLEM_WORDS[p];
 export const personProblem = (v: string): PersonProblem | undefined => (Object.hasOwn(PERSON_PROBLEM_WORDS, v) ? (v as PersonProblem) : undefined);
+
+/** The control persons the bank-check form offers (T-2346): the entry was not replaced, and neither an approved T2 nor a check that counts stands for it. */
+export const bankCheckChoices = (k: Pick<KybView, 'people'>): KybView['people'] =>
+  k.people.filter((p) => p.roles.includes('control') && !p.replaced && p.kycTier !== 'T2' && !p.identityCheck?.counts);
+
+/** A person's latest bank check in words: the date, the reference and the note, and whether it counts for the next approval. */
+export function bankCheckWords(p: KybView['people'][number]): string | undefined {
+  const c = p.identityCheck;
+  if (!c) return undefined;
+  const standing = !c.counts ? 'ended by a decision: the next approval needs a new one' : p.replaced ? 'does not count for the entry that replaced this one' : 'counts for the next approval';
+  return [`Bank’s identity check, ${c.recordedAt.slice(0, 10)}`, ...(c.reference ? [`reference ${c.reference}`] : []), c.note, standing].join(' · ');
+}
+
+export type BankCheckProblem = 'person' | 'reference_long' | 'note' | 'note_long';
+
+/**
+ * The bank-check form, checked before the call. Whom it may be recorded for is the API's to say: the same entry sent
+ * again after an unclear answer may name a person who already has the check, and is answered under its key.
+ */
+export function parseBankCheckForm(f: { personId?: string | undefined; reference?: string | undefined; note?: string | undefined }): { ok: true; input: KybIdentityCheckInput } | { ok: false; problems: BankCheckProblem[] } {
+  const problems: BankCheckProblem[] = [];
+  const personId = (f.personId ?? '').trim();
+  const reference = (f.reference ?? '').trim();
+  const note = (f.note ?? '').trim();
+  if (!personId) problems.push('person');
+  if (reference.length > 200) problems.push('reference_long');
+  if (!note) problems.push('note');
+  else if (note.length > 500) problems.push('note_long');
+  return problems.length ? { ok: false, problems } : { ok: true, input: { personId, ...(reference ? { reference } : {}), note } };
+}
+
+const BANK_CHECK_PROBLEM_WORDS: Record<BankCheckProblem, string> = {
+  person: 'Choose the control person the bank checked.',
+  reference_long: 'The bank’s reference is at most 200 characters.',
+  note: 'Say where the evidence is kept.',
+  note_long: 'The note is at most 500 characters.',
+};
+export const bankCheckProblemWords = (p: BankCheckProblem): string => BANK_CHECK_PROBLEM_WORDS[p];
+export const bankCheckProblem = (v: string): BankCheckProblem | undefined => (Object.hasOwn(BANK_CHECK_PROBLEM_WORDS, v) ? (v as BankCheckProblem) : undefined);
 
 /** Compliance records a check by hand and starts the provider checks (T-1797). */
 export const canRecordCheck = (actor: AdminActor): boolean => isCompliance(actor);
@@ -276,6 +315,12 @@ export function kybErrorWords(code: string | undefined): string | undefined {
       return 'The record could not be read, so the check was not sent. Nothing was recorded; try again.';
     case 'CHECK_INVALID':
       return 'The check was not recorded: check the fields.';
+    case 'BANK_CHECK_CONFLICT':
+      return 'This form already recorded a check with other details; reload the page.';
+    case 'BANK_CHECK_PERSON':
+      return 'The check was not recorded: choose a control person whose entry was not replaced.';
+    case 'BANK_CHECK_INVALID':
+      return 'The check was not recorded: check the reference and the note.';
     case 'RUN_OFF':
       return 'The provider checks are off. Record checks by hand.';
     case 'RUN_UNAVAILABLE':

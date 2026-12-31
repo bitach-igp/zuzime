@@ -255,11 +255,21 @@ export interface KybCheckView {
   disposition?: { outcome: 'false_positive' | 'true_match'; note: string; decidedBy: string; decidedAt: string } | undefined;
 }
 
+/** The latest identity check the bank made of a person, as compliance recorded it (T-2346). The texts are staff-entered. */
+export interface KybIdentityCheckView {
+  reference?: string | undefined;
+  /** Where the evidence is; never a document or its number. */
+  note: string;
+  recordedAt: string;
+  /** False once a person decided about the institution after it. */
+  counts: boolean;
+}
+
 /** An institution's KYB record as compliance reviews it (T-0926). */
 export interface KybView {
   decision: { status: KybStatus; risk?: Risk | undefined; reasons: string[]; decidedAt?: string | undefined };
   /** Staff-entered names, shown as text, in the order they were added. `linked`: tied to a Zuz account, `partyId`; `replaced`: the API says a later, linked entry took its place (T-2310). */
-  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined }[];
+  people: { id: string; fullName: string; roles: ('board' | 'control' | 'signatory')[]; linked: boolean; partyId?: string | undefined; replaced?: boolean | undefined; kycTier?: 'T1' | 'T2' | undefined; identityCheck?: KybIdentityCheckView | undefined }[];
   checks: KybCheckView[];
   /** The API's codes for what an approval would be refused for today; the screen puts them in words. */
   blocking: string[];
@@ -275,6 +285,13 @@ export interface KybPersonInput {
   roles: KybRole[];
   /** Their Zuz account, when it is known (T-2310). */
   partyId?: string | undefined;
+}
+
+/** The bank's identity check of a control person, as compliance records it (T-2346). */
+export interface KybIdentityCheckInput {
+  personId: string;
+  reference?: string | undefined;
+  note: string;
 }
 
 /** A check compliance records by hand (T-1797). The evidence reference says where the evidence is kept. */
@@ -582,6 +599,8 @@ export interface AdminData {
   getKyb(institutionId: string, by: AdminActor): Promise<KybView | undefined>;
   /** Compliance adds a person (T-1796); a retry with the same key and body adds no second one. */
   addKybPerson(institutionId: string, input: KybPersonInput, key: string, by: AdminActor, now: Date): Promise<void>;
+  /** Compliance records that the bank's identity check of a control person passed (T-2346); a retry with the same key and body records no second one. */
+  recordKybIdentityCheck(institutionId: string, input: KybIdentityCheckInput, key: string, by: AdminActor, now: Date): Promise<void>;
   /** Compliance records a check by hand (T-1797): a new row each time. */
   recordKybCheck(institutionId: string, input: KybCheckInput, by: AdminActor, now: Date): Promise<void>;
   /** Compliance starts the provider checks (T-1797); throws `KybChecksOffError` while they are off. */
@@ -1276,6 +1295,77 @@ export interface AdminData {
   proposePayoutEnd(input: PayoutEndProposalInput, by: AdminActor, now: Date): Promise<PayoutEndRow>;
   approvePayoutEnd(input: PayoutEndDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
   rejectPayoutEnd(input: PayoutEndDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+}
+
+/** A per-diem load that waits for finance, and the two-person end of it (T-2381, T-2382, T-2392). */
+export type TopUpEndOutcome = 'topup_paid' | 'paid_by_hand' | 'payer_repaid';
+export type LoadState = 'created' | 'submitted' | 'pending' | 'pending_hold' | 'settled' | 'failed' | 'reversed' | 'cancelled';
+/** A proposal that waits for its second finance member. `attempt` is the number of the attempt it was made on. */
+export interface TopUpEndProposal {
+  id: string;
+  outcome: TopUpEndOutcome;
+  reference?: string | undefined;
+  paidOn?: string | undefined;
+  attempt?: number | undefined;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+}
+export interface TopUpEndLoad {
+  id: string;
+  /** The market whose API holds the load: what a write names. */
+  market: Market;
+  amount: Money;
+  createdAt: string;
+  /** What the top-up was to send. */
+  topUp?: Money | undefined;
+  /** The last attempt. `state` is absent when it has no transfer; `memo` is what the bank is asked by. */
+  attempt?: { number: number; state?: LoadState | undefined; memo: string } | undefined;
+  returned: boolean;
+  /** Text of the payment provider: shown as plain text. */
+  returnCode?: string | undefined;
+  onlyBankCanEnd: boolean;
+  endableFrom?: string | undefined;
+  proposal?: TopUpEndProposal | undefined;
+}
+/** One market's loads, oldest first; `unread` when its API did not answer, which says nothing about what it holds. */
+export interface TopUpEndMarket {
+  market: Market;
+  items: TopUpEndLoad[];
+  nextCursor?: string | undefined;
+  unread?: boolean | undefined;
+}
+export interface TopUpEndDecisionInput {
+  loadId: string;
+  market: Market;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+/** `payer_repaid` may leave the reference and the day out for a load whose payment came back. */
+export type TopUpEndProposalInput = TopUpEndDecisionInput & ({ outcome: 'topup_paid' | 'paid_by_hand'; reference: string; paidOn: string } | { outcome: 'payer_repaid'; reference?: string; paidOn?: string });
+export interface TopUpEndRow {
+  id: string;
+  status: LedgerCorrectionStatus;
+  outcome: TopUpEndOutcome;
+  loadState: LoadState;
+}
+/** A decision write with no clear answer: it may or may not have been recorded, and the load may or may not have ended. */
+export class TopUpEndOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Reads are for admin, finance and ops; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`; CONFLICT
+ * the API's `reason`, `decided` or `rate`; INVALID `reference_account`, `reference_shape`, `paid_on_range`, `paid_on_format`, `repayment`,
+ * `reason_account` or `reason_length`.
+ */
+export interface AdminData {
+  /** Every configured market's first page, or with `market` that one, from `cursor` on. */
+  listTopUpEnds(query: { market?: Market | undefined; cursor?: string | undefined }, by: AdminActor): Promise<{ markets: TopUpEndMarket[] }>;
+  proposeTopUpEnd(input: TopUpEndProposalInput, by: AdminActor, now: Date): Promise<TopUpEndRow>;
+  approveTopUpEnd(input: TopUpEndDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<TopUpEndRow>;
+  rejectTopUpEnd(input: TopUpEndDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<TopUpEndRow>;
 }
 
 /**

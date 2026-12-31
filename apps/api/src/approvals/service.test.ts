@@ -13,7 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
-import { ApprovalService, approversRequired, type ApprovalKind, type Approver } from './service.ts';
+import { ApprovalService, approversRequired, SECOND_APPROVER_THRESHOLD_MINOR, type ApprovalKind, type Approver } from './service.ts';
 import { roleStanding } from './standing.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
 
@@ -40,6 +40,12 @@ describe('approversRequired', () => {
     expect(approversRequired('allowance_run', money(500_000n, 'ILS'))).toBe(1);
     expect(approversRequired('allowance_run', money(500_001n, 'ILS'))).toBe(2);
     expect(approversRequired('payout', money(300_000n, 'ILS'))).toBe(1);
+  });
+
+  // T-2331: the values are written out here, so a change of one is a change of this test.
+  it.each([['ILS', 500_000n], ['USD', 125_000n]] as const)('%s has one named value: just below and at it one approver, just above it two', (currency, value) => {
+    expect(SECOND_APPROVER_THRESHOLD_MINOR[currency]).toBe(value);
+    for (const kind of ['allowance_run', 'payout'] as const) expect([value - 1n, value, value + 1n].map((minor) => approversRequired(kind, money(minor, currency))), kind).toEqual([1, 1, 2]);
   });
 });
 
@@ -392,6 +398,19 @@ describe('a held payout is ended by two finance members (T-2163, TST-ADM-002)', 
   });
 });
 
+describe('a stuck per-diem load is ended by two finance members (T-2381, TST-ADM-005)', () => {
+  it('the new kind needs two finance members: the proposal is the first, and a different finance member gives the second', async () => {
+    expect(approversRequired('topup_end')).toBe(2);
+    const r = await approvals.request({ kind: 'topup_end', subject: 'topup-end:t2381', scope: 'platform', requestedBy: finance1, payload: {} }, now);
+    expect(r).toMatchObject({ required: 2, approvals: 1, status: 'awaiting_second_approval' });
+    const decide = (by: { partyId: string; role: string }, decision: 'approve' | 'reject') => approvals.decide(r.id, by, decision, now, { expectedKind: 'topup_end' });
+    for (const by of [staff, admin1, finance1, { partyId: finance2.partyId, role: 'ops' }, { partyId: finance2.partyId, role: 'org_admin' }]) {
+      for (const decision of ['approve', 'reject'] as const) await expect(decide(by, decision)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(await decide(finance2, 'approve')).toMatchObject({ approvals: 2, status: 'approved' });
+  });
+});
+
 describe('a risk level change takes two compliance people, neither of them the member (T-1911, TST-ADM-007)', () => {
   const member = uuidv7();
   const c1 = { partyId: uuidv7(), role: 'compliance' };
@@ -490,6 +509,7 @@ describe('an approval counts only while its approver holds the role it was given
     addon_resolution: zuzShape('finance', { opensApproved: true }),
     closure_refund: zuzShape('finance', { opensApproved: true }),
     payout_end: zuzShape('finance', { opensApproved: true }),
+    topup_end: zuzShape('finance', { opensApproved: true }),
   };
   const shapes: [string, ApprovalKind, Shape][] = [
     ...(Object.entries(BY_KIND) as [ApprovalKind, Shape][]).map(([kind, s]): [string, ApprovalKind, Shape] => [kind, kind, s]),

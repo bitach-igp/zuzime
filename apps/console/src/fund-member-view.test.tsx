@@ -2,6 +2,7 @@
 // TST-INS-029 (T-2307): "Send money to this account" on the member page, and its server actions. The passkey is a stub; the actions run
 // against a stub of `fetch`, so the calls, their keys and their roles are the ones the API would get.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: vi.fn() }));
@@ -33,7 +34,7 @@ page.landing = () =>
 const stepUp = vi.mocked(passkeyStepUp);
 interface Call { op: string; key: string | null; stepUp: string | null; body: unknown }
 let calls: Call[];
-/** What the API answers next, by operation; a number is an error of that status, `lost` no answer. */
+/** What the API answers next, by operation; a number is an error of that status, `lost` no answer, `changed` a run whose numbers changed. */
 let replies: Record<string, (unknown | number | 'lost')[]>;
 const usd = (minor: string) => ({ minor, currency: 'USD' });
 const SCHEDULE = { id: 's1', name: 'n', amount: usd('5000'), cadence: 'once', cohort: { kind: 'listed', memberCount: 1 }, rail: 'per_diem', nextDate: '2026-12-30' };
@@ -62,6 +63,10 @@ beforeEach(() => {
     const h = new Headers(init?.headers);
     const op = `${init?.method} ${String(url).replace('http://api.example/v1', '')}`;
     calls.push({ op, key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (replies[op]?.[0] === 'changed') {
+      replies[op].shift();
+      return new Response(JSON.stringify({ type: 'about:blank', title: 't', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'run_changed', current: { memberCount: 0, total: usd('0') } }), { status: 409 });
+    }
     const next = replies[op]?.length ? replies[op].shift() : (ANSWERS[op] ?? (op.endsWith('/me/capabilities') ? { features: page.features } : { member: page.member, allowances: [], fees: [] }));
     if (next === 'lost') throw new TypeError('fetch failed');
     const status = typeof next === 'number' ? next : 200;
@@ -71,6 +76,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -80,7 +86,7 @@ const button = () => screen.getByTestId('fund-send') as HTMLButtonElement;
 const line = () => screen.queryByTestId('fund-line');
 const type = (value: string) => act(async () => void fireEvent.change(field(), { target: { value } }));
 const press = () => act(async () => void fireEvent.click(button()));
-const show = (locale: Locale = 'en') => render(<FundMember locale={locale} memberId="m1" memberName="Noa" />);
+const show = (locale: Locale = 'en') => render(<FundMember locale={locale} institutionId="i1" memberId="m1" memberName="Noa" />);
 const open = async () => render(await StudentPage({ params: Promise.resolve({ memberId: 'm1' }) }));
 
 describe('where the card shows (T-2307)', () => {
@@ -119,7 +125,7 @@ describe('a payment from the card (T-2307)', () => {
     expect(stepUp).toHaveBeenCalledTimes(1);
     expect(calls).toEqual([
       { op: MAKE, key: 'key-0001', stepUp: 'su-token', body: { name: 'Payment to Noa', amount: usd('5000'), cadence: 'once', cohort: { kind: 'listed', memberIds: ['m1'] } } },
-      { op: PAY, key: 'key-0002', stepUp: 'su-token', body: { scheduleId: 's1', date: '2026-12-30', dryRun: false } },
+      { op: PAY, key: 'key-0002', stepUp: 'su-token', body: { scheduleId: 's1', date: '2026-12-30', dryRun: false, expected: { memberCount: 1, total: usd('5000') } } },
     ]);
     expect(line()?.textContent).toBe(t('fundMember.paid', 'en', { amount: '$50.00' }));
     expect(line()?.getAttribute('role')).toBe('status');
@@ -189,6 +195,16 @@ describe('a payment from the card (T-2307)', () => {
     await said({ ...RUN, status: 'awaiting_second_approval' }, 'fundMember.waiting', true);
   });
 
+  it.each(['en', 'he'] as const)('a beneficiary the run would not pay now: it says nothing was paid, the amount stays open, and nothing is sent again (%s, T-2332)', async (locale) => {
+    replies[PAY] = ['changed'];
+    show(locale);
+    await type('50');
+    await press();
+    expect(line()?.textContent).toBe(COPY[locale]['fundMember.notPayable']);
+    expect(field().disabled).toBe(false);
+    expect(calls.map((c) => c.op)).toEqual([MAKE, PAY]);
+  });
+
   it('a cancelled passkey keeps the amount and sends nothing; an amount over the limit says so', async () => {
     show();
     stepUp.mockResolvedValueOnce(false);
@@ -203,9 +219,93 @@ describe('a payment from the card (T-2307)', () => {
   });
 });
 
+describe('a payment outlives the page (T-2384)', () => {
+  const again = () => {
+    cleanup();
+    show();
+  };
+
+  it('no answer to the run: the card mounted again has the same payment, closed, and there is one schedule and one run key in all', async () => {
+    replies[PAY] = ['lost'];
+    show();
+    await type('50');
+    await press();
+    await act(async () => again());
+    await type('50');
+    await press();
+    expect(calls.filter((c) => c.op === MAKE).map((c) => c.key)).toEqual(['key-0001']);
+    expect(calls.filter((c) => c.op === PAY).map((c) => c.key)).toEqual(['key-0002', 'key-0002']);
+    expect(line()?.textContent).toBe(t('fundMember.paid', 'en', { amount: '$50.00' }));
+  });
+
+  it('the card opens with the amount closed, the button to check, and the way to the run history', async () => {
+    replies[PAY] = ['lost'];
+    show();
+    await type('50');
+    await press();
+    await act(async () => again());
+    expect(field().value).toBe('50.00');
+    expect(field().disabled).toBe(true);
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toBe(COPY.en['fundMember.check']);
+    expect(line()?.textContent).toBe(COPY.en['fundMember.unknown']);
+    expect(screen.getByTestId('fund-allowances').getAttribute('href')).toBe('/allowances');
+  });
+
+  it('no answer to the schedule: mounted again it is the same request, under one schedule key and one run key', async () => {
+    replies[MAKE] = [503];
+    show();
+    await type('50');
+    await press();
+    await act(async () => again());
+    await type('50');
+    await press();
+    expect(calls.map((c) => [c.op, c.key])).toEqual([[MAKE, 'key-0001'], [MAKE, 'key-0001'], [PAY, 'key-0002']]);
+    expect(calls[1]!.body).toEqual(calls[0]!.body);
+  });
+
+  it('the request is built again in the language of the payment, whatever the page is read in', async () => {
+    replies[MAKE] = [503];
+    show('he');
+    await type('50');
+    await press();
+    await act(async () => again());
+    await press();
+    expect(calls[1]!.body).toEqual(calls[0]!.body);
+    expect((calls[1]!.body as ScheduleRequest).name).toBe(t('fundMember.schedule', 'he', { name: 'Noa' }));
+  });
+
+  it('the amount and the button are off before the record is read', () => {
+    const host = document.createElement('div');
+    host.innerHTML = renderToString(<FundMember locale="en" institutionId="i1" memberId="m1" memberName="Noa" />);
+    expect(host.querySelector('input')!.disabled).toBe(true);
+    expect(host.querySelector('button')!.disabled).toBe(true);
+  });
+
+  it.each(['en', 'he'] as const)('a record that cannot be read closes the card and sends the person to the run history (%s)', async (locale) => {
+    localStorage.setItem('zuz.fund-member:i1:m1', '{');
+    await act(async () => void show(locale));
+    expect(line()?.textContent).toBe(COPY[locale]['fundMember.unreadable']);
+    expect(line()?.getAttribute('role')).toBe('alert');
+    expect(field().disabled).toBe(true);
+    expect(button().disabled).toBe(true);
+    expect(screen.getByTestId('fund-allowances').getAttribute('href')).toBe('/allowances');
+    expect(localStorage.getItem('zuz.fund-member:i1:m1')).toBe('{');
+  });
+
+  it('the member page keeps the payment under its institution and member', async () => {
+    replies[PAY] = ['lost'];
+    await act(async () => void (await open()));
+    await type('50');
+    await press();
+    expect(Object.keys(localStorage)).toEqual(['zuz.fund-member:i1:m1']);
+  });
+});
+
 describe('the server actions (T-2307)', () => {
   const body: ScheduleRequest = { name: 'n', amount: { minor: '5000', currency: 'USD' }, cadence: 'once', cohort: { kind: 'listed', memberIds: ['m1'] } };
-  const all = () => [createFundSchedule(body, 'key-0001'), runFundSchedule('s1', '2026-12-30', 'key-0002'), readFundRun('s1')];
+  const EXPECTED = { memberCount: 1, total: { minor: '5000', currency: 'USD' as const } };
+  const all = () => [createFundSchedule(body, 'key-0001'), runFundSchedule('s1', '2026-12-30', 'key-0002', EXPECTED), readFundRun('s1')];
 
   it.each(['admin', 'staff'])('%s is refused with no request', async (role) => {
     page.role = role;
