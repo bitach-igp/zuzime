@@ -35,8 +35,15 @@ let F1 = '';
 let F2 = '';
 const [OF, ST] = [uuidv7(NOW), uuidv7(NOW)];
 
-const runAs = (a: App, token: string, institution: string, body: unknown, key = `run-${uuidv7()}`, stepUp = stepUps.get(token) ?? '') =>
-  dispatch(a, { method: 'POST', url: `/v1/institutions/${institution}/allowance-runs`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': key, 'x-step-up': stepUp }, rawBody: JSON.stringify(body), now: NOW });
+/** The body with the count and total of a run that pays every member the schedule lists (T-2332); a preview, and a body that names its own, stay as they are. */
+async function asPlanned(body: unknown): Promise<string> {
+  const b = body as { scheduleId: string; dryRun?: boolean };
+  if (b.dryRun !== false || 'expected' in b) return JSON.stringify(b);
+  const s = (await db.query<{ amount_minor: string; currency: string; member_filter: string[] }>('select amount_minor::text, currency, member_filter from org.allowance_schedule where id = $1', [b.scheduleId])).rows[0]!;
+  return JSON.stringify({ ...b, expected: { memberCount: s.member_filter.length, total: { minor: (BigInt(s.amount_minor) * BigInt(s.member_filter.length)).toString(), currency: s.currency } } });
+}
+const runAs = async (a: App, token: string, institution: string, body: unknown, key = `run-${uuidv7()}`, stepUp = stepUps.get(token) ?? '') =>
+  dispatch(a, { method: 'POST', url: `/v1/institutions/${institution}/allowance-runs`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': key, 'x-step-up': stepUp }, rawBody: await asPlanned(body), now: NOW });
 
 /** A member signed up with OTP and a passkey, so their finance token can step up. */
 async function signUp(a: App, phone: string): Promise<{ partyId: string; device: SimPasskeyDevice }> {
@@ -179,6 +186,21 @@ describe('POST /institutions/{id}/allowance-runs (TST-INS-003, T-0607)', () => {
       for (const field of ['needsSecondApproval', 'secondApprovalAbove']) expect(done).not.toHaveProperty(field);
       expect(await transfers()).toBe(1);
     }
+  });
+
+  it('the step-up, role, flag, schedule and once answers come before the comparison of the numbers (T-2332)', async () => {
+    const s = await schedule(20_000n, 1);
+    const body = { scheduleId: s.id, date: '2026-11-27', dryRun: false, expected: { memberCount: 9, total: { minor: '9', currency: 'USD' } } };
+    expect((await runAs(app, tokens.finance1, INST, body, undefined, '')).body).toMatchObject({ code: 'STEP_UP_REQUIRED' });
+    expect((await runAs(app, tokens.orgStaff, INST, body)).body).toMatchObject({ code: 'FORBIDDEN' });
+    expect((await runAs(off, tokens.finance1, INST, body)).body).toMatchObject({ code: 'FEATURE_OFF' });
+    expect((await runAs(app, tokens.otherFinance, OTHER, body)).body).toMatchObject({ code: 'NOT_FOUND' });
+    expect(await runAs(app, tokens.finance1, INST, body)).toMatchObject({ status: 409, body: { reason: 'run_changed', current: { memberCount: 1, total: { minor: '20000', currency: 'ILS' } } } });
+    await db.query(`update org.allowance_schedule set cadence = 'once' where id = $1`, [s.id]);
+    expect((await runAs(app, tokens.finance1, INST, { scheduleId: s.id, date: '2026-11-26', dryRun: false })).body).toMatchObject({ status: 'completed' });
+    expect(await runAs(app, tokens.finance1, INST, body)).toMatchObject({ status: 409, body: { reason: 'schedule_already_ran' } });
+    await db.query('update org.allowance_schedule set active = false where id = $1', [s.id]);
+    expect(await runAs(app, tokens.finance1, INST, body)).toMatchObject({ status: 422, body: { detail: 'Schedule is not active' } });
   });
 
   it('answers FEATURE_OFF while institutions.money is off', async () => {
@@ -375,8 +397,8 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
   let pdFinanceParty = '';
   let pdFlags: StaticFlags;
 
-  const runPd = (institution: string, body: unknown, stepUp = pdStepUp) =>
-    dispatch(pd, { method: 'POST', url: `/v1/institutions/${institution}/allowance-runs`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `run-${uuidv7()}`, 'x-step-up': stepUp }, rawBody: JSON.stringify(body), now: NOW });
+  const runPd = async (institution: string, body: unknown, stepUp = pdStepUp) =>
+    dispatch(pd, { method: 'POST', url: `/v1/institutions/${institution}/allowance-runs`, headers: { authorization: `Bearer ${pdFinance}`, 'idempotency-key': `run-${uuidv7()}`, 'x-step-up': stepUp }, rawBody: await asPlanned(body), now: NOW });
   const listPd = async (institution: string) => ((await read(pd, pdFinance, `/institutions/${institution}/allowance-runs`)).body as { items: (RunItem & { pending: number })[] }).items;
 
   /** An institution whose finance staff is the PD finance member; `own` banks in its own master (a per-diem home), otherwise the ledger rail. */
@@ -496,14 +518,14 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
       const dry = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: true })).body as { memberCount: number; total: { minor: string }; rows: { memberName: string }[] };
       expect(dry.rows.map((x) => x.memberName).sort()).toEqual(['Pupil 0', 'Pupil 1', 'Pupil 2']);
       expect(BigInt(dry.total.minor)).toBe(7_500n);
-      const ran = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: false })).body as { memberCount: number; failures: number };
+      const ran = (await runPd(inst.id, { scheduleId: id, date: PD_DATE, dryRun: false, expected: { memberCount: dry.memberCount, total: dry.total } })).body as { memberCount: number; failures: number };
       expect(ran.failures).toBe(1);
       const counts = [dry.memberCount, ran.memberCount, schedules.find((x) => x.id === id)!.cohort.memberCount, upcoming.find((x) => x.scheduleId === id)!.memberCount];
       expect(counts).toEqual([3, 3, 3, 3]);
     }
     // A member who becomes payable now is not added to a date that ran.
     await db.query(`update org.member set status = 'active' where institution_id = $1 and member_name = 'Pupil 3'`, [inst.id]);
-    expect((await runPd(inst.id, { scheduleId: all, date: PD_DATE, dryRun: false })).body).toMatchObject({ memberCount: 3 });
+    expect((await runPd(inst.id, { scheduleId: all, date: PD_DATE, dryRun: false, expected: { memberCount: 3, total: { minor: '7500', currency: 'USD' } } })).body).toMatchObject({ memberCount: 3 });
     expect((await db.query('select 1 from org.allowance_payment where workflow_id = $1', [workflowId(all, PD_DATE)])).rowCount).toBe(3);
   });
 
@@ -541,6 +563,10 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     const inst = await institution(false);
     const s = await pdSchedule(inst, 'ILS', [false]);
     expect(await runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: true })).toMatchObject({ status: 422, body: { code: 'INSUFFICIENT_FUNDS' } });
+    // A run with other numbers says so before the balance is looked at (T-2332).
+    const ask = (memberCount: number) => runPd(inst.id, { scheduleId: s.id, date: PD_DATE, dryRun: false, expected: { memberCount, total: { minor: '2500', currency: 'ILS' } } });
+    expect(await ask(2)).toMatchObject({ status: 409, body: { reason: 'run_changed' } });
+    expect(await ask(1)).toMatchObject({ status: 422, body: { code: 'INSUFFICIENT_FUNDS' } });
   });
 
   it('on the ledger rail a funded institution answers rail: ledger, with no hasPerDiem on its rows and no pending on the run', async () => {
@@ -553,6 +579,169 @@ describe('allowance runs on the per-diem rail (T-1288, TST-INS-003, REQ-INS-029)
     expect(done.body).toMatchObject({ status: 'completed', failures: 0 });
     expect(done.body).not.toHaveProperty('pending');
     expect((await read(app, tokens.finance1, `/institutions/${INST}/allowance-runs`)).body).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ workflowId: workflowId(s.id, '2026-11-25'), pending: 0 })]) });
+  });
+
+  // T-2332: a run names the count and total its preview showed, and pays that list or nobody.
+  describe.each(['ledger', 'per_diem'] as const)('a run pays what its preview showed, on the %s rail (T-2332, TST-INS-003, TST-INS-029)', (rail) => {
+    const own = rail === 'per_diem';
+    const currency = own ? ('USD' as const) : ('ILS' as const);
+    const each = own ? 2_500n : 20_000n;
+    let inst = { id: '', home: '' };
+    let sent: { mock: { calls: unknown[][] }; mockRestore(): void };
+    let second = { token: '', stepUp: '' };
+    beforeAll(async () => {
+      if (!own) {
+        inst = { id: INST, home: '' };
+        second = { token: tokens.finance2, stepUp: stepUps.get(tokens.finance2)! };
+        sent = vi.spyOn(app.services.ledger, 'postNoOverdraft');
+        return;
+      }
+      inst = await institution(true);
+      sim.fundHome(inst.home, money(1_000_000n, 'USD'));
+      const two = await signUp(pd, '+972501230093');
+      await pd.services.identity.setUserRoles(two.partyId, ['member', 'org_finance']);
+      await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [two.partyId, inst.id]);
+      const token = (await pd.services.tokens.issue({ partyId: two.partyId, deviceId: 'web', roles: ['org_finance'] })).accessToken;
+      const principal = await pd.services.tokens.verifyAccess(token);
+      second = { token, stepUp: (await pd.services.stepUp.complete(principal, await two.device.authenticate((await pd.services.stepUp.start(principal)).options))).stepUpToken };
+      sent = vi.spyOn(sim, 'move');
+    });
+    afterAll(() => sent.mockRestore());
+
+    const make = async (count: number): Promise<{ id: string; members: string[] }> => {
+      if (!own) return schedule(each, count);
+      const s = await pdSchedule(inst, 'USD', Array.from({ length: count }, () => true));
+      return { id: s.id, members: s.parties };
+    };
+    const setStatus = (party: string, status: 'active' | 'removed') => db.query('update org.member set status = $2 where member_party_id = $1', [party, status]);
+    const numbers = (memberCount: number, minor = each * BigInt(memberCount), cur: string = currency) => ({ memberCount, total: { minor: `${minor}`, currency: cur } });
+    const post = (id: string, more: Record<string, unknown>, by: 'first' | 'second' = 'first') => {
+      const body = { scheduleId: id, date: PD_DATE, dryRun: false, ...more };
+      if (by === 'second') return runAs(own ? pd : app, second.token, inst.id, body, undefined, second.stepUp);
+      return own ? runPd(inst.id, body) : runAs(app, tokens.finance1, INST, body);
+    };
+    const showed = async (id: string) => {
+      const r = (await post(id, { dryRun: true })).body as { memberCount: number; total: { minor: string; currency: string } };
+      return { memberCount: r.memberCount, total: r.total };
+    };
+    const changed = (current: ReturnType<typeof numbers>) => ({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'run_changed', current } });
+    /** What the run left: its row, its approvals, its start, its payments and transfers, and the calls that move money. */
+    const left = async (id: string) => {
+      const wf = workflowId(id, PD_DATE);
+      return {
+        status: (await db.query<{ status: string }>('select status from org.allowance_run where workflow_id = $1', [wf])).rows[0]?.status,
+        requests: (await db.query(`select 1 from ops.approval_request where subject = $1`, [wf])).rowCount,
+        decisions: (await db.query(`select 1 from ops.approval_decision d join ops.approval_request a on a.id = d.request_id where a.subject = $1`, [wf])).rowCount,
+        starts: (await db.query('select 1 from ops.workflow_marker where subject_id = $1', [id])).rowCount,
+        payments: (await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount,
+        transfers: (await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount,
+        sent: sent.mock.calls.length,
+      };
+    };
+    const nothing = (sentBefore: number) => ({ status: 'preview', requests: 0, decisions: 0, starts: 0, payments: 0, transfers: 0, sent: sentBefore });
+    /** Runs `then` right after the request's own preview is written: between its first reading of the list and the one it pays. */
+    const afterFirstReading = (then: () => Promise<unknown>) => {
+      const real = db.query.bind(db) as (sql: string, params?: unknown[]) => Promise<unknown>;
+      let once = true;
+      const spy = vi.spyOn(db, 'query').mockImplementation((async (sql: string, params?: unknown[]) => {
+        const r = await real(sql, params);
+        if (once && sql.includes('insert into org.allowance_run')) {
+          once = false;
+          await then();
+        }
+        return r;
+      }) as unknown as typeof db.query);
+      return { spent: () => !once, restore: () => spy.mockRestore() };
+    };
+
+    it('a run with no count and total, or with one that is not a count or an amount, answers 422 and writes nothing; a preview needs none', async () => {
+      const s = await make(1);
+      const before = sent.mock.calls.length;
+      const good = numbers(1);
+      const bad: unknown[] = [undefined, null, {}, { memberCount: 1 }, { total: good.total }, { ...good, memberCount: '1' }, { ...good, memberCount: 1.5 }, { ...good, memberCount: -1 }];
+      for (const minor of [Number(each), '-1', '1.5', '', undefined]) bad.push({ ...good, total: { ...good.total, minor } });
+      for (const cur of ['EUR', '', undefined]) bad.push({ ...good, total: { ...good.total, currency: cur } });
+      for (const expected of bad) expect(await post(s.id, { expected }), JSON.stringify(expected)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+      expect(await left(s.id)).toEqual({ ...nothing(before), status: undefined });
+      expect(await showed(s.id)).toEqual(good);
+    });
+
+    it('a member added after the preview: 409 with the current numbers, nothing asked for and nobody paid; run with those numbers it pays them', async () => {
+      const s = await make(3);
+      await setStatus(s.members[2]!, 'removed');
+      const expected = await showed(s.id);
+      expect(expected).toEqual(numbers(2));
+      await setStatus(s.members[2]!, 'active');
+      const before = sent.mock.calls.length;
+      const refused = await post(s.id, { expected });
+      expect(refused).toMatchObject(changed(numbers(3)));
+      expect(await left(s.id)).toEqual(nothing(before));
+      const done = (await post(s.id, { expected: (refused.body as { current: unknown }).current })).body;
+      expect(done).toMatchObject({ status: 'completed', failures: 0, ...numbers(3) });
+      expect(await left(s.id)).toMatchObject({ payments: 3, sent: before + 3 });
+    });
+
+    it('a member removed after the preview: 409 with the current numbers and nobody paid', async () => {
+      const s = await make(3);
+      const expected = await showed(s.id);
+      await setStatus(s.members[0]!, 'removed');
+      const before = sent.mock.calls.length;
+      expect(await post(s.id, { expected })).toMatchObject(changed(numbers(2)));
+      expect(await left(s.id)).toEqual(nothing(before));
+    });
+
+    it('each number is compared by itself: another amount, count or currency is 409 and nobody is paid', async () => {
+      const s = await make(2);
+      const before = sent.mock.calls.length;
+      const total = each * 2n;
+      for (const expected of [numbers(2, total + 1n), numbers(2, total - 1n), numbers(2, 9_007_199_254_740_993n), numbers(1, total), numbers(3, total), numbers(2, total, own ? 'ILS' : 'USD')]) {
+        expect(await post(s.id, { expected }), JSON.stringify(expected)).toMatchObject(changed(numbers(2)));
+      }
+      expect(await left(s.id)).toEqual(nothing(before));
+    });
+
+    it('a list that changes while the request is under way: 409 whether the numbers are those of its first reading or of its second, and nobody is paid', async () => {
+      for (const [says, now] of [[1, 2], [2, 1]] as const) {
+        const s = await make(2);
+        await setStatus(s.members[1]!, 'removed');
+        const before = sent.mock.calls.length;
+        const hook = afterFirstReading(() => setStatus(s.members[1]!, 'active'));
+        const r = await post(s.id, { expected: numbers(says) });
+        hook.restore();
+        expect(hook.spent()).toBe(true);
+        expect(r).toMatchObject(changed(numbers(now)));
+        expect(await left(s.id)).toEqual(nothing(before));
+      }
+    });
+
+    it('a second approver whose waiting run has other numbers now gives no approval and nobody is paid; with the same numbers they do', async () => {
+      const s = await make(2);
+      await db.query('update org.allowance_schedule set amount_minor = 400000 where id = $1', [s.id]);
+      const asked = numbers(2, 800_000n);
+      if (!own) await app.services.ledger.post({ idempotencyKey: 'fund-t2332:settle', kind: 'deposit', effectiveAt: NOW, postings: [{ accountId: await app.services.accounts.systemAccount('partner_settlement', 'ILS'), currency, amountMinor: 5_000_000n }, { accountId: await app.services.accounts.institutionAccount(INST, 'ILS'), currency, amountMinor: -5_000_000n }], metadata: { institutionId: INST } });
+      expect((await post(s.id, { expected: asked })).body).toMatchObject({ status: 'awaiting_second_approval', ...asked });
+      const waiting = await left(s.id);
+      expect(waiting).toMatchObject({ status: 'awaiting_second_approval', requests: 1, decisions: 1, payments: 0 });
+      await setStatus(s.members[1]!, 'removed');
+      expect(await post(s.id, { expected: asked }, 'second')).toMatchObject(changed(numbers(1, 400_000n)));
+      expect(await left(s.id)).toEqual(waiting);
+      await setStatus(s.members[1]!, 'active');
+      expect((await post(s.id, { expected: asked }, 'second')).body).toMatchObject({ status: 'completed', ...asked });
+      expect(await left(s.id)).toMatchObject({ decisions: 2, payments: 2, sent: waiting.sent + 2 });
+    });
+
+    it('a repeat of a paid run is compared as a whole: the same numbers pay nobody twice, and others are 409', async () => {
+      const s = await make(2);
+      expect((await post(s.id, { expected: numbers(2) })).body).toMatchObject({ status: 'completed', ...numbers(2) });
+      const paid = await left(s.id);
+      const paidOut = async () => (await db.query<{ n: number; total: string }>(`select count(*)::int as n, sum(amount_minor)::text as total from ops.transfer where state = 'settled' and idempotency_key like $1`, [`${workflowId(s.id, PD_DATE)}:%`])).rows[0];
+      const once = { n: 2, total: `${each * 2n}` };
+      expect(await paidOut()).toEqual(once);
+      for (const expected of [numbers(0), numbers(1), numbers(3)]) expect(await post(s.id, { expected })).toMatchObject(changed(numbers(2)));
+      expect(await left(s.id)).toEqual(paid);
+      expect((await post(s.id, { expected: numbers(2) })).body).toMatchObject({ status: 'completed', ...numbers(2) });
+      expect(await paidOut()).toEqual(once);
+    });
   });
 
   // T-2305: `institutions.perDiemFunding` opens the five allowance operations for an institution on the per-diem rail, and nothing else.
@@ -716,8 +905,8 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T
     const su = await s.stepUp.start(principal);
     stepUps.set(held, (await s.stepUp.complete(principal, await who.device.authenticate(su.options))).stepUpToken);
   });
-  const heldRun = (body: unknown, now: Date) =>
-    dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-runs`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'run-held-1', 'x-step-up': stepUps.get(held)! }, rawBody: JSON.stringify(body), now });
+  const heldRun = async (body: unknown, now: Date) =>
+    dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-runs`, headers: { authorization: `Bearer ${held}`, 'idempotency-key': 'run-held-1', 'x-step-up': stepUps.get(held)! }, rawBody: await asPlanned(body), now });
   const written = async () => ({
     runs: (await db.query('select * from org.allowance_run order by workflow_id')).rows,
     payments: (await db.query('select count(*)::int as n from org.allowance_payment')).rows[0],

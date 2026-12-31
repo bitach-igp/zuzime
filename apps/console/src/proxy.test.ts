@@ -270,7 +270,7 @@ const BUTTONS: [string, ReactElement, [string, string][], string[]][] = [
   ['a statement download', createElement(StatementDownloads, { month: '2026-11', currency: 'ILS', locale: 'en' }), [], ['statement-csv']],
   ['a month export', createElement(ExportButtons, { month: '2026-11', locale: 'en' }), [], ['export-csv']],
   ['a run preview', createElement(RunPanel, { scheduleId: 's1', defaultDate: '2026-11-03', locale: 'en', canRun: true, runs: [] }), [], ['run-preview']],
-  ['a run approval', createElement(ApproveButton, { scheduleId: 's1', runDate: '2026-11-03', locale: 'en' }), [], ['approve-s1-2026-11-03']],
+  ['a run approval', createElement(ApproveButton, { scheduleId: 's1', runDate: '2026-11-03', asked: { memberCount: 1, total: { minor: '1000', currency: 'ILS' } }, locale: 'en' }), [], ['approve-s1-2026-11-03']],
   ['a new schedule', createElement(NewSchedule, { market: 'IL', today: '2026-11-03', locale: 'en' }), [['schedule-name', 'N'], ['schedule-amountText', '10']], ['schedule-submit']],
   ['a schedule stop', createElement(StopSchedule, { scheduleId: 's1', locale: 'en' }), [], ['schedule-stop', 'schedule-stop-yes']],
   ['a fee bill', createElement(BillMembers, { market: 'IL', today: '2026-11-03', locale: 'en' }), [['bill-description', 'N'], ['bill-amountText', '10']], ['bill-submit']],
