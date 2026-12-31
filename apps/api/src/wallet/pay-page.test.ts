@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { DomainError, money } from '@zuz/domain';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { HttpRequest } from '../http.ts';
-import { payPageHandlers, PayPageLinks, paymentReturn, PAGES_PER_LOAD, PAGES_PER_MINUTE, TOKEN_TTL_MS, type Payable } from './pay-page.ts';
+import { payPageHandlers, PayPageLinks, paymentReturn, PAGES_PER_LOAD, PAGES_PER_MINUTE, PAGES_PER_PAYER, type Payable } from './pay-page.ts';
 
 const T = new Date('2026-12-28T09:00:00Z');
 const ID = '01890000-0000-7000-8000-000000000001';
@@ -15,27 +15,35 @@ const index = (value: string, context: string) => createHash('sha256').update(`$
 
 const links = (issuer = 'https://api.zuz.example') => new PayPageLinks({ issuer, index });
 const on = new StaticFlags(undefined, { 'funding.ach': true });
-function page(payable: (id: string) => Promise<Payable | undefined> = async () => ({ embedUrl: EMBED, amount: money(12_345n, 'USD') }), flags = on, returnTo?: string) {
+const HOUR = 60 * 60_000;
+const idOf = (n: number) => `01890000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+function page(payable: (id: string) => Promise<Payable | undefined> = async () => ({ embedUrl: EMBED, amount: money(12_345n, 'USD') }), flags = on, returnTo?: string, payerOf: (id: string) => Promise<string | undefined> = async (id) => id) {
   const l = links();
   const asked: string[] = [];
-  const handler = payPageHandlers({ links: l, flags, ...(returnTo === undefined ? {} : { returnTo }), loads: { payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
+  const read: string[] = [];
+  const handler = payPageHandlers({ links: l, flags, ...(returnTo === undefined ? {} : { returnTo }), loads: { payerOf: async (id) => (read.push(id), payerOf(id)), payable: async (id) => (asked.push(id), payable(id)) } })['viewPaymentPage']!;
   const open = (token: string, now = T) => handler({ params: { token }, now, traceId: 't', headers: {} } as unknown as HttpRequest);
   const token = l.urlFor(ID, undefined, T)!.split('/').at(-1)!;
-  const tokenOf = (n: number) => l.urlFor(`01890000-0000-7000-8000-${String(n).padStart(12, '0')}`, undefined, T)!.split('/').at(-1)!;
-  return { open, token, tokenOf, asked };
+  const tokenOf = (n: number) => l.urlFor(idOf(n), undefined, T)!.split('/').at(-1)!;
+  return { open, token, tokenOf, asked, read };
 }
 
 describe('the address', () => {
-  it('lives an hour, or until the vendor page lapses when that is sooner', () => {
+  it('lives as long as the vendor page, sooner than an hour or later than a day, and 24 hours where the page has no expiry', () => {
     const l = links();
     const token = (expiresAt?: string) => l.urlFor(ID, expiresAt, T)!.split('/').at(-1)!;
     const at = (ms: number) => new Date(T.getTime() + ms);
-    expect(l.read(token(), at(TOKEN_TTL_MS - 1000))).toBe(ID);
-    expect(l.read(token(), at(TOKEN_TTL_MS))).toBeUndefined();
-    const soon = token(at(60_000).toISOString());
-    expect(l.read(soon, at(59_000))).toBe(ID);
-    expect(l.read(soon, at(60_000))).toBeUndefined();
-    expect(l.read(token(at(9 * TOKEN_TTL_MS).toISOString()), at(TOKEN_TTL_MS))).toBeUndefined();
+    for (const [expiresAt, life] of [[at(60_000).toISOString(), 60_000], [at(72 * HOUR).toISOString(), 72 * HOUR], [undefined, 24 * HOUR]] as const) {
+      expect(l.read(token(expiresAt), at(life - 1000))).toBe(ID);
+      expect(l.read(token(expiresAt), at(life))).toBeUndefined();
+    }
+  });
+
+  it('with its expiry changed is refused', () => {
+    const l = links();
+    const [id, exp, mac] = l.urlFor(ID, undefined, T)!.split('/').at(-1)!.split('.') as [string, string, string];
+    expect(l.read(`${id}.${exp}.${mac}`, T)).toBe(ID);
+    for (const other of [1, -1, 86_400]) expect(l.read(`${id}.${(parseInt(exp, 36) + other).toString(36)}.${mac}`, T)).toBeUndefined();
   });
 
   it('is offered only on https', () => {
@@ -109,6 +117,56 @@ describe('the page', () => {
     expect(p.asked).toHaveLength(PAGES_PER_LOAD);
     expect((await p.open(p.tokenOf(2))).status).toBe(200);
     expect((await p.open(p.tokenOf(1), new Date(T.getTime() + 60_000))).status).toBe(200);
+  });
+});
+
+describe('one payer\'s share of the page views (T-2383, TST-WAL-002)', () => {
+  const NEXT = new Date(T.getTime() + 60_000);
+  /** Loads 1 to 3 are one payer's; every other load has a payer of its own. */
+  const threeLoads = () => page(undefined, on, undefined, async (id) => ([idOf(1), idOf(2), idOf(3)].includes(id) ? 'payer-a' : id));
+
+  it('stops the 21st view in a minute over three loads with no vendor read, while another payer\'s load opens, and starts again the next minute', async () => {
+    expect(PAGES_PER_PAYER).toBe(20);
+    const p = threeLoads();
+    for (let i = 0; i < PAGES_PER_PAYER; i++) expect((await p.open(p.tokenOf(1 + (i % 3)))).status).toBe(200);
+    // Load 3 has had 6 views, under its own limit.
+    expect((await p.open(p.tokenOf(3))).status).toBe(429);
+    expect(p.asked).toHaveLength(PAGES_PER_PAYER);
+    expect((await p.open(p.tokenOf(4))).status).toBe(200);
+    expect((await p.open(p.tokenOf(3), NEXT)).status).toBe(200);
+  });
+
+  it('a view refused for the payer uses nothing of the process\'s share', async () => {
+    const p = threeLoads();
+    for (let i = 0; i < PAGES_PER_PAYER; i++) await p.open(p.tokenOf(1 + (i % 3)));
+    for (let i = 0; i < PAGES_PER_MINUTE; i++) expect((await p.open(p.tokenOf(3))).status).toBe(429);
+    for (let i = 0; i < PAGES_PER_MINUTE - PAGES_PER_PAYER; i++) expect((await p.open(p.tokenOf(100 + i))).status).toBe(200);
+    expect((await p.open(p.tokenOf(999))).status).toBe(429);
+  });
+
+  it('the payer is read for the token\'s own load, and not for a view that the load or the process limit refuses or a token that does not verify', async () => {
+    const p = page();
+    await p.open('bad');
+    expect(p.read).toEqual([]);
+    for (let i = 0; i < PAGES_PER_LOAD + 3; i++) await p.open(p.tokenOf(1));
+    expect(p.read).toEqual(Array<string>(PAGES_PER_LOAD).fill(idOf(1)));
+    for (let i = 0; i < PAGES_PER_MINUTE - PAGES_PER_LOAD; i++) await p.open(p.tokenOf(100 + i));
+    expect((await p.open(p.tokenOf(999))).status).toBe(429);
+    expect(p.read).toHaveLength(PAGES_PER_MINUTE);
+  });
+
+  it('a load that our records hold no payer for is closed, with no vendor read', async () => {
+    const p = page(undefined, on, undefined, async () => undefined);
+    expect((await p.open(p.token)).status).toBe(404);
+    expect(p.asked).toEqual([]);
+  });
+
+  it('views made at the same time stay within each of the three limits', async () => {
+    const opened = async (p: ReturnType<typeof page>, n: number, load: (i: number) => number) =>
+      (await Promise.all(Array.from({ length: n }, (_, i) => p.open(p.tokenOf(load(i)))))).filter((r) => r.status === 200).length;
+    expect(await opened(threeLoads(), 30, (i) => 1 + (i % 3))).toBe(PAGES_PER_PAYER);
+    expect(await opened(page(), PAGES_PER_LOAD + 5, () => 1)).toBe(PAGES_PER_LOAD);
+    expect(await opened(page(), PAGES_PER_MINUTE + 5, (i) => i)).toBe(PAGES_PER_MINUTE);
   });
 });
 
