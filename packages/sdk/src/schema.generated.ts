@@ -3335,7 +3335,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Dry-run or execute an allowance schedule for a date
-         * @description REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
+         * @description REQ-INS-003/004. Org finance; over ₪5,000.00 or $1,250.00 needs a second approver, who posts the same run; a preview and a waiting run say so in `needsSecondApproval` and `secondApprovalAbove`. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
          */
         readonly post: operations["runAllowance"];
         readonly delete?: never;
@@ -6815,6 +6815,8 @@ export interface components {
         readonly AllowanceRun: {
             readonly failures?: number;
             readonly memberCount: number;
+            /** @description Whether a second finance member must approve before anyone is paid (REQ-INS-004); present, with secondApprovalAbove, on a preview and on awaiting_second_approval */
+            readonly needsSecondApproval?: boolean;
             /** @description Payments the bank has not answered finally; present when the run ends running */
             readonly pending?: number;
             /**
@@ -6829,6 +6831,8 @@ export interface components {
                 readonly hasPerDiem?: boolean;
                 readonly memberName: string;
             }[];
+            /** @description In the run's currency: a total above it needs the second approval, a total equal to it does not */
+            readonly secondApprovalAbove?: components["schemas"]["Money"];
             /** @enum {string} */
             readonly status: "preview" | "awaiting_second_approval" | "running" | "completed" | "failed";
             /** @description On a preview, the planned total. On a run that has started, the amount paid in this attempt */

@@ -4482,7 +4482,8 @@ paths:
       operationId: runAllowance
       summary: Dry-run or execute an allowance schedule for a date
       description: >-
-        REQ-INS-003/004. Org finance; over ₪5,000 needs a second approver, who posts the same run. Idempotent; workflow id
+        REQ-INS-003/004. Org finance; over ₪5,000.00 or $1,250.00 needs a second approver, who posts the same run; a preview
+        and a waiting run say so in `needsSecondApproval` and `secondApprovalAbove`. Idempotent; workflow id
         allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes
         (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that
         the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`,
@@ -11164,6 +11165,8 @@ components:
         failures: { type: integer }
         rail: { type: string, enum: [per_diem, ledger], description: "The rail the run pays on (REQ-INS-029): per_diem skips the ledger headroom refusal. On a dry run and on awaiting_second_approval it is a prediction; the stored rail decides once the run starts" }
         pending: { type: integer, minimum: 0, description: "Payments the bank has not answered finally; present when the run ends running" }
+        needsSecondApproval: { type: boolean, description: "Whether a second finance member must approve before anyone is paid (REQ-INS-004); present, with secondApprovalAbove, on a preview and on awaiting_second_approval" }
+        secondApprovalAbove: { $ref: "#/components/schemas/Money", description: "In the run's currency: a total above it needs the second approval, a total equal to it does not" }
         rows:
           type: array
           description: On a preview only, one row per member the run would pay. The name is roster text, untrusted.

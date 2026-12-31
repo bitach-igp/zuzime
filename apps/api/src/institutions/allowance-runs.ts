@@ -1,7 +1,8 @@
 // POST /institutions/{id}/allowance-runs (T-0607, REQ-INS-003/004, SEQ-07): an institution's finance staff
 // preview a schedule's run for a date, or run it. The run is the allowance workflow (one per schedule and
-// date, workflow id allowance:{schedule}:{date}); over ₪5,000 it waits until a second finance member asks
-// for the same run. Every payment is an allowance transfer, so the monitoring job and the member's history
+// date, workflow id allowance:{schedule}:{date}); over the second-approver value of its currency
+// (`SECOND_APPROVER_THRESHOLD_MINOR`) it waits until a second finance member asks for the same run, and its preview and its
+// waiting answer say so (T-2331). Every payment is an allowance transfer, so the monitoring job and the member's history
 // see it, and a rerun pays nobody twice. A `once` schedule pays on one date: while a run of it has paid or is in flight, another date is refused,
 // its preview too (T-2321). Every operation here is behind `institutions.money`, or, for an institution on the per-diem
 // rail, `institutions.perDiemFunding` (T-2305), under which no run starts on the ledger. A run, and its
@@ -17,8 +18,9 @@
 // run again, and while one of its runs is `running`, or a per-diem payment of it is open at the bank, it answers 409. With the stop, every ledger
 // payment of the schedule that is still open ends (T-2112): paid when its journal is posted, else failed; so does a per-diem payment that never
 // started. Its runs stay as they are. The stop, a run's start and a payment take the schedule's row lock, so of two at once one sees the other.
-import { DomainError, isUuidShape, toWire, uuidv7, type Currency } from '@zuz/domain';
+import { DomainError, isUuidShape, money, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
+import { SECOND_APPROVER_THRESHOLD_MINOR } from '../approvals/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import { staffNames } from './staff-names.ts';
@@ -311,7 +313,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       });
     }),
 
-    runAllowance: route(async (req) => {
+    runAllowance: route<unknown, object>(async (req) => {
       const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
       requireIdempotencyKey(req);
       const institutionId = req.params['id'] ?? '';
@@ -345,13 +347,14 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         await d.credit.requireHeadroom(institutionId, await owedByRun(d.db, planned), planned.workflowId);
       }
       const view = { workflowId: planned.workflowId, memberCount: planned.memberCount, total: toWire(planned.total), rail };
+      const secondApprovalAbove = toWire(money(SECOND_APPROVER_THRESHOLD_MINOR[planned.total.currency], planned.total.currency));
       if (b.dryRun) {
         // One row per member the run would pay, by roster name (staff-entered, untrusted text).
         const names = await d.db.query<{ member_party_id: string; member_name: string }>('select member_party_id, member_name from org.member where institution_id = $1 and member_party_id = any($2::uuid[])', [institutionId, planned.members.map((m) => m.memberPartyId)]);
         const byParty = new Map(names.rows.map((x) => [x.member_party_id, x.member_name]));
         // On the per-diem rail each row says whether the student has a stored per-diem account (no vendor call), so finance sees who would fail.
         const has = rail === 'per_diem' ? await perDiemRows(d, institutionId, planned.members.map((m) => m.memberPartyId)) : undefined;
-        return ok({ ...view, status: 'preview', rows: planned.members.map((m) => ({ memberName: byParty.get(m.memberPartyId) ?? '', amount: toWire(schedule.amount), ...(has ? { hasPerDiem: has.get(m.memberPartyId) === true } : {}) })) });
+        return ok({ ...view, status: 'preview', needsSecondApproval: planned.requiresSecondApproval, secondApprovalAbove, rows: planned.members.map((m) => ({ memberName: byParty.get(m.memberPartyId) ?? '', amount: toWire(schedule.amount), ...(has ? { hasPerDiem: has.get(m.memberPartyId) === true } : {}) })) });
       }
       // The row again, directly before the run (its approval or second approval, then its payments): the run is not one transaction.
       await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone);
@@ -359,7 +362,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         const done = await run(activities, b.scheduleId, b.date, p.partyId);
         return ok({ ...view, status: done.status, total: toWire(done.total), failures: done.failures, ...(done.status === 'running' ? { pending: done.pending } : {}) });
       } catch (e) {
-        if (e instanceof DomainError && e.code === 'FORBIDDEN' && e.extra['workflowId'] === planned.workflowId) return ok({ ...view, status: 'awaiting_second_approval' });
+        if (e instanceof DomainError && e.code === 'FORBIDDEN' && e.extra['workflowId'] === planned.workflowId) return ok({ ...view, status: 'awaiting_second_approval', needsSecondApproval: true, secondApprovalAbove });
         throw e;
       }
     }),
