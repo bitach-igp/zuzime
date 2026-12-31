@@ -1,7 +1,7 @@
 // M03 sign in / sign up. One screen, four states: passkey prompt (default), recovery phone,
 // sign-up phone, OTP verify, then passkey enrolment. Tab 2: "Locked out, OTP expired" edge states.
 import { useCallback, useEffect, useMemo } from 'react';
-import { BackHandler, Platform } from 'react-native';
+import { BackHandler, Platform, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { useBrowserSignIn } from '../../src/browser-sign-in.ts';
 import { useDevice } from '../../src/device.ts';
@@ -9,13 +9,16 @@ import { Banner, Button, OtpInput, ProviderButton, Screen, TextField, Txt } from
 import { useNow } from '../../src/clock.ts';
 import { useConsentGate } from '../../src/consent.ts';
 import { useFinishingSignIn } from '../../src/held-link.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+import { isRtl, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { EMERGENCY_HREF, useParams, useRouter, type Href } from '../../src/navigation.ts';
 import { useAuthenticator } from '../../src/passkeys.ts';
 import { useSession, type Session } from '../../src/session.ts';
 import { emergencyAvailable, useSupport } from '../../src/support.ts';
+import { useTheme } from '../../src/theme.ts';
 import { createSignInModel, SOCIAL_BUTTONS, type SignInModel } from './signin.model.ts';
+
+const BIRTH_FIELDS = ['day', 'month', 'year'] as const;
 
 /** A sign-in left for the emergency screen (T-2137). */
 interface LeftForEmergency {
@@ -96,6 +99,8 @@ export default function SignInScreen() {
 export function SignInView({ model, onEmergency }: { model: SignInModel; /** Absent: the build has no emergency number. */ onEmergency?: () => void }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const th = useTheme();
+  const { width, fontScale } = useWindowDimensions();
   const err = s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="signin-error" /> : null;
   // In every step, and never held back by one that is busy.
   const emergency = onEmergency ? <Button label={t('help.emergency', locale)} variant="tertiary" accessibilityHint={t('help.emergency.sub', locale)} onPress={onEmergency} testID="signin-emergency" /> : null;
@@ -165,6 +170,7 @@ export function SignInView({ model, onEmergency }: { model: SignInModel; /** Abs
         }
       >
         {err}
+        {s.notice ? <Banner tone="info" body={t(s.notice, locale)} testID="signin-notice" /> : null}
         <TextField
           label={t('signin.phone.label', locale)}
           helper={t('signin.phone.helper', locale)}
@@ -221,6 +227,50 @@ export function SignInView({ model, onEmergency }: { model: SignInModel; /** Abs
     );
   }
 
+  // The first sign-in of a person whose institution made their account (T-2303): a welcome, with no word of a recovery.
+  if (s.mode === 'birth') {
+    const stacked = fontScale > 1.3 || width < 340;
+    return (
+      <Screen
+        title={t('signin.first.title', locale)}
+        subtitle={t('signin.first.subtitle', locale)}
+        testID="screen-first-sign-in"
+        footer={
+          <>
+            <Button label={t('common.continue', locale)} onPress={() => void model.submitBirth()} loading={s.busy} disabled={BIRTH_FIELDS.some((f) => s.birth[f] === '')} testID="birth-submit" />
+            <Button label={t('common.back', locale)} variant="tertiary" onPress={model.backToPasskey} />
+            {emergency}
+          </>
+        }
+      >
+        {err}
+        <View testID="birth-fields" style={[{ flexDirection: stacked ? 'column' : 'row', gap: th.space[3] }, Platform.OS === 'web' ? { direction: isRtl(locale) ? 'rtl' : 'ltr' } : null]}>
+          {BIRTH_FIELDS.map((f) => (
+            <View key={f} style={stacked ? null : { flex: 1 }}>
+              <TextField
+                label={t(`signin.first.${f}`, locale)}
+                value={s.birth[f]}
+                onChangeText={(v) => model.setBirth(f, v)}
+                keyboardType="number-pad"
+                inputMode="numeric"
+                maxLength={f === 'year' ? 4 : 2}
+                autoComplete="off"
+                editable={!s.busy}
+                autoFocus={f === 'day'}
+                testID={`birth-${f}`}
+              />
+            </View>
+          ))}
+        </View>
+        {s.triesLeft > 0 && s.triesLeft < 3 ? (
+          <Txt variant="caption" tone="warning" testID="birth-tries">
+            {t('verify.attemptsLeft', locale, { n: s.triesLeft })}
+          </Txt>
+        ) : null}
+      </Screen>
+    );
+  }
+
   // enrol
   return (
     <Screen
@@ -235,7 +285,7 @@ export function SignInView({ model, onEmergency }: { model: SignInModel; /** Abs
       }
     >
       {err}
-      {s.purpose === 'recovery' ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
+      {s.holdAhead ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
     </Screen>
   );
 }

@@ -46,6 +46,16 @@ describe('passkey binding (T-0120)', () => {
     expect(bodies.map((b) => b.body['referralCode'])).toEqual(['ABCD2345', undefined, undefined]);
   });
 
+  it('sends the date of birth in the body, only when one is given, and never in the address (T-2303)', async () => {
+    const { api, bodies } = bound();
+    await api.auth.registerPasskey({ purpose: 'recovery', dateOfBirth: '2001-02-03' });
+    await api.auth.registerPasskey({ purpose: 'recovery' });
+    expect(bodies).toEqual([
+      { path: '/v1/auth/passkeys/register', body: { deviceId: 'install-7f3a', purpose: 'recovery', dateOfBirth: '2001-02-03' } },
+      { path: '/v1/auth/passkeys/register', body: { deviceId: 'install-7f3a', purpose: 'recovery' } },
+    ]);
+  });
+
   it('sends the install id on both sign-in steps', async () => {
     const { api, bodies } = bound();
     await api.auth.authenticatePasskey({});
