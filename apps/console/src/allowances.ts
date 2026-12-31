@@ -1,6 +1,6 @@
 // I07 Allowances (T-0610, REQ-INS-003/004): what the screen decides, apart from rendering. A preview's rows
-// must add up to its total; a run takes a step-up and is retried once with the same key after it; over
-// ₪5,000 it waits for a second finance member, and the requester is never offered Approve on their own run;
+// must add up to its total; a run takes a step-up and is retried once with the same key after it; a run
+// that the API says needs a second finance member waits for one (T-2331), and the requester is never offered Approve on their own run;
 // a run that already happened shows its result instead of a Run button; FEATURE_OFF is the off state.
 // A new schedule (T-0627) is checked before the call (a name, an amount above zero and at most 10,000.00 a
 // member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does. Its key stays with the
@@ -57,10 +57,6 @@ export function oncePaid(s: Pick<Schedule, 'id' | 'cadence' | 'nextDate'>, runs:
   const own = runs.filter((r) => r.scheduleId === s.id && r.status !== 'preview');
   return own.length === 0 ? s.nextDate === undefined : own.some((r) => r.status === 'running' || r.paid > 0 || (r.pending ?? 0) > 0);
 }
-
-/** A run over ₪5,000.00 waits for a second finance approver (REQ-INS-004), as the workflow decides it: shekel runs only. */
-export const SECOND_APPROVER_MINOR = 500_000n;
-export const needsSecondApprover = (total: Money): boolean => total.currency === 'ILS' && total.minor > SECOND_APPROVER_MINOR;
 
 export type PreviewView = { kind: 'preview'; run: RunResult; total: Money } | { kind: 'off' } | { kind: 'error'; code: string };
 
