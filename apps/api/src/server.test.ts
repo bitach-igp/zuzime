@@ -94,6 +94,11 @@ describe('the access line and the request id (T-0052)', () => {
     expect(typeof last()['durationMs']).toBe('number');
   });
 
+  it('names no operation for a target that is refused (T-2393)', async () => {
+    await fetch(`${logBase}//x/v1/auth/otp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    expect(last()).toMatchObject({ route: 'unmatched', status: 404 });
+  });
+
   it('keeps a well-formed x-request-id from the load balancer and replaces a malformed one', async () => {
     const kept = await fetch(`${logBase}/v1/auth/otp`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-request-id': 'lb-abcdefghij' }, body: '{}' });
     expect(kept.headers.get('x-request-id')).toBe('lb-abcdefghij');
@@ -141,6 +146,32 @@ describe('the authorisation host serves only its own routes (T-0063)', () => {
   it('an api process, or none, still serves the other routes', async () => {
     for (const role of ['api', undefined] as const) {
       expect(code(await call(role, 'POST', '/v1/auth/otp')), String(role)).not.toBe('NOT_FOUND');
+    }
+  });
+});
+
+describe('a target is read only as a path (T-2393)', () => {
+  const ask = (url: string, role?: 'jit') => dispatch(app, { method: 'POST', url, headers: { 'content-type': 'application/json' }, rawBody: '{}', ...(role ? { role } : {}) });
+
+  it('a target that a URL parser would read a host from is not found, and no operation runs', async () => {
+    const was = app.handlers['startOtp']!;
+    let ran = 0;
+    try {
+      app.handlers['startOtp'] = async () => {
+        ran += 1;
+        return { status: 200, body: {} };
+      };
+      for (const url of ['//x/v1/auth/otp', '/\\x/v1/auth/otp', '\\\\x/v1/auth/otp', 'http://x/v1/auth/otp', '//x/mcp', 'v1/auth/otp', '/\t/x/v1/auth/otp', '/\n\\x/v1/auth/otp']) {
+        expect(await ask(url), url).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+      }
+      expect(await ask('//x/v1/auth/otp', 'jit')).toMatchObject({ status: 404 });
+      expect((await fetch(`${base}//x/v1/auth/otp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(404);
+      expect(ran).toBe(0);
+      expect((await ask('/v1/auth/otp')).status).toBe(200);
+      expect((await ask('/v1/auth/otp?from=//x')).status).toBe(200);
+      expect(ran).toBe(2);
+    } finally {
+      app.handlers['startOtp'] = was;
     }
   });
 });
