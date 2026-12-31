@@ -18,12 +18,17 @@ const FORM_BODY = new Set(['issueAgentToken']);
 /** Routes whose body is signed: it is not parsed here. Their handler verifies the received bytes first, then parses (T-0649). */
 const RAW_BODY = new Set(['crowdedWebhook']);
 
+/** T-2393: whether a URL parser reads all of the target as path. Tabs and newlines are skipped as the parser skips them. */
+const isPathTarget = (url: string): boolean => /^\/(?![\t\n\r]*[/\\])/.test(url);
+
 /** A request's time is the app's clock unless the caller pins one: the demo's shared clock (T-0035) must reach handlers. */
 export async function dispatch(app: App, input: { method: string; url: string; headers: Record<string, string>; rawBody: string; rawBytes?: Uint8Array; now?: Date; role?: ServiceRole }): Promise<HttpResponse> {
   const now = input.now ?? app.services.clock.now();
   // The trace id is the caller's W3C traceparent, else the request id the server gave this request, else a new one.
   const requestHeader = input.headers['x-request-id'];
   const traceId = input.headers['traceparent']?.split('-')[1] ?? (requestHeader !== undefined && ID_SHAPE.test(requestHeader) ? requestHeader : randomUUID());
+  // T-2393: a target is read only as a path. A URL parser reads a host from `//x/…`, `/\x/…` or `http://x/…`, and routes the rest.
+  if (!isPathTarget(input.url)) return toProblem(new DomainError('NOT_FOUND', 'No such route'), traceId);
   const u = new URL(input.url, 'http://api.local');
   const pathname = u.pathname.replace(/^\/v1(?=\/)/, '');
   // The authorisation host answers 404 to everything but its own routes, before authentication or any handler (T-0063).
@@ -69,6 +74,7 @@ export async function dispatch(app: App, input: { method: string; url: string; h
 
 /** The operation a request ran, for the access line: the contract's operationId, never the URL (it carries ids and query values). */
 function routeName(method: string, url: string): string {
+  if (!isPathTarget(url)) return 'unmatched';
   const pathname = new URL(url, 'http://api.local').pathname.replace(/^\/v1(?=\/)/, '');
   if (pathname.startsWith('/mcp')) return 'mcp';
   return match(method, pathname)?.route.operationId ?? 'unmatched';
