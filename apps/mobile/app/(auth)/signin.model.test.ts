@@ -119,9 +119,11 @@ describe('M03 sign-in: passkey first (TST-AUTH-002)', () => {
       m.model.setCode('123456');
       await m.model.submitCode();
       await m.model.createPasskey();
-      expect(m.inputs.map((i) => [i.purpose, i.response !== undefined])).toEqual([[purpose, false], [purpose, true]]);
+      // A recovery asks once more, after the code, whether it is a first sign-in (T-2303).
+      const steps = purpose === 'recovery' ? [false, false, true] : [false, true];
+      expect(m.inputs.map((i) => [i.purpose, i.response !== undefined])).toEqual(steps.map((response) => [purpose, response]));
       // The server takes the name from the request that brings the response.
-      expect(m.inputs.map((i) => ('deviceName' in i ? i.deviceName : 'no key'))).toEqual(name ? [name, name] : ['no key', 'no key']);
+      expect(m.inputs.map((i) => ('deviceName' in i ? i.deviceName : 'no key'))).toEqual(steps.map(() => name ?? 'no key'));
     }
   });
 
@@ -1001,6 +1003,314 @@ describe('a pair that comes after another way in was chosen (T-2202, TST-AUTH-00
       await s.arrive();
       expect(s.endSession).toHaveBeenCalledTimes(1);
       expect(s.model.store.get()).toEqual(state);
+    }
+  });
+});
+
+describe('the first sign-in of a person an institution approved (T-2303, TST-AUTH-003, TST-INS-031)', () => {
+  type Input = Parameters<AuthApi['registerPasskey']>[0];
+  type Result = Awaited<ReturnType<AuthApi['registerPasskey']>>;
+  const PHONE = '+972501234567';
+  const options = { challenge: 'c1' } as unknown as Record<string, never>;
+  const pair = (restrictedUntil?: string) => ({ accessToken: 'at-first', refreshToken: 'rt-first', accessExpiresAt: '2026-11-01T09:10:00Z', ...(restrictedUntil ? { restrictedUntil } : {}) });
+  const HOLD = '2026-11-02T09:00:00Z';
+  const problem = (code: string, status: number) => new ApiError(status, { type: 'about:blank', title: code, status, code } as SdkProblem);
+
+  /** An account that an approval made, with 2001-02-03 on file, as the API answers for it. */
+  function server(left = 3) {
+    let triesLeft = left;
+    return async ({ dateOfBirth, response }: Input): Promise<Result> => {
+      if (triesLeft === 0) return response ? { tokens: pair(HOLD) } : { options, firstSignIn: { dateOfBirth: 'spent', triesLeft } };
+      if (dateOfBirth === undefined) return response ? { tokens: pair(HOLD) } : { options, firstSignIn: { dateOfBirth: 'required', triesLeft } };
+      if (dateOfBirth === '2001-02-03') return response ? { tokens: pair() } : { options, firstSignIn: { dateOfBirth: 'matched', triesLeft } };
+      triesLeft -= 1;
+      return triesLeft > 0 ? { firstSignIn: { dateOfBirth: 'no_match', triesLeft } } : { options, firstSignIn: { dateOfBirth: 'spent', triesLeft } };
+    };
+  }
+
+  function start(answer: (i: Input) => Promise<Result> = server(), authenticator = fakeAuthenticator()) {
+    const { api } = fakeAuthApi();
+    const registerPasskey = vi.fn(answer);
+    const endSession = vi.fn(async () => undefined);
+    const session = memorySession('test-install');
+    const router = memoryRouter('/sign-in');
+    const mine = vi.fn(async (): Promise<MyConsents> => ({ accepted: [], pending: [] }));
+    const get = vi.fn(async () => ({ category: null, program: null, israelConnection: null, updatedAt: null }) as const);
+    const model = createSignInModel({ api: { ...api, registerPasskey }, authenticator, session, router, now, locale: 'en', legal: { mine }, gate: createConsentGate(), profile: { get }, endSession });
+    const states: string[] = [];
+    model.store.subscribe(() => states.push(JSON.stringify(model.store.get())));
+    return { model, registerPasskey, endSession, session, router, mine, authenticator, states };
+  }
+  async function toCode(model: ReturnType<typeof start>['model'], open: 'cantUsePasskey' | 'startSignUp' = 'cantUsePasskey') {
+    model[open]();
+    model.setPhone(PHONE);
+    await model.sendCode();
+    model.setCode('123456');
+    await model.submitCode();
+  }
+  const typeDate = (model: ReturnType<typeof start>['model'], day: string, month: string, year: string) => {
+    model.setBirth('day', day);
+    model.setBirth('month', month);
+    model.setBirth('year', year);
+  };
+  const right = (model: ReturnType<typeof start>['model']) => typeDate(model, '3', '2', '2001');
+  const EMPTY = { day: '', month: '', year: '' };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  /** An answer that the test gives when it wants to. */
+  function held<T>() {
+    let give!: (v: T) => void;
+    let refuse!: (e: unknown) => void;
+    const promise = new Promise<T>((a, b) => ((give = a), (refuse = b)));
+    return { promise, give, refuse };
+  }
+
+  it('an account for the number, on sign-up: on to the sign-in by code with the number kept, and says so', async () => {
+    const s = start(async ({ response }) => {
+      if (response) throw problem('IDEMPOTENCY_CONFLICT', 409);
+      return { options };
+    });
+    await toCode(s.model, 'startSignUp');
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', notice: undefined });
+    await s.model.createPasskey();
+    expect(s.model.store.get()).toMatchObject({ mode: 'recovery', purpose: 'recovery', phone: PHONE, busy: false, code: '', error: undefined, notice: 'signin.hasAccount' });
+    expect(s.session.otpSession()).toBeUndefined();
+    await s.model.sendCode();
+    expect(s.model.store.get()).toMatchObject({ mode: 'verify', purpose: 'recovery', notice: undefined });
+  });
+
+  it('the words about the account go with another number or another step', async () => {
+    for (const away of ['setPhone', 'backToPasskey', 'startSignUp', 'cantUsePasskey'] as const) {
+      const { model } = start(async ({ response }) => {
+        if (response) throw problem('IDEMPOTENCY_CONFLICT', 409);
+        return { options };
+      });
+      await toCode(model, 'startSignUp');
+      await model.createPasskey();
+      expect(model.store.get().notice).toBe('signin.hasAccount');
+      model[away]('+972501234568');
+      expect(model.store.get().notice, away).toBeUndefined();
+    }
+  });
+
+  it('asks for the date after the code, then makes the passkey with it, and consent and the profile follow', async () => {
+    const s = start();
+    await toCode(s.model);
+    expect(s.registerPasskey.mock.calls.map(([i]) => i)).toEqual([{ purpose: 'recovery' }]);
+    expect(s.model.store.get()).toMatchObject({ mode: 'birth', birth: EMPTY, triesLeft: 3, busy: false, error: undefined });
+    expect(s.authenticator.calls).toEqual([]);
+    right(s.model);
+    await s.model.submitBirth();
+    await settle();
+    expect(s.registerPasskey.mock.calls.slice(1).map(([i]) => [i.dateOfBirth, i.response !== undefined])).toEqual([['2001-02-03', false], ['2001-02-03', true]]);
+    expect(s.model.store.get()).toMatchObject({ mode: 'done', recoveryHold: false, birth: EMPTY });
+    expect(s.session.accessToken()).toBe('at-first');
+    expect(s.mine).toHaveBeenCalledTimes(1);
+    expect(s.router.current()).toBe('/(auth)/profile?returnTo=%2F');
+  });
+
+  it('a recovery that is no first sign-in goes to the passkey step, with its hold ahead', async () => {
+    const s = start(async ({ response }) => (response ? { tokens: pair(HOLD) } : { options }));
+    await toCode(s.model);
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', holdAhead: true, error: undefined });
+    await s.model.createPasskey();
+    expect(s.model.store.get()).toMatchObject({ mode: 'done', recoveryHold: true });
+  });
+
+  it('a sign-up is not asked about, and sends no date', async () => {
+    const s = start(async ({ response }) => (response ? { tokens: pair() } : { options }));
+    await toCode(s.model, 'startSignUp');
+    expect(s.registerPasskey).not.toHaveBeenCalled();
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', holdAhead: false });
+    await s.model.createPasskey();
+    for (const [i] of s.registerPasskey.mock.calls) expect(i).not.toHaveProperty('dateOfBirth');
+  });
+
+  it('a date that does not match says so with the tries left, and the right one then signs in', async () => {
+    const s = start();
+    await toCode(s.model);
+    typeDate(s.model, '2', '3', '2001');
+    await s.model.submitBirth();
+    expect(s.model.store.get()).toMatchObject({ mode: 'birth', birth: EMPTY, triesLeft: 2, busy: false, error: 'signin.first.noMatch' });
+    expect(s.authenticator.calls).toEqual([]);
+    right(s.model);
+    expect(s.model.store.get().error).toBeUndefined();
+    await s.model.submitBirth();
+    expect(s.model.store.get()).toMatchObject({ mode: 'done', recoveryHold: false });
+  });
+
+  it('after the last try it goes on with the recovery: the hold is shown before the passkey and after it', async () => {
+    const s = start(server(1));
+    await toCode(s.model);
+    typeDate(s.model, '2', '3', '2001');
+    await s.model.submitBirth();
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', holdAhead: true, birth: EMPTY, busy: false, error: 'signin.first.spent' });
+    expect(s.authenticator.calls).toEqual([]);
+    await s.model.createPasskey();
+    expect(s.registerPasskey.mock.calls.slice(-2).map(([i]) => 'dateOfBirth' in i)).toEqual([false, false]);
+    expect(s.model.store.get()).toMatchObject({ mode: 'done', recoveryHold: true });
+    expect(s.router.current()).toBe('/sign-in'); // until Continue
+  });
+
+  it('with no tries left from before, there is no date step', async () => {
+    const s = start(server(0));
+    await toCode(s.model);
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', holdAhead: true, error: 'signin.first.spent' });
+  });
+
+  it('only a real date in the past is sent', async () => {
+    const s = start();
+    await toCode(s.model);
+    for (const [d, m, y] of [['', '', ''], ['30', '2', '2001'], ['29', '2', '2001'], ['0', '1', '2001'], ['1', '13', '2001'], ['1', '1', '01'], ['1', '1', '1899'], ['2', '11', '2026']] as const) {
+      typeDate(s.model, d, m, y);
+      await s.model.submitBirth();
+      expect(s.model.store.get(), `${d}/${m}/${y}`).toMatchObject({ mode: 'birth', error: 'signin.first.dateInvalid', birth: { day: d, month: m, year: y } });
+    }
+    expect(s.registerPasskey).toHaveBeenCalledTimes(1);
+    typeDate(s.model, '2x9', '02 ', '20045');
+    expect(s.model.store.get().birth).toEqual({ day: '29', month: '02', year: '2004' });
+    await s.model.submitBirth();
+    expect(s.registerPasskey.mock.calls.at(-1)![0].dateOfBirth).toBe('2004-02-29');
+  });
+
+  it('a passkey that was cancelled keeps no date: it is asked for again, and no try is spent', async () => {
+    const s = start(server(), fakeAuthenticator({ create: 'cancel' }));
+    await toCode(s.model);
+    right(s.model);
+    await s.model.submitBirth();
+    expect(s.model.store.get()).toMatchObject({ mode: 'birth', birth: EMPTY, triesLeft: 3, busy: false, error: 'signin.first.passkeyFailed' });
+  });
+
+  it('a call that fails keeps no date either, and a code that has run out leads to a new one with the number kept', async () => {
+    for (const [error, after] of [
+      [new TypeError('offline'), { mode: 'birth', error: 'common.error.generic' }],
+      [problem('RATE_LIMITED', 429), { mode: 'birth', error: 'signin.error.rateLimited' }],
+      [problem('UNAUTHENTICATED', 401), { mode: 'recovery', phone: PHONE, error: 'verify.expired' }],
+    ] as const) {
+      const answer = server();
+      const s = start(async (i) => {
+        if (i.dateOfBirth) throw error;
+        return answer(i);
+      });
+      await toCode(s.model);
+      right(s.model);
+      await s.model.submitBirth();
+      expect(s.model.store.get()).toMatchObject({ ...after, birth: EMPTY, busy: false });
+    }
+  });
+
+  it('when the question after the code fails, no hold is claimed, and Create passkey asks again before it makes one', async () => {
+    const answer = server();
+    let calls = 0;
+    const s = start(async (i) => {
+      if ((calls += 1) === 1) throw new TypeError('offline');
+      return answer(i);
+    });
+    await toCode(s.model);
+    expect(s.model.store.get()).toMatchObject({ mode: 'enrol', holdAhead: false, busy: false, error: 'common.error.generic' });
+    await s.model.createPasskey();
+    expect(s.authenticator.calls).toEqual([]);
+    expect(s.model.store.get()).toMatchObject({ mode: 'birth', triesLeft: 3, busy: false, error: undefined });
+  });
+
+  it('two quick presses send one date', async () => {
+    const s = start();
+    await toCode(s.model);
+    right(s.model);
+    await Promise.all([s.model.submitBirth(), s.model.submitBirth()]);
+    expect(s.registerPasskey.mock.calls.filter(([i]) => i.dateOfBirth && !i.response)).toHaveLength(1);
+  });
+
+  it('the date leaves the state when the first answer comes, before the passkey is made', async () => {
+    const auth = fakeAuthenticator();
+    const s = start(server(), auth);
+    let during: unknown;
+    const create = auth.create.bind(auth);
+    auth.create = async (o) => ((during = s.model.store.get().birth), create(o));
+    await toCode(s.model);
+    right(s.model);
+    await s.model.submitBirth();
+    expect(during).toEqual(EMPTY);
+  });
+
+  it.each(['leave', 'backToPasskey'] as const)('%s takes a typed date with it', async (away) => {
+    const s = start();
+    await toCode(s.model);
+    right(s.model);
+    s.model[away]();
+    expect(s.model.store.get().birth).toEqual(EMPTY);
+  });
+
+  it.each(['leave', 'backToPasskey'] as const)('an answer after %s changes nothing: no state, no passkey, no session', async (away) => {
+    for (const late of ['question', 'date', 'refusal', 'tokens'] as const) {
+      const wait = held<Result>();
+      const answer = server();
+      const s = start((i) => {
+        const now = late === 'question' ? true : late === 'tokens' ? i.response !== undefined : i.dateOfBirth !== undefined;
+        return now ? wait.promise : answer(i);
+      });
+      const code = toCode(s.model);
+      let sent: Promise<unknown> = code;
+      if (late === 'question') await settle();
+      else {
+        await code;
+        right(s.model);
+        sent = s.model.submitBirth();
+        await settle();
+      }
+      const made = s.authenticator.calls.length;
+      s.model[away]();
+      const left = s.model.store.get();
+      if (late === 'refusal') wait.refuse(problem('UNAUTHENTICATED', 401));
+      else wait.give(late === 'tokens' ? { tokens: pair() } : { options, firstSignIn: { dateOfBirth: late === 'date' ? 'matched' : 'required', triesLeft: 3 } });
+      await sent;
+      await settle();
+      expect(s.model.store.get(), late).toBe(left);
+      expect(s.authenticator.calls, late).toHaveLength(made);
+      expect(s.session.accessToken(), late).toBeUndefined();
+      expect(s.router.history, late).toEqual(['/sign-in']);
+      // The session the server opened for nobody is ended.
+      expect(s.endSession.mock.calls, late).toEqual(late === 'tokens' ? [['rt-first']] : []);
+    }
+  });
+
+  it.each(['leave', 'backToPasskey'] as const)('a code that is found right after %s asks nothing more', async (away) => {
+    const { api } = fakeAuthApi();
+    const wait = held<Awaited<ReturnType<AuthApi['verifyOtp']>>>();
+    const registerPasskey = vi.fn(server());
+    const session = memorySession('test-install');
+    const model = createSignInModel({ api: { ...api, verifyOtp: () => wait.promise, registerPasskey }, authenticator: fakeAuthenticator(), session, router: memoryRouter('/sign-in'), now, locale: 'en' });
+    const sent = toCode(model);
+    await settle();
+    model[away]();
+    const before = model.store.get();
+    wait.give({ verified: true, attemptsLeft: 5, otpSessionToken: 'otps' });
+    await sent;
+    expect(model.store.get()).toBe(before);
+    expect(session.otpSession()).toBeUndefined();
+    expect(registerPasskey).not.toHaveBeenCalled();
+  });
+
+  it('the date is in no address, no error and no output line, and in the state only as the typed fields', async () => {
+    const out: string[] = [];
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation((...a: unknown[]) => void out.push(a.map(String).join(' '))));
+    const s = start();
+    await toCode(s.model);
+    typeDate(s.model, '2', '3', '2001');
+    await s.model.submitBirth();
+    right(s.model);
+    await s.model.submitBirth();
+    await settle();
+    for (const spy of spies) spy.mockRestore();
+    for (const line of [...out, ...s.router.history, ...s.states]) expect(line).not.toMatch(/2001-0[23]-0[23]/);
+    expect([...out, ...s.router.history].join()).not.toContain('2001');
+  });
+
+  it('the words are a welcome in both languages: nothing about a recovery, a hold or other devices', () => {
+    for (const lang of ['en', 'he'] as const) {
+      for (const key of ['signin.hasAccount', 'signin.first.title', 'signin.first.subtitle', 'signin.first.day', 'signin.first.month', 'signin.first.year', 'signin.first.dateInvalid', 'signin.first.noMatch', 'signin.first.passkeyFailed'] as const) {
+        expect(COPY[lang][key], `${lang} ${key}`).not.toMatch(/recover|devices|restrict|24|hold|שחזור|מכשירים|מוגבל/i);
+      }
+      expect(COPY[lang]['signin.first.spent']).toContain('24');
     }
   });
 });
