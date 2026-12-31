@@ -1632,3 +1632,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2393](T-2393.md) | API | The service answers a request only under a path that reads as a path (with T-2390; reviewer-money) | REQ-INS-031, REQ-AUTH-008 | phase 1 · P1 · BUILT 2026-12-31 (#1769) |
 | [T-2394](T-2394.md) | WAL | The load check and its cases know what finance recorded when it ended a per-diem load (after T-2381; reviewer-money) | REQ-WAL-016 | phase 1 · P1 · BUILT 2026-12-31 (#1777) |
 | [T-2382](T-2382.md) | ADM | The console API lists the per-diem loads that wait for finance and takes the decisions that end one (after T-2381; reviewer-money) | REQ-WAL-016, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1776) |
+| [T-2392](T-2392.md) | ADM | The console has a page where finance ends a per-diem load that waits for it (after T-2382; reviewer-money) | REQ-WAL-016, REQ-ADM-005 | phase 1 · P1 · BUILT 2026-12-31 (#1778) |
