@@ -1,14 +1,14 @@
 // One institution (T-0615, REQ-INS-007, REQ-INS-008): the payment reference it quotes, its balances, its staff,
 // and its deposits. Finance records a statement line; a different finance member approves (it posts) or
 // rejects it with a reason. Support sees the page and records nothing. T-0926: its KYB decision and what each
-// money capability does under it (ADR-017), with a link to the review.
+// money capability does under it (ADR-017), with a link to the review. T-2312: what its setup still asks for.
 import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { Fragment } from 'react';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../src/data/index.ts';
 import { capabilities, STATUS_WORDS } from '../../../src/institutions/kyb.ts';
-import { canApproveOwn, canDecide, errorWords, formProblem, isFinance, money$, problemWords, RAILS } from '../../../src/institutions/view.ts';
+import { canApproveOwn, canDecide, errorWords, formProblem, isFinance, money$, problemWords, RAILS, setupLines } from '../../../src/institutions/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../src/ui/own-approval.ts';
 
@@ -40,6 +40,24 @@ export default async function InstitutionPage({ params, searchParams }: { params
         </p>
       ) : null}
       <div className="grid">
+        <div className="card" data-testid="institution-setup">
+          <h2>Setup</h2>
+          <ul>
+            {setupLines(inst, kyb).map((l) => (
+              <li key={l.label}>
+                {l.done === undefined ? null : <span className={`tag ${l.done ? 'green' : 'amber'}`}>{l.done ? 'done' : 'to do'}</span>}
+                {l.done === undefined ? null : ' '}
+                {l.page ? (
+                  <Link href={`${base}/${l.page}`}>
+                    {l.label}: {l.words}
+                  </Link>
+                ) : (
+                  `${l.label}: ${l.words}`
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
         <div className="card">
           <h2>Money</h2>
           <dl>

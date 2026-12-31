@@ -156,6 +156,9 @@ resource "aws_wafv2_ip_set" "webhook_providers" {
 locals {
   sso_start_path_regex = "^/v1/institutions/[^/]+/sso(/link)?/start/?$"
   sso_other_path_regex = "^/v1/sso/(callback|exchange)/?$"
+  # T-2297: the public join operations. The API serves a path with and without /v1, so both are counted. The staff's
+  # /v1/institutions/{id}/join-requests is not one of them.
+  join_path_regex = "^(/v1)?/join/"
   # T-1500: the admin console's ceremonies: sign-in, enrolment and the passkey pages, matched after URL decoding.
   admin_auth_path_regex = "^/auth/"
 }
@@ -292,6 +295,42 @@ resource "aws_wafv2_web_acl" "this" {
       visibility_config {
         cloudwatch_metrics_enabled = true
         metric_name                = "sso-rate-limit"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  # T-2297: an edge rate rule on the public join operations, per client IP, beside the application's own limits (T-2076);
+  # `join_rate_limits = null` leaves it out. Priority 6: the next free one after the admin host's rules (4 and 5) and before the managed groups (10 on).
+  dynamic "rule" {
+    for_each = var.join_rate_limits == null ? [] : [var.join_rate_limits.per_5_minutes]
+    content {
+      name     = "join-rate-limit"
+      priority = 6
+      action {
+        block {}
+      }
+      statement {
+        rate_based_statement {
+          limit              = rule.value
+          aggregate_key_type = "IP"
+          scope_down_statement {
+            regex_match_statement {
+              regex_string = local.join_path_regex
+              field_to_match {
+                uri_path {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "URL_DECODE"
+              }
+            }
+          }
+        }
+      }
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "join-rate-limit"
         sampled_requests_enabled   = true
       }
     }

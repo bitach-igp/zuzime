@@ -744,6 +744,180 @@ run "sso_start_rate_below_waf_minimum" {
   expect_failures = [var.sso_rate_limits]
 }
 
+# T-2297: the public join operations carry their own per-IP rate rule beside the application's limits (T-2076); null leaves it out.
+run "join_rate_rule_by_default" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "join-rate-limit"]) == 1
+    error_message = "T-2297: the join rate rule is in the web ACL by default, once"
+  }
+
+  assert {
+    condition = alltrue([
+      for r in aws_wafv2_web_acl.this.rule : (
+        length(r.action[0].block) == 1
+        && r.statement[0].rate_based_statement[0].limit == 300
+        && r.statement[0].rate_based_statement[0].aggregate_key_type == "IP"
+        && length(r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].field_to_match[0].uri_path) == 1
+        && [for t in r.statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].text_transformation : t.type] == ["URL_DECODE"]
+      ) if r.name == "join-rate-limit"
+    ])
+    error_message = "T-2297: the rule blocks past 300 requests per IP in 5 minutes, on the decoded path"
+  }
+
+  assert {
+    condition = alltrue([
+      for r in aws_wafv2_web_acl.this.rule : (
+        r.visibility_config[0].metric_name == "join-rate-limit"
+        && r.visibility_config[0].cloudwatch_metrics_enabled
+        && r.visibility_config[0].sampled_requests_enabled
+      ) if r.name == "join-rate-limit"
+    ])
+    error_message = "T-2297: the rule has its own metric and keeps sampled requests"
+  }
+
+  # Each row's path is decoded once, as URL_DECODE does (%2F becomes the JSON escape \u002F), then matched.
+  assert {
+    condition = alltrue([
+      for path, counted in {
+        "/v1/join/open"                                                              = true
+        "/v1/join/code"                                                              = true
+        "/v1/join/code/verify"                                                       = true
+        "/v1/join/submit"                                                            = true
+        "/v1/join/anything"                                                          = true
+        "/v1%2Fjoin%2fopen"                                                          = true
+        "/v1/join%2Fcode%2Fverify"                                                   = true
+        "/v1/%6Aoin/open"                                                            = true
+        "/join/open"                                                                 = true
+        "/join%2Fsubmit"                                                             = true
+        "/v1/institutions/0198f0a1-0000-7000-8000-000000000000/join-requests"        = false
+        "/v1/institutions/0198f0a1-0000-7000-8000-000000000000/join-requests/x/link" = false
+        "/v1/institutions/0198f0a1-0000-7000-8000-000000000000%2Fjoin-requests"      = false
+        "/v1/institutions/x/join/open"                                               = false
+        "/v1/join-requests"                                                          = false
+        "/v1/join"                                                                   = false
+        "/join"                                                                      = false
+        "/v1/joined/open"                                                            = false
+        "/v2/join/open"                                                              = false
+        "/v1/auth/otp/start"                                                         = false
+      } :
+      can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "join-rate-limit"]).statement[0].rate_based_statement[0].scope_down_statement[0].regex_match_statement[0].regex_string, jsondecode("\"${replace(path, "%", "\\u00")}\""))) == counted
+    ])
+    error_message = "T-2297: the rule counts the public join paths, with and without /v1 and with an encoded slash, and not the staff's join-requests"
+  }
+}
+
+# With every optional rule in place, no two rules share a priority.
+run "the_join_rate_rule_has_a_priority_of_its_own" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    webhook_listener  = { allowed_cidrs = ["198.51.100.0/24"] }
+    admin_host_rules  = { host = "admin.example.test", countries = ["IL"] }
+    large_body_routes = [{ host = "api.example.test", path_regex = "^/v1/x$" }]
+  }
+
+  assert {
+    condition     = contains(output.waf_rule_names, "join-rate-limit") && contains(output.waf_rule_names, "admin-country-allow-list") && length(distinct([for r in aws_wafv2_web_acl.this.rule : r.priority])) == length([for r in aws_wafv2_web_acl.this.rule : r.name])
+    error_message = "T-2297: every rule of the web ACL has its own priority"
+  }
+
+  assert {
+    condition     = length(distinct([for r in aws_wafv2_web_acl.this.rule : r.visibility_config[0].metric_name])) == length([for r in aws_wafv2_web_acl.this.rule : r.name])
+    error_message = "T-2297: every rule of the web ACL has its own metric"
+  }
+}
+
+run "join_rate_limit_takes_the_value_given" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    join_rate_limits = { per_5_minutes = 250 }
+  }
+
+  assert {
+    condition     = one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "join-rate-limit"]).statement[0].rate_based_statement[0].limit == 250
+    error_message = "T-2297: the variable sets the limit"
+  }
+}
+
+run "join_rate_rule_off" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    join_rate_limits = null
+  }
+
+  assert {
+    condition     = !contains(output.waf_rule_names, "join-rate-limit") && contains(output.waf_rule_names, "sso-rate-limit")
+    error_message = "T-2297: null leaves the join rule out and the SSO rules in"
+  }
+}
+
+run "join_rate_below_waf_minimum" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    join_rate_limits = { per_5_minutes = 9 }
+  }
+
+  expect_failures = [var.join_rate_limits]
+}
+
+run "join_rate_above_the_global_limit" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    join_rate_limits = { per_5_minutes = 2001 }
+  }
+
+  expect_failures = [var.join_rate_limits]
+}
+
+# The wiring is read from the files (a child module's resources cannot be read from a root's assert): in each environment the public load
+# balancer takes the module's default, and the internal one, the only place the variable is set, passes null.
+run "each_environment_limits_joins_on_the_public_load_balancer_only" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition = var.join_rate_limits.per_5_minutes == 300 && alltrue([for e in ["staging", "prod"] :
+      length(regexall("\nmodule \"alb\" \\{", file("envs/${e}/main.tf"))) == 1 &&
+      length(regexall("join_rate_limits\\s*=", file("envs/${e}/main.tf"))) == 1 &&
+      can(regex("\n\\s*join_rate_limits\\s*=\\s*null\n", split("\n}\n", split("\nmodule \"internal_alb\" {", file("envs/${e}/main.tf"))[1])[0]))
+    ])
+    error_message = "T-2297: envs/staging and envs/prod keep the default limit on the public load balancer and pass null on the internal one"
+  }
+}
+
 # T-1541: every listener negotiates TLS 1.3 and TLS 1.2, and TLS 1.2 only with ECDHE and AES-GCM (no CBC, no RSA key exchange). Android 7 to 9 have
 # no TLS 1.3, so the floor is 1.2 (owner decision 2026-12-14). ELBSecurityPolicy-TLS13-1-2-Res-2021-06 is the AWS policy with exactly that cipher set
 # ("Security policies for your Application Load Balancer"); the plain TLS13-1-2-2021-06 still offers four CBC suites. The deploy smoke check api-tls-modern

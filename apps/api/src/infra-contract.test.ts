@@ -514,8 +514,8 @@ describe('the WAF lets one route past the body-size rule and no other (T-0068)',
     expect(vars).toMatch(/default\s*=\s*\[\s*"AWSManagedRulesCommonRuleSet"/);
     expect(alb).toMatch(/managed_rule_group_statement\s*\{/);
     expect(alb).not.toMatch(/excluded_rule/);
-    // The only scope-downs are the two SSO rate rules' (T-1133) and the admin /auth/ rate rule's (T-1500): a managed group is never narrowed.
-    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(3);
+    // The only scope-downs are the two SSO rate rules' (T-1133), the join rate rule's (T-2297) and the admin /auth/ rate rule's (T-1500): a managed group is never narrowed.
+    expect([...alb.matchAll(/scope_down_statement\s*\{/g)]).toHaveLength(4);
     const managed = alb.slice(alb.indexOf('for_each = { for i, g in var.managed_rule_groups'), alb.indexOf('body-size-outside-exempt-host'));
     expect(managed).not.toMatch(/scope_down_statement/);
     expect([...alb.matchAll(/rule_action_override\s*"?\s*\{/g)]).toHaveLength(1);
