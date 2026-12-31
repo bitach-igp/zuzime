@@ -111,6 +111,7 @@ import type { JWK } from 'jose';
 import { OtpService } from './auth/otp.ts';
 import { AuthEventDelivery, AuthEventOutbox } from './auth/auth-events.ts';
 import { PasskeyService } from './auth/passkeys.ts';
+import { FirstSignIn } from './auth/first-sign-in.ts';
 import { RecoveryService } from './auth/recovery.ts';
 import { InMemoryIdentityRepository, type IdentityRepository } from './auth/repository.ts';
 import { SocialTokenRevoker } from './auth/social.ts';
@@ -333,7 +334,7 @@ function buildServices(o: AppOptions) {
   const authEventDelivery = new AuthEventDelivery({ db: o.db, identity, notify: () => notifyPort, clock, metrics: stdoutMetrics });
   const passkeys = new PasskeyService(authPort, identity, tokens, clock, otp, { attributable: (partyId, code) => referral.attributable(partyId, code), attributeOn: (tx, partyId, code, now) => referral.attributeOn(tx, partyId, code, now) }, authEvents);
   const stepUp = new StepUpService(authPort, identity, clock);
-  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock, () => revoker, o.db);
+  const recovery = new RecoveryService(identity, otp, passkeys, tokens, notifyPort, clock, () => revoker, o.db, () => firstSignIn);
   const ledger = new PostgresLedger(o.db);
   const accounts = new AccountService(o.db, ledger);
   const plans = new PlanService(o.db);
@@ -345,6 +346,7 @@ function buildServices(o: AppOptions) {
   const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, o.appEnv, simulatorFlipGuard(o));
   const referral = new ReferralService({ db: o.db, identity, flags });
   const pii = o.pii ?? createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  const firstSignIn = new FirstSignIn({ identity, pii, audit });
   const ceremonyRate = new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.authCeremonyRatePerMinute ?? 30 });
   // T-1485: staff ceremonies count in their own bucket (10 a minute per address), never the member one; the failure alert goes to STAFF_ALERT_EMAIL (read through orgIdp).
   let staffAuthServices: { auth: StaffAuthService; stepUp: StaffStepUpService; passkeys: StaffPasskeyService } | undefined;
