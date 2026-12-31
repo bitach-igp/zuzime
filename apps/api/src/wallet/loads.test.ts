@@ -137,6 +137,20 @@ describe('POST /loads (TST-WAL-002)', () => {
     expect((await app.services.transfers.byKey('load-kid-1'))!).toMatchObject({ fromPartyId: member, toPartyId: kid });
   });
 
+  it('a funded member is loaded when their id is sent in capitals, and another member is still refused (T-2385)', async () => {
+    const kid = uuidv7(NOW);
+    await app.services.plans.ensurePlan('club', 'Zuz');
+    const m = await app.services.memberships.create({ idempotencyKey: 'm-kid-capitals', memberPartyId: kid, funderPartyId: member, funderEmail: 'f@example.com', planCode: 'club' }, NOW);
+    await app.services.memberships.setStatus(m.id, 'active', NOW);
+    expect(kid.toUpperCase()).not.toBe(kid);
+    const r = await load({ memberPartyId: kid.toUpperCase(), method: 'card' }, 'load-kid-capitals');
+    expect(r.body).toMatchObject({ state: 'settled' });
+    expect(await available(kid)).toBe(10_000n);
+    expect((await app.services.transfers.byKey('load-kid-capitals'))!).toMatchObject({ fromPartyId: member, toPartyId: kid });
+    expect((await load({ memberPartyId: uuidv7(NOW).toUpperCase() }, 'load-stranger-capitals')).body).toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(await app.services.transfers.byKey('load-stranger-capitals')).toBeUndefined();
+  });
+
   it('a decline fails the transfer with the vendor code and posts nothing', async () => {
     const before = await available();
     const r = await load({ paymentMethodId: 'pm_declined' }, 'load-declined-1');
@@ -972,6 +986,15 @@ describe('a hosted load needs the member\'s funding account (T-0740, TST-WAL-002
     const bare = new LoadService({ db, port: t.port, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, memberships: s.memberships, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), provider: 'simulator-funding' });
     await expect(bare.request(t.party, hostedBody(t.party), 'hosted-bare-0001', NOW, { payerIp: '203.0.113.7' })).rejects.toMatchObject({ code: 'FEATURE_OFF' });
     expect(await transfersOf(t.party)).toBe(0);
+  });
+
+  it("the payer's own party id in capitals makes a hosted load their own (T-2385)", async () => {
+    const t = setup();
+    expect(t.party.toUpperCase()).not.toBe(t.party);
+    const view = await t.svc.request(t.party, hostedBody(t.party.toUpperCase()), 'hosted-capitals-1', NOW, { payerIp: '203.0.113.7' });
+    expect(view.state).toBe('settled');
+    expect(t.ensure.mock.calls[0]![0]).toMatchObject({ partyId: t.party });
+    expect((await app.services.transfers.byKey('hosted-capitals-1'))!).toMatchObject({ fromPartyId: t.party, toPartyId: t.party });
   });
 
   it('every other method passes the party id as the customer, with no account call', async () => {
@@ -3112,5 +3135,27 @@ describe('GET /loads/{id}: a member reads their own load (T-2158, TST-WAL-002, T
     const r = await read(w.id, { app: off });
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ id: w.id, state: 'settled', amount: USD_100 });
+  });
+});
+
+describe('a load names its member by a uuid (T-2385, TST-WAL-002)', () => {
+  it('a text that is no uuid is 422 on memberPartyId, for every method, with no transfer and an unspent quote', async () => {
+    await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, NOW);
+    const fx = createApp({ db, registry: host.registry, market: 'US', signingKey, identity: app.services.identity, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) }).services.fx;
+    const { quoteId } = await fx.quote(member, { from: USD_100, to: 'ILS', memberPartyId: member }, 'q-no-uuid', NOW);
+    const cases: Record<string, Record<string, unknown>> = {
+      text: { memberPartyId: 'not-an-id', quoteId, purseCurrency: 'ILS' },
+      padded: { memberPartyId: `${member} `, quoteId, purseCurrency: 'ILS' },
+      number: { memberPartyId: 7 },
+      missing: { memberPartyId: undefined },
+      hosted: { memberPartyId: 'not-an-id', method: 'hosted', consent: true },
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      const res = await load(body, `load-no-uuid-${name}`);
+      expect(res.status, name).toBe(422);
+      expect(res.body, name).toMatchObject({ code: 'VALIDATION_FAILED', field: 'memberPartyId' });
+      expect(await app.services.transfers.byKey(`load-no-uuid-${name}`), name).toBeUndefined();
+    }
+    expect((await db.query<{ spent_key: string | null }>('select spent_key from ops.fx_quote where id = $1', [quoteId])).rows[0]).toEqual({ spent_key: null });
   });
 });

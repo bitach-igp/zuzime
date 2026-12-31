@@ -143,11 +143,13 @@ export function destination(d: LegsDeps, transfer: Transfer, into: 'wallet' | 'p
 
 export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): Promise<LoadInput> {
   const b = (body ?? {}) as { memberPartyId?: unknown; amount?: unknown; method?: unknown; paymentMethodId?: unknown; purseCurrency?: unknown; consent?: unknown; enrolmentId?: unknown; quoteId?: unknown };
-  if (typeof b.memberPartyId !== 'string' || !b.memberPartyId) throw new DomainError('VALIDATION_FAILED', 'memberPartyId is required');
+  if (typeof b.memberPartyId !== 'string' || !isUuidShape(b.memberPartyId)) throw new DomainError('VALIDATION_FAILED', 'memberPartyId must be a uuid', { field: 'memberPartyId' });
+  // In lower case, as the database writes an id: it is compared as text from here on (T-2385).
+  const memberPartyId = b.memberPartyId.toLowerCase();
   if (b.method === 'ach' && !(await d.flags.isOn(ACH_FLAG))) throw new DomainError('FEATURE_OFF', 'Bank loads are not enabled');
   // `hosted` is accepted only here, behind funding.ach (B2) and the account gate; consent is T-1430; the payer's IP is read from the connection by the route.
   if (b.method === 'hosted') {
-    if (b.memberPartyId !== payerPartyId) throw new DomainError('FORBIDDEN', 'You can load your own purse with a hosted payment');
+    if (memberPartyId !== payerPartyId) throw new DomainError('FORBIDDEN', 'You can load your own purse with a hosted payment');
     if (!(await d.flags.isOn(ACH_FLAG))) throw new DomainError('FEATURE_OFF', 'Payment-page loads are not enabled');
     if (!d.hostedPayer && (!d.fundingAccounts || !d.details)) throw new DomainError('FEATURE_OFF', 'Hosted loads are not enabled');
     if (b.consent !== true) throw new DomainError('VALIDATION_FAILED', 'Confirm that you agree to pay on the payment page', { field: 'consent' });
@@ -169,10 +171,10 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
   if (b.paymentMethodId !== undefined && typeof b.paymentMethodId !== 'string') throw new DomainError('VALIDATION_FAILED', 'paymentMethodId must be a string');
   if (b.purseCurrency !== undefined && !PURSE_CURRENCIES.includes(b.purseCurrency as Currency)) throw new DomainError('VALIDATION_FAILED', `purseCurrency must be one of ${PURSE_CURRENCIES.join(', ')}`);
   if (b.quoteId !== undefined && (typeof b.quoteId !== 'string' || !b.quoteId)) throw new DomainError('VALIDATION_FAILED', 'quoteId must be a string', { field: 'quoteId' });
-  await assertMayLoad(d.memberships, payerPartyId, b.memberPartyId);
+  await assertMayLoad(d.memberships, payerPartyId, memberPartyId);
   return {
     payerPartyId,
-    memberPartyId: b.memberPartyId,
+    memberPartyId,
     method: b.method as FundingMethod,
     amount,
     ...(typeof b.paymentMethodId === 'string' ? { paymentMethodId: b.paymentMethodId } : {}),
