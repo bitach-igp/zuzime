@@ -99,7 +99,7 @@ let feeBatch = '';
 const feeItem = uuidv7(NOW);
 const memberId = uuidv7(NOW);
 
-const allowance = (): Call => ({ method: 'POST', url: `/institutions/${IL}/allowance-runs`, body: { scheduleId, date: '2026-11-12', dryRun: false } });
+const allowance = (): Call => ({ method: 'POST', url: `/institutions/${IL}/allowance-runs`, body: { scheduleId, date: '2026-11-12', dryRun: false, expected: { memberCount: 1, total: { minor: '100', currency: 'ILS' } } } });
 const newSchedule = (): Call => ({ method: 'POST', url: `/institutions/${IL}/allowance-schedules`, body: { name: 'Weekly', amount: { minor: '100', currency: 'ILS' }, cadence: 'weekly', cohort: { kind: 'all' } } });
 const fees = (): Call => ({ method: 'POST', url: `/institutions/${IL}/fee-items`, body: { description: 'Tuition', amount: { minor: '100', currency: 'ILS' }, dueDate: '2026-12-01', members: { kind: 'all' } } });
 
@@ -276,7 +276,7 @@ describe('a write that moves or orders money reads the row again before it write
 
   it('a run refused after its preview leaves the preview row and nothing else', async () => {
     await row(me, IL, 'finance');
-    const call = { ...allowance(), body: { scheduleId, date: '2026-11-19', dryRun: false } };
+    const call = { ...allowance(), body: { ...(allowance().body as object), date: '2026-11-19' } };
     const [before, seen] = [await written(), await previews()];
     duringRequest('stepUp', () => row(me, IL, 'staff'));
     expect(answer(await send(me.as.finance, call, true))).toMatchObject({ status: 403, code: 'FORBIDDEN' });
@@ -295,7 +295,7 @@ describe('a write that moves or orders money reads the row again before it write
   it('the second approval of an allowance run is refused to a person whose row no longer says finance, and is not recorded', async () => {
     const id = uuidv7();
     await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Large', 600000, 'ILS', 'weekly', '[]', $3)`, [id, IL, second.partyId]);
-    const call: Call = { method: 'POST', url: `/institutions/${IL}/allowance-runs`, body: { scheduleId: id, date: '2026-11-13', dryRun: false } };
+    const call: Call = { method: 'POST', url: `/institutions/${IL}/allowance-runs`, body: { scheduleId: id, date: '2026-11-13', dryRun: false, expected: { memberCount: 1, total: { minor: '600000', currency: 'ILS' } } } };
     await row(second, IL, 'finance');
     expect((await send(second.as.finance, call, true)).body).toMatchObject({ status: 'awaiting_second_approval' });
     await row(me, IL, 'finance');

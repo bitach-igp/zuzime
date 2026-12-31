@@ -13,7 +13,7 @@ import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, 
 import { memoryAdminData } from './memory.ts';
 import { loadGrantActivity } from '../customers/grant-activity.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, AddonResolutionOutcomeUnknownError, ClosureRefundOutcomeUnknownError, PayoutEndOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, AddonResolutionOutcomeUnknownError, ClosureRefundOutcomeUnknownError, PayoutEndOutcomeUnknownError, TopUpEndOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -764,6 +764,39 @@ describe('adding a person to a KYB record (T-1796)', () => {
     expect(bodies).toEqual([{ ...person, partyId: ACCOUNT }, person]);
     await expect(data.addKybPerson(INST, { ...person, partyId: ACCOUNT }, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
     expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.partyId, p.kycTier, p.replaced])).toEqual([['p-1', false, undefined, undefined, true], ['p-2', true, ACCOUNT, 'T2', undefined]]);
+  });
+
+  it('T-2346: records the bank’s identity check with the form key, with and without a reference; a refusal names its field; the record says whether it counts', async () => {
+    const PERSON = '01932e5a-0000-7000-8000-0000000000c1';
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const refusal = (field: string) => Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', field }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+    const identityCheck = { id: 'i-1', personId: PERSON, reference: 'BNK-77', note: 'Folder 4', recordedBy: 'cmp-1', recordedAt: '2026-12-31T09:00:00Z', counts: false };
+    const people = [{ id: PERSON, fullName: 'Dov Example', roles: ['control'], identityCheck }, { id: 'p-2', fullName: 'Noa Example', roles: ['board'] }];
+    const answers = [
+      Response.json(identityCheck, { status: 201 }),
+      Response.json(identityCheck, { status: 201 }),
+      refusal('personId'),
+      refusal('note'),
+      Response.json({ institutionId: INST, decision: { status: 'needs_more_info', reasons: [] }, people, checks: [], blocking: [] }),
+    ];
+    const seen: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.body) seen.push({ method: init.method, path: url.pathname + url.search, key: new Headers(init.headers).get('idempotency-key'), body: JSON.parse(String(init.body)) });
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const bare = { personId: PERSON, note: 'Folder 4' };
+    const path = `/v1/admin/institutions/${INST}/kyb/identity-checks`;
+    await data.recordKybIdentityCheck(INST, { ...bare, reference: 'BNK-77' }, 'form-key-1', WHO, NOW);
+    await data.recordKybIdentityCheck(INST, bare, 'form-key-2', WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path, key: 'form-key-1', body: { ...bare, reference: 'BNK-77' } },
+      { method: 'POST', path, key: 'form-key-2', body: bare },
+    ]);
+    for (const field of ['personId', 'note']) await expect(data.recordKybIdentityCheck(INST, bare, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field });
+    expect((await data.getKyb(INST, WHO))!.people.map((p) => p.identityCheck)).toEqual([{ reference: 'BNK-77', note: 'Folder 4', recordedAt: '2026-12-31T09:00:00Z', counts: false }, undefined]);
   });
 
   it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {
@@ -2432,6 +2465,156 @@ describe('the held payout calls (T-2165, TST-PO-002, TST-ADM-002, TST-ADM-005)',
   });
 });
 
+describe('the per-diem load calls (T-2392, TST-WAL-016, TST-ADM-005)', () => {
+  const WHO = { subject: 'fin-1', roles: ['finance'] };
+  const NOW = new Date('2026-12-31T09:00:00Z');
+  const ID = '01932e5a-0000-7000-8000-00000000fd01';
+  const PROPOSAL = '01932e5a-0000-7000-8000-00000000ab01';
+  const big = { minor: '9007199254740993', currency: 'ILS' };
+  const usd = { minor: '9007199254740995', currency: 'USD' };
+  const proposal = { id: PROPOSAL, loadId: ID, outcome: 'topup_paid', reference: 'REF-1', paidOn: '2026-12-30', attempt: 1, status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-2', expiresAt: '2027-01-07T00:00:00Z', loadState: 'pending' };
+  const attempt = { number: 1, state: 'submitted', memo: `topup:${ID}:1` };
+  const wire = { id: ID, amount: big, createdAt: '2026-12-29T08:00:00Z', topUp: usd, attempt, returned: true, returnCode: 'returned', onlyBankCanEnd: false, endableFrom: '2026-12-30T09:00:00Z' };
+  const base = { loadId: ID, market: 'US' as const, key: 'form-key-1' };
+  const paid = { ...base, outcome: 'topup_paid' as const, reference: 'REF-1', paidOn: '2026-12-30' };
+  const calls: { method: string; host: string; path: string; body: unknown; idem: string | null; stepUp: string | null; timed: boolean }[] = [];
+  let answer: (host: string) => Promise<Response>;
+  const make = async () => {
+    calls.length = 0;
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    return httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers);
+        const u = new URL(String(url));
+        calls.push({ method: init?.method ?? 'GET', host: u.host.slice(0, 6), path: `${u.pathname.replace(/^\/v1/, '')}${u.search}`, body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), timed: init?.signal instanceof AbortSignal });
+        return answer(u.host.slice(0, 6));
+      },
+    });
+  };
+  const writes = (data: AdminData) => [() => data.proposeTopUpEnd(paid, WHO, NOW), () => data.approveTopUpEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW), () => data.rejectTopUpEnd({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)];
+
+  it('lists each market’s loads field by field, the amounts exact, and pages one market', async () => {
+    const data = await make();
+    answer = async (host) => Response.json(host === 'api-il' ? { items: [] } : { items: [{ ...wire, proposal, holderName: 'Someone' }], nextCursor: 'c2' });
+    const { loadId: _l, status: _s, approvals: _a, required: _r, loadState: _ls, ...shown } = proposal;
+    expect(await data.listTopUpEnds({}, WHO)).toEqual({ markets: [{ market: 'IL', items: [] }, { market: 'US', items: [{ ...wire, market: 'US', amount: { minor: 9007199254740993n, currency: 'ILS' }, topUp: { minor: 9007199254740995n, currency: 'USD' }, proposal: shown }], nextCursor: 'c2' }] });
+    expect(calls.map((c) => [c.method, c.host, c.path]).sort((a, b) => a[1]!.localeCompare(b[1]!))).toEqual([['GET', 'api-il', '/admin/loads/topup-ends'], ['GET', 'api-us', '/admin/loads/topup-ends']]);
+    calls.length = 0;
+    await data.listTopUpEnds({ market: 'US', cursor: 'c2' }, WHO);
+    expect(calls.map((c) => [c.host, c.path])).toEqual([['api-us', '/admin/loads/topup-ends?cursor=c2']]);
+    // A load with none of the optional fields: nothing is filled in for it.
+    const bare = { id: ID, amount: big, createdAt: '2026-12-29T08:00:00Z', returned: false, onlyBankCanEnd: true };
+    answer = async () => Response.json({ items: [bare] });
+    expect((await data.listTopUpEnds({ market: 'US' }, WHO)).markets[0]!.items[0]).toStrictEqual({ ...bare, market: 'US', amount: { minor: 9007199254740993n, currency: 'ILS' } });
+  });
+
+  it('a market that does not answer is unread, never empty; a role the API turns down is said as that', async () => {
+    const data = await make();
+    for (const a of [async () => new Response('gateway', { status: 502 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ items: [{}] }), async () => Promise.reject(new TypeError('x'))]) {
+      answer = async (host) => (host === 'api-il' ? a() : Response.json({ items: [wire] }));
+      const { markets } = await data.listTopUpEnds({}, WHO);
+      expect(markets[0]).toEqual({ market: 'IL', items: [], unread: true });
+      expect(markets[1]!.items).toHaveLength(1);
+    }
+    answer = async () => problemOf(403, 'FORBIDDEN', 'x');
+    await expect(data.listTopUpEnds({ market: 'IL' }, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    answer = async () => problemOf(401, 'UNAUTHENTICATED', 'x');
+    await expect(data.listTopUpEnds({ market: 'IL' }, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'session' });
+  });
+
+  it('writes to the load’s market with the form key and the step-up, a decision naming its proposal', async () => {
+    const data = await make();
+    answer = async () => Response.json(proposal, { status: 201 });
+    expect(await data.proposeTopUpEnd(paid, WHO, NOW)).toEqual({ id: PROPOSAL, status: 'awaiting_second_approval', outcome: 'topup_paid', loadState: 'pending' });
+    answer = async () => Response.json({ ...proposal, outcome: 'paid_by_hand' }, { status: 201 });
+    await data.proposeTopUpEnd({ ...paid, outcome: 'paid_by_hand' }, WHO, NOW);
+    answer = async () => Response.json({ ...proposal, outcome: 'payer_repaid' }, { status: 201 });
+    await data.proposeTopUpEnd({ ...base, outcome: 'payer_repaid' }, WHO, NOW);
+    answer = async () => Response.json({ ...proposal, status: 'approved', loadState: 'settled' });
+    expect((await data.approveTopUpEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW)).loadState).toBe('settled');
+    answer = async () => Response.json(proposal);
+    expect((await data.approveTopUpEnd({ ...base, proposalId: PROPOSAL }, WHO, NOW)).status).toBe('awaiting_second_approval');
+    answer = async () => Response.json({ ...proposal, status: 'rejected' });
+    expect((await data.rejectTopUpEnd({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)).status).toBe('rejected');
+    const at = `/admin/loads/${ID}/topup-end-proposals`;
+    expect(calls.map((c) => [c.method, c.host, c.path, c.idem, c.stepUp, c.timed, c.body])).toEqual([
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'topup_paid', reference: 'REF-1', paidOn: '2026-12-30' }],
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'paid_by_hand', reference: 'REF-1', paidOn: '2026-12-30' }],
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'payer_repaid' }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/reject`, 'form-key-1', 'su', true, { proposalId: PROPOSAL, reason: 'r' }],
+    ]);
+  });
+
+  it('a write with no clear answer, or an answer that is not the one asked for, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ ...proposal, loadId: PROPOSAL, status: 'approved' })]) {
+      answer = a;
+      for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(TopUpEndOutcomeUnknownError);
+    }
+    answer = async () => Response.json({ ...proposal, id: ID, status: 'approved' });
+    for (const call of writes(data).slice(1)) await expect(call()).rejects.toBeInstanceOf(TopUpEndOutcomeUnknownError);
+    answer = async () => Response.json(proposal);
+    await expect(writes(data)[2]!()).rejects.toBeInstanceOf(TopUpEndOutcomeUnknownError);
+    answer = async () => Response.json({ ...proposal, outcome: 'payer_repaid' });
+    await expect(writes(data)[0]!()).rejects.toBeInstanceOf(TopUpEndOutcomeUnknownError);
+  });
+
+  it('the API’s refusals are told apart, each by a reason or a text the API has', async () => {
+    const data = await make();
+    const api = ['wallet/per-diem-topup-end.ts', 'approvals/service.ts'].map((f) => fs.readFileSync(new URL(`../../../api/src/${f}`, import.meta.url), 'utf8')).join('');
+    const refused = (status: number, code: string, detail: string, extra: Record<string, unknown> = {}) => Response.json({ type: 'about:blank', title: code, status, code, detail, ...extra }, { status, headers: { 'content-type': 'application/problem+json' } });
+    // Every reason the API refuses with is one the console tells apart: the list is read from its source.
+    const reasons = [...new Set([...api.matchAll(/refuse\('([a-z_]+)'/g)].map((m) => m[1]!))];
+    expect(reasons.length).toBeGreaterThanOrEqual(12);
+    for (const reason of reasons) {
+      answer = async () => refused(409, 'IDEMPOTENCY_CONFLICT', 'x', { reason });
+      for (const call of writes(data)) await expect(call(), reason).rejects.toMatchObject({ code: 'CONFLICT', field: reason });
+    }
+    answer = async () => refused(409, 'IDEMPOTENCY_CONFLICT', 'x', { reason: 'something_else' });
+    await expect(writes(data)[0]!()).rejects.toMatchObject({ code: 'CONFLICT', field: undefined });
+    const inSource = (text: string) => text.replace('already rejected', 'already ${r.status}').replace('1 to 64 letters', '1 to ${MAX_REFERENCE} letters').replace('at most 500 characters', 'at most ${MAX_REASON} characters');
+    for (const [status, code, detail, mapped] of [
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already rejected', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request expired', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+      [403, 'FORBIDDEN', 'A different finance member decides this proposal', { code: 'FORBIDDEN', field: 'own' }],
+      [422, 'VALIDATION_FAILED', 'reference must not be an account or card number', { code: 'INVALID', field: 'reference_account' }],
+      [422, 'VALIDATION_FAILED', 'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes', { code: 'INVALID', field: 'reference_shape' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is a day from the day of the load to today', { code: 'INVALID', field: 'paid_on_range' }],
+      [422, 'VALIDATION_FAILED', 'paidOn is the day it was paid, as yyyy-mm-dd', { code: 'INVALID', field: 'paid_on_format' }],
+      [422, 'VALIDATION_FAILED', 'reference and paidOn say how and when the payer was repaid', { code: 'INVALID', field: 'repayment' }],
+      [422, 'VALIDATION_FAILED', 'reason must not quote an account or card number', { code: 'INVALID', field: 'reason_account' }],
+      [422, 'VALIDATION_FAILED', 'reason is required, at most 500 characters', { code: 'INVALID', field: 'reason_length' }],
+    ] as const) {
+      expect(api, detail).toContain(inSource(detail));
+      answer = async () => problemOf(status, code, detail);
+      for (const call of writes(data)) await expect(call()).rejects.toMatchObject(mapped);
+    }
+    for (const [status, code, mapped] of [
+      [401, 'UNAUTHENTICATED', { code: 'FORBIDDEN', field: 'session' }],
+      [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      for (const call of writes(data)) {
+        const e = await call().catch((x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(TopUpEndOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+});
+
 /** A `fetch` that never answers; `sent` resolves when a request reaches it. */
 function silentApi() {
   let reached: () => void = () => undefined;
@@ -2508,6 +2691,7 @@ describe('an answer that is unclear (T-2203, TST-ADM-004, TST-INS-011)', () => {
     () => d.decideKyb(INST, { status: 'rejected', reasons: ['r'], key: 'form-key-2' }, WHO, NOW),
     () => d.approveKybDecision('a1', WHO, NOW),
     () => d.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW),
+    () => d.recordKybIdentityCheck(INST, { personId: 'p-1', note: 'n' }, 'form-key-3', WHO, NOW),
   ];
   const thrown = async (call: () => Promise<unknown>) => call().then(() => 'answered', (e: unknown) => e);
 

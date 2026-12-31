@@ -9,7 +9,7 @@ import KybPage from '../../app/institutions/[id]/kyb/page.tsx';
 import { memoryAdminData } from '../data/memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
-import { accountChoices, blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords, subjectOf } from './kyb.ts';
+import { accountChoices, bankCheckChoices, bankCheckProblemWords, bankCheckWords, blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, kybRetryPage, parseBankCheckForm, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords, subjectOf } from './kyb.ts';
 
 const session = vi.hoisted(() => ({ actor: undefined as unknown, data: undefined as unknown }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -34,7 +34,7 @@ describe('KYB review (T-0926)', () => {
       'The institution has not been screened against the sanctions lists.',
       'Rivka Example has not been screened for politically exposed persons.',
       'A potential sanctions match on Rivka Example waits for compliance to dispose of it.',
-      'Rivka Example is a control person linked to a Zuz account whose T2 identity check is not approved.',
+      'Rivka Example is a control person linked to a Zuz account whose T2 identity check is not approved. Record the bank’s identity check of them, or have the T2 of the linked account approved.',
       'Name at least one control person.',
       'A politically exposed person is a true match, so an approval must be rated high risk.',
     ]);
@@ -411,8 +411,8 @@ describe('a person linked to their Zuz account (T-2310, TST-INS-011)', () => {
 
   it('says which of the two a control person lacks: the account, or its T2 check', () => {
     const k = record({ people: [person('p-t0', { linked: true }), person('p-t1', { linked: true, kycTier: 'T1' }), person('p-none')] });
-    expect(blockingWords(k, 'control_person_not_t2:p-none')).toBe('Dov Example is a control person not linked to a Zuz account. Add them again with the same name and roles, and their account.');
-    for (const id of ['p-t0', 'p-t1']) expect(blockingWords(k, `control_person_not_t2:${id}`)).toBe('Dov Example is a control person linked to a Zuz account whose T2 identity check is not approved.');
+    expect(blockingWords(k, 'control_person_not_t2:p-none')).toBe('Dov Example is a control person not linked to a Zuz account. Record the bank’s identity check of them, or add them again with the same name and roles and a linked account whose T2 is approved.');
+    for (const id of ['p-t0', 'p-t1']) expect(blockingWords(k, `control_person_not_t2:${id}`)).toBe('Dov Example is a control person linked to a Zuz account whose T2 identity check is not approved. Record the bank’s identity check of them, or have the T2 of the linked account approved.');
   });
 
   it('offers the active staff only, by masked phone and role', () => {
@@ -513,5 +513,168 @@ describe('a person linked to their Zuz account (T-2310, TST-INS-011)', () => {
     }
     for (const partyId of ['nope', '01932e5a-0000-7000-8000-0000000000ff']) await expect(data.addKybPerson(YESHIVA_ID, { ...input, partyId }, 'form-key-2', CLEO, NOW)).rejects.toMatchObject({ code: 'INVALID', field: 'partyId' });
     expect((await data.getKyb(YESHIVA_ID, CLEO))!.people).toHaveLength(3);
+  });
+});
+
+describe('the bank’s identity check of a control person (T-2346, TST-INS-011)', () => {
+  const NOA = '01932e5a-0000-7000-8000-000000000001';
+  const DANA = '01932e5a-0000-7000-8000-000000000002';
+  const NOW = new Date('2026-12-31T09:00:00Z');
+  const second: AdminActor = { subject: 'staff-compliance-2', roles: ['compliance'] };
+  const input = { personId: 'kyb-p-1', reference: 'BNK-77', note: 'Compliance folder, letter 4' };
+  const FORM = 'aria-label="Record the bank’s identity check"';
+  let data: AdminData;
+  beforeEach(async () => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+    await data.disposeKybCheck('kyb-c-sanctions-kyb-p-2', 'false_positive', 'Another person', CLEO, NOW);
+  });
+  const check = (over: object = {}) => ({ note: 'Folder 4', recordedAt: '2026-12-31T09:00:00Z', counts: true, ...over });
+  const person = (id: string, over: Partial<KybView['people'][number]> = {}): KybView['people'][number] => ({ id, fullName: 'Dov Example', roles: ['control'], linked: false, ...over });
+  const blocking = async () => (await data.getKyb(YESHIVA_ID, CLEO))!.blocking;
+  const form = (html: string) => html.slice(html.indexOf(FORM), html.indexOf('</form>', html.indexOf(FORM)));
+
+  it('offers a control person whose entry stands, with no approved T2 and no check that counts', () => {
+    const people = [
+      person('none'),
+      person('t1', { linked: true, kycTier: 'T1' }),
+      person('ended', { identityCheck: check({ counts: false }) }),
+      person('t2', { linked: true, kycTier: 'T2' }),
+      person('counts', { identityCheck: check() }),
+      person('replaced', { replaced: true }),
+      person('board', { roles: ['board', 'signatory'] }),
+    ];
+    expect(bankCheckChoices({ people }).map((p) => p.id)).toEqual(['none', 't1', 'ended']);
+  });
+
+  it('checks the form first, each problem in words; the reference is optional', () => {
+    const problems = (over: object) => parseBankCheckForm({ ...input, ...over });
+    expect(problems({ personId: undefined })).toEqual({ ok: false, problems: ['person'] });
+    expect(problems({ reference: 'a'.repeat(201) })).toEqual({ ok: false, problems: ['reference_long'] });
+    expect(problems({ note: '   ' })).toEqual({ ok: false, problems: ['note'] });
+    expect(problems({ note: 'a'.repeat(501) })).toEqual({ ok: false, problems: ['note_long'] });
+    expect(problems({ personId: ' ', reference: undefined, note: undefined })).toEqual({ ok: false, problems: ['person', 'note'] });
+    expect(problems({ reference: ` ${'א'.repeat(200)} `, note: ` ${'א'.repeat(500)} ` })).toEqual({ ok: true, input: { personId: 'kyb-p-1', reference: 'א'.repeat(200), note: 'א'.repeat(500) } });
+    for (const reference of [undefined, '', '  ']) expect(problems({ reference })).toEqual({ ok: true, input: { personId: 'kyb-p-1', note: input.note } });
+    expect((['person', 'reference_long', 'note', 'note_long'] as const).map(bankCheckProblemWords)).toEqual([
+      'Choose the control person the bank checked.',
+      'The bank’s reference is at most 200 characters.',
+      'Say where the evidence is kept.',
+      'The note is at most 500 characters.',
+    ]);
+  });
+
+  it('says of a check when it was, its reference and note, and whether it counts', () => {
+    expect(bankCheckWords(person('a', { identityCheck: check({ reference: 'BNK-77' }) }))).toBe('Bank’s identity check, 2026-12-31 · reference BNK-77 · Folder 4 · counts for the next approval');
+    expect(bankCheckWords(person('a', { identityCheck: check({ counts: false }) }))).toBe('Bank’s identity check, 2026-12-31 · Folder 4 · ended by a decision: the next approval needs a new one');
+    expect(bankCheckWords(person('a', { replaced: true, identityCheck: check() }))).toBe('Bank’s identity check, 2026-12-31 · Folder 4 · does not count for the entry that replaced this one');
+    expect(bankCheckWords(person('a'))).toBeUndefined();
+  });
+
+  it('shows the form to compliance only, with no upload, and support reads the check', async () => {
+    const html = form(await render());
+    expect(html).toContain('<option value="kyb-p-1">Rivka Example · control, signatory</option>');
+    expect(html).not.toContain('kyb-p-2');
+    expect(html).toMatch(/name="key" value="[0-9a-f-]{36}"/);
+    expect(html).toContain('Never enter an identity document or its number');
+    expect(html).not.toContain('type="file"');
+    await data.recordKybIdentityCheck(YESHIVA_ID, input, 'form-key-1', CLEO, NOW);
+    session.actor = SAM;
+    const support = await render();
+    expect(support).not.toContain(FORM);
+    expect(support).toContain('reference BNK-77 · Compliance folder, letter 4 · counts for the next approval');
+  });
+
+  it('records from the form with nothing typed in the address; a double submit records once; the text is escaped', async () => {
+    const fields: [string, string][] = [['personId', 'kyb-p-1'], ['reference', 'BNK-77'], ['note', '<b>Folder</b> 4'], ['key', 'form-key-1']];
+    for (let i = 0; i < 2; i++) expect(await send('record-bank-check', fields)).toEqual(back('done=bank_check_recorded'));
+    expect((await data.auditLog()).filter((e) => e.action === 'institution.kyb.identity_check')).toHaveLength(1);
+    const html = await render({ done: 'bank_check_recorded' });
+    expect(html).toContain('reference BNK-77 · &lt;b&gt;Folder&lt;/b&gt; 4 · counts for the next approval');
+    expect(html).not.toContain('<b>Folder');
+    expect(html).toContain('No control person needs a bank’s check now');
+    expect(html).toContain('Nothing blocks an approval');
+    expect(await send('record-bank-check', [['personId', 'kyb-p-1'], ['note', 'Other'], ['key', 'form-key-1']])).toEqual(back('error=BANK_CHECK_CONFLICT'));
+    expect(kybErrorWords('BANK_CHECK_CONFLICT')).toContain('already recorded a check with other details');
+    expect(await send('record-bank-check', [['reference', 'S'.repeat(201)], ['key', 'form-key-2']])).toEqual(back('bank=person,reference_long,note'));
+    expect(await render({ bank: 'person,reference_long,note' })).toContain(bankCheckProblemWords('reference_long'));
+  });
+
+  it('puts a refusal in words by its field, and offers an unclear answer again under the same key', async () => {
+    const fields: [string, string][] = [['personId', 'kyb-p-1'], ['reference', 'BNK-77'], ['note', 'Folder 4'], ['key', 'form-key-1']];
+    const failing = (e: Error) => { session.data = { ...data, recordKybIdentityCheck: async () => Promise.reject(e) }; };
+    for (const [e, code] of [
+      [new AdminDataError('INVALID', 'Folder 4', 'personId'), 'BANK_CHECK_PERSON'],
+      [new AdminDataError('NOT_FOUND', 'x'), 'BANK_CHECK_PERSON'],
+      [new AdminDataError('INVALID', 'Folder 4', 'note'), 'BANK_CHECK_INVALID'],
+      [new AdminDataError('CONFLICT', 'x', 'rate'), 'RATE_LIMITED'],
+    ] as const) {
+      failing(e);
+      expect(await send('record-bank-check', fields)).toEqual(back(`error=${code}`));
+    }
+    expect(kybErrorWords('BANK_CHECK_PERSON')).toContain('a control person whose entry was not replaced');
+    expect(kybErrorWords('BANK_CHECK_INVALID')).toContain('The check was not recorded');
+    failing(new KybOutcomeUnknownError('no answer'));
+    const res = await POST(new Request('https://admin.example/actions', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams([['action', 'record-bank-check'], ...fields]) }), { params: Promise.resolve({ id: YESHIVA_ID }) });
+    expect([res.status, res.headers.get('location')]).toEqual([503, null]);
+    const page = await res.text();
+    for (const [name, value] of [['action', 'record-bank-check'], ...fields]) expect(page).toContain(`name="${name}" value="${value}"`);
+    // The first attempt was recorded after all: the same entry, sent again, is answered and records no second one.
+    session.data = data;
+    await data.recordKybIdentityCheck(YESHIVA_ID, { personId: 'kyb-p-1', reference: 'BNK-77', note: 'Folder 4' }, 'form-key-1', CLEO, NOW);
+    expect(await send('record-bank-check', fields)).toEqual(back('done=bank_check_recorded'));
+  });
+
+  it('the approval opens once the last control person has a check, and closes again after the decision', async () => {
+    await data.addKybPerson(YESHIVA_ID, { fullName: 'Dov Example', roles: ['control'] }, 'person-key-1', CLEO, NOW);
+    for (const kind of ['sanctions', 'pep'] as const) await data.recordKybCheck(YESHIVA_ID, { kind, personId: 'kyb-p-3', result: 'clear', evidenceRef: 'e' }, CLEO, NOW);
+    expect(await blocking()).toEqual(['control_person_not_t2:kyb-p-1', 'control_person_not_t2:kyb-p-3']);
+    await data.recordKybIdentityCheck(YESHIVA_ID, input, 'form-key-1', CLEO, NOW);
+    expect(await blocking()).toEqual(['control_person_not_t2:kyb-p-3']);
+    await data.recordKybIdentityCheck(YESHIVA_ID, { personId: 'kyb-p-3', note: 'n' }, 'form-key-2', CLEO, NOW);
+    expect(await blocking()).toEqual([]);
+    const approve = { status: 'approved' as const, risk: 'low' as const, reasons: [], key: 'decide-key-1' };
+    expect(await data.decideKyb(YESHIVA_ID, approve, CLEO, NOW)).toBe('decided');
+    expect(await blocking()).toEqual(['control_person_not_t2:kyb-p-1', 'control_person_not_t2:kyb-p-3']);
+    // A repeat of the decision answers it, although the decision ended the checks; another key asks for a new decision.
+    expect(await data.decideKyb(YESHIVA_ID, approve, CLEO, NOW)).toBe('decided');
+    await expect(data.decideKyb(YESHIVA_ID, { ...approve, risk: 'medium' }, CLEO, NOW)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.decideKyb(YESHIVA_ID, { ...approve, key: 'decide-key-2' }, CLEO, NOW)).rejects.toMatchObject({ code: 'INVALID' });
+    expect((await data.auditLog()).filter((e) => e.action === 'institution.kyb.decide')).toHaveLength(1);
+    expect(await render()).toContain('ended by a decision');
+  });
+
+  it('the memory binding: a refusal ends a check; a high-risk proposal does not, its second approval does', async () => {
+    await data.recordKybIdentityCheck(YESHIVA_ID, input, 'form-key-1', CLEO, NOW);
+    await data.decideKyb(YESHIVA_ID, { status: 'needs_more_info', reasons: ['r'], key: 'decide-key-1' }, CLEO, NOW);
+    expect(await blocking()).toEqual(['control_person_not_t2:kyb-p-1']);
+    await data.recordKybIdentityCheck(YESHIVA_ID, input, 'form-key-2', CLEO, NOW);
+    await data.decideKyb(YESHIVA_ID, { status: 'approved', risk: 'high', reasons: [], key: 'decide-key-2' }, CLEO, NOW);
+    const k = (await data.getKyb(YESHIVA_ID, second))!;
+    expect(k.blocking).toEqual([]);
+    await data.approveKybDecision(k.pendingApproval!.id, second, NOW);
+    expect(await blocking()).toEqual(['control_person_not_t2:kyb-p-1']);
+  });
+
+  it('the memory binding: compliance only, a control person whose entry stands, and a key bound to the whole entry', async () => {
+    data = memoryAdminData({ t2People: [NOA] });
+    const put = (over: object, key = 'form-key-1', by = CLEO, id = YESHIVA_ID) => data.recordKybIdentityCheck(id, { ...input, ...over }, key, by, NOW);
+    await expect(put({}, 'form-key-1', SAM)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(put({}, 'form-key-1', CLEO, 'other')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(put({ personId: 'kyb-p-9' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(put({ personId: 'kyb-p-2' })).rejects.toMatchObject({ code: 'INVALID', field: 'personId' });
+    await expect(put({ note: ' ' })).rejects.toMatchObject({ code: 'INVALID', field: 'note' });
+    await expect(put({ reference: 'a'.repeat(201) })).rejects.toMatchObject({ code: 'INVALID', field: 'reference' });
+    await expect(put({}, 'short')).rejects.toMatchObject({ code: 'INVALID' });
+    await put({});
+    await put({});
+    for (const changed of [{ note: 'Other' }, { reference: undefined }]) await expect(put(changed)).rejects.toMatchObject({ code: 'CONFLICT' });
+    // A check on an entry that is replaced later does not count for the entry that took its place.
+    await data.addKybPerson(YESHIVA_ID, { fullName: 'Dov Example', roles: ['control'] }, 'person-key-1', CLEO, NOW);
+    await put({ personId: 'kyb-p-3' }, 'form-key-2');
+    await data.addKybPerson(YESHIVA_ID, { fullName: 'Dov Example', roles: ['control'], partyId: DANA }, 'person-key-2', CLEO, NOW);
+    expect(await blocking()).toContain('control_person_not_t2:kyb-p-4');
+    await expect(put({ personId: 'kyb-p-3' }, 'form-key-3')).rejects.toMatchObject({ code: 'INVALID', field: 'personId' });
   });
 });

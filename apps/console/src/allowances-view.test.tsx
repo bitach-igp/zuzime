@@ -8,9 +8,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ landing: '', refresh: vi.fn(), push: vi.fn() }));
+const state = vi.hoisted(() => ({ language: 'en', landing: '', refresh: vi.fn(), push: vi.fn() }));
 vi.mock('next/headers', () => ({
-  headers: async () => ({ get: (n: string) => (n === 'x-zuz-console-landing' ? state.landing : n === 'x-zuz-console-access' ? 'access-tok' : null) }),
+  headers: async () => ({ get: (n: string) => (n === 'x-zuz-console-landing' ? state.landing : n === 'x-zuz-console-access' ? 'access-tok' : n === 'accept-language' ? state.language : null) }),
   cookies: async () => ({ get: () => undefined }),
 }));
 vi.mock('next/navigation', () => ({
@@ -30,6 +30,7 @@ import AllowancesPage from '../app/allowances/page.tsx';
 import { ApproveButton, RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
 import { API_TIMEOUT_MS, WRITE_TIMEOUT_MS } from './api.ts';
+import { fmt } from './allowances.ts';
 import { COPY, t, type CopyKey, type Locale } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 
@@ -40,11 +41,15 @@ const ils = (minor: string) => ({ minor, currency: 'ILS' as const });
 const preview = { workflowId: `allowance:${SCHEDULE}:${DATE}`, status: 'preview', memberCount: 1, total: ils('20000'), rows: [{ memberName: 'Student', amount: ils('20000') }] };
 const waiting = (scheduleId: string) => ({ workflowId: `allowance:${scheduleId}:${DATE}`, scheduleId, scheduleName: 'Weekly', runDate: DATE, status: 'awaiting_second_approval', memberCount: 1, total: ils('600000'), paidTotal: ils('0'), paid: 0, failed: 0, pending: 0, approvedBy: [], requestedByMe: false });
 
+const ASKED = { memberCount: 1, total: ils('600000') };
+
 /** What a `fetch` answers for a call that is not a preview: a reply, or nothing at all. */
 type Reply = { status: number; body: unknown } | 'silent';
 let reply: Reply = 'silent';
 let previewReply: Reply = { status: 200, body: preview };
 let keys: (string | null)[] = [];
+/** The bodies of the calls in `keys`. */
+let bodies: unknown[] = [];
 /** The two lists the pages read. */
 const weekly = { id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 1 } };
 let lists: { schedules: unknown[]; runs: unknown[] } = { schedules: [], runs: [] };
@@ -57,9 +62,11 @@ beforeEach(() => {
   reply = 'silent';
   previewReply = { status: 200, body: preview };
   keys = [];
+  bodies = [];
   lists = { schedules: [weekly], runs: [waiting(SCHEDULE), waiting(STOPPED)] };
   state.refresh.mockReset();
   state.push.mockReset();
+  state.language = 'en';
   state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
   vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
   vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
@@ -70,6 +77,7 @@ beforeEach(() => {
     if (init?.method === 'GET' && String(url).endsWith('/allowance-schedules')) return json(200, { items: lists.schedules });
     if (init?.method === 'GET') return json(200, { items: lists.runs });
     keys.push(new Headers(init?.headers).get('idempotency-key'));
+    bodies.push(init?.body ? JSON.parse(String(init.body)) : undefined);
     return answer(reply);
   });
 });
@@ -191,7 +199,7 @@ describe('a run whose answer never comes (T-2211, REQ-INS-004)', () => {
 
   it('an approval with no answer says the same', async () => {
     vi.useFakeTimers();
-    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} locale="en" />);
+    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} asked={ASKED} locale="en" />);
     await click(`approve-${SCHEDULE}-${DATE}`);
     await wait();
     expect(screen.getByTestId('run-unknown').textContent).toBe(COPY.en['allowances.run.unknown']);
@@ -339,7 +347,7 @@ describe('the words of a run that is still paying (T-2223, REQ-INS-004, TST-INS-
   // The list is not loaded again: a running run has no Approve button, so a load would take the words with it.
   it.each(cases)('from the approve button, %s: %s', async (locale, _name, extra, key) => {
     reply = running(extra);
-    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} locale={locale} />);
+    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} asked={ASKED} locale={locale} />);
     await click(`approve-${SCHEDULE}-${DATE}`);
     said(locale, key);
     expect(state.refresh).not.toHaveBeenCalled();
@@ -419,5 +427,93 @@ describe('a one-time schedule that has run (T-2321, REQ-INS-003, TST-INS-003)', 
   it('the words say that it runs one time and that a new schedule pays again, in both languages', () => {
     expect(COPY.en['allowances.run.once']).toMatch(/one time.*new schedule/);
     expect(COPY.he['allowances.run.once']).toMatch(/פעם אחת.*תוכנית חדשה/);
+  });
+});
+
+describe('the second-approver note and the waiting line (T-2331, REQ-INS-004)', () => {
+  const m = (minor: string, currency: 'ILS' | 'USD') => ({ minor, currency });
+  const answer = (status: string, total: ReturnType<typeof m>, above: ReturnType<typeof m>, needs: boolean) => ({ ...preview, status, total, rows: [{ memberName: 'Student', amount: total }], needsSecondApproval: needs, secondApprovalAbove: above });
+  const words = { en: { ILS: '₪5,000.00', USD: '$1,250.00' }, he: { ILS: '5,000.00', USD: '1,250.00' } };
+  const cases = (['en', 'he'] as const).flatMap((locale) => ([['ILS', '500000', '500001'], ['USD', '125000', '125001']] as const).map((c) => [locale, ...c] as const));
+
+  it.each(cases)('%s, %s: over the value the note and the waiting line name it; at it there is no note', async (locale, currency, at, over) => {
+    const above = m(at, currency);
+    previewReply = { status: 200, body: answer('preview', m(over, currency), above, true) };
+    reply = { status: 200, body: answer('awaiting_second_approval', m(over, currency), above, true) };
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    expect(screen.getByTestId('preview-approver').textContent).toBe(t('allowances.preview.approver', locale, { above: fmt(above, locale) }));
+    expect(screen.getByTestId('preview-approver').textContent).toContain(words[locale][currency]);
+    await click('run-go');
+    expect(screen.getByTestId('run-waiting').textContent).toBe(t('allowances.run.waiting', locale, { above: fmt(above, locale) }));
+    expect(screen.getByTestId('run-waiting').textContent).toContain(words[locale][currency]);
+    cleanup();
+    previewReply = { status: 200, body: answer('preview', above, above, false) };
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    expect(screen.getByTestId('preview-total')).toBeTruthy();
+    expect(screen.queryByTestId('preview-approver')).toBeNull();
+  });
+
+  it('the answer decides, whatever the total is', async () => {
+    const show = async (body: unknown) => {
+      cleanup();
+      previewReply = { status: 200, body };
+      render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale="en" canRun runs={[]} />);
+      await click('run-preview');
+      return screen.queryByTestId('preview-approver')?.textContent;
+    };
+    expect(await show(answer('preview', m('100', 'USD'), m('50', 'USD'), true))).toContain('Over $0.50: ');
+    expect(await show(answer('preview', m('9000000', 'ILS'), m('9000000', 'ILS'), false))).toBeUndefined();
+  });
+
+  it('a waiting run with no amount in its answer still says that it waits', async () => {
+    reply = { status: 200, body: { ...preview, status: 'awaiting_second_approval' } };
+    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} asked={ASKED} locale="en" />);
+    await click(`approve-${SCHEDULE}-${DATE}`);
+    expect(screen.getByTestId('run-waiting').textContent).toBe(COPY.en['allowances.status.awaiting_second_approval']);
+  });
+});
+
+describe('a run is asked for with the numbers on the screen (T-2332, TST-INS-003)', () => {
+  const now = { memberCount: 3, total: ils('60000') };
+  const changed: Reply = { status: 409, body: { type: 't', title: 't', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'run_changed', current: now } };
+  const body = (expected: unknown) => ({ scheduleId: SCHEDULE, date: DATE, dryRun: false, expected });
+
+  it.each(['en', 'he'] as const)('Run sends the preview\'s numbers; when they changed the new ones are shown, nothing is sent again, and only a new preview offers Run, with those (%s)', async (locale: Locale) => {
+    reply = changed;
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    await click('run-go');
+    expect(bodies).toEqual([body({ memberCount: 1, total: ils('20000') })]);
+    const said = screen.getByTestId('run-changed');
+    expect(said.textContent).toBe(t('allowances.run.changed', locale, { count: 3, total: fmt(now.total, locale) }));
+    expect(said.getAttribute('role')).toBe('alert');
+    // The old numbers are gone, and so is the button; the page is not loaded again under the words.
+    for (const id of ['preview-stats', 'preview-total', 'run-go', 'run-unknown']) expect(screen.queryByTestId(id)).toBeNull();
+    expect(state.refresh).not.toHaveBeenCalled();
+    expect(bodies).toHaveLength(1);
+
+    previewReply = { status: 200, body: { ...preview, ...now, rows: ['a', 'b', 'c'].map((memberName) => ({ memberName, amount: ils('20000') })) } };
+    reply = { status: 200, body: { ...preview, ...now, status: 'completed', failures: 0 } };
+    await click('run-preview');
+    expect(screen.queryByTestId('run-changed')).toBeNull();
+    await click('run-go');
+    expect(bodies.slice(1)).toEqual([body(now)]);
+    expect(new Set(keys).size).toBe(2);
+    expect(screen.getByTestId('run-done')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('Approve sends the numbers of the waiting row on the list; when they changed it says so and cannot be pressed again (%s)', async (locale: Locale) => {
+    reply = changed;
+    lists.runs = [{ ...waiting(SCHEDULE), memberCount: 7, total: ils('700007') }];
+    state.language = locale;
+    render(await AllowancesPage());
+    await click(`approve-${SCHEDULE}-${DATE}`);
+    expect(bodies).toEqual([body({ memberCount: 7, total: ils('700007') })]);
+    expect(screen.getByTestId('run-changed').textContent).toBe(t('allowances.run.changed.waiting', locale, { count: 3, total: fmt(now.total, locale) }));
+    expect((screen.getByTestId(`approve-${SCHEDULE}-${DATE}`) as HTMLButtonElement).disabled).toBe(true);
+    await click(`approve-${SCHEDULE}-${DATE}`);
+    expect(bodies).toHaveLength(1);
   });
 });

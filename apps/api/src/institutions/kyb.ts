@@ -11,7 +11,7 @@
 // - exempt status is clear or excepted;
 // - the institution and each person are screened, with every hit disposed of and none a true sanctions match;
 //   a hit counts however many checks follow it (T-1888, `countingHits`);
-// - there is a control person, and each one has passed T2 KYC.
+// - there is a control person, and each one has passed T2 KYC, or the bank's identity check of them is recorded for this approval (T-2311).
 // A later, linked entry that compliance adds for the same person stands in for one unlinked entry, whose own hits still count (T-2310, `replacedIds`).
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
 // A person's decision made after a proposal ends it (T-2115), and an idempotency key is bound to the whole request.
@@ -45,6 +45,21 @@ export interface KybPerson {
   kycTier?: 'T1' | 'T2';
   /** A later, linked entry took this one's place (T-2310); absent otherwise. */
   replaced?: true;
+  /** The latest identity check the bank made of this person, as compliance recorded it (T-2311). */
+  identityCheck?: KybIdentityCheck;
+}
+
+/** The bank's identity check of a control person: that it passed, and where the evidence is; never a document or its number. */
+export interface KybIdentityCheck {
+  id: string;
+  personId: string;
+  /** The bank's own reference, when it gives one. */
+  reference?: string;
+  note: string;
+  recordedBy: string;
+  recordedAt: string;
+  /** False once a person decided after it: each approval needs its own. */
+  counts: boolean;
 }
 
 export interface KybCheck {
@@ -222,6 +237,42 @@ export class InstitutionKyb {
   }
 
   /**
+   * Compliance records that the bank's identity check of a control person passed (T-2311), with its audit entry in one transaction.
+   * It counts for the next decision a person makes about the institution and for no other, so it is written under the credit lock a
+   * decision takes. The key is bound to the person, the reference and the note.
+   */
+  async recordIdentityCheck(institutionId: string, input: { personId: unknown; reference?: unknown; note: unknown }, key: string, actor: Approver, now: Date): Promise<KybIdentityCheck> {
+    await this.requireInstitution(institutionId);
+    const note = typeof input.note === 'string' ? input.note.trim() : '';
+    if (!note || note.length > 500) throw new DomainError('VALIDATION_FAILED', 'note must say where the evidence is, in 1 to 500 characters', { field: 'note' });
+    if (input.reference !== undefined && (typeof input.reference !== 'string' || input.reference.trim().length > 200)) throw new DomainError('VALIDATION_FAILED', 'reference must be at most 200 characters', { field: 'reference' });
+    const reference = input.reference?.trim() || undefined;
+    const personId = typeof input.personId === 'string' ? input.personId.toLowerCase() : '';
+    return this.db.transaction(async (tx) => {
+      await lockCredit(tx, institutionId);
+      const person = (await this.people(institutionId, tx)).find((p) => p.id === personId);
+      if (!person) throw new DomainError('NOT_FOUND', 'No such person in this institution\'s record');
+      const read = async () => (await tx.query<IdentityCheckRow>(`select i.*, ${COUNTS} as counts from org.kyb_identity_check i join org.kyb_person p on p.id = i.person_id where i.idempotency_key = $1`, [key])).rows[0];
+      const made = await read();
+      if (made) {
+        if (made.person_id !== personId || made.note !== note || (made.reference ?? undefined) !== reference) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key recorded a different identity check');
+        return toIdentityCheck(made);
+      }
+      if (!person.roles.includes('control') || person.replaced) throw new DomainError('VALIDATION_FAILED', 'An identity check is recorded for a control person whose entry was not replaced', { field: 'personId' });
+      const id = uuidv7(now);
+      const done = await tx.query(
+        `insert into org.kyb_identity_check (id, person_id, idempotency_key, reference, note, after_decision, recorded_by, recorded_at)
+         values ($1, $2, $3, $4, $5, (select max(seq) from org.kyb_decision where institution_id = $6), $7, $8) on conflict (idempotency_key) do nothing`,
+        [id, personId, key, reference ?? null, note, institutionId, actor.partyId, now],
+      );
+      // Only another institution's request, which holds another lock, can have taken the key meanwhile.
+      if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key recorded a different identity check');
+      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.identity_check', subject: institutionId, reason: note, payload: { personId, checkId: id, ...(reference ? { reference } : {}) } }, now, onTx(tx));
+      return toIdentityCheck((await read())!);
+    });
+  }
+
+  /**
    * Every name the record holds for the institution, and `typed`: its name, the legal name of its application, and each
    * legal name an earlier run used. Each once, compared without case and outer spaces. The order is kept from run to run.
    */
@@ -301,7 +352,12 @@ export class InstitutionKyb {
     }
     if (!risk) throw new DomainError('VALIDATION_FAILED', 'An approval names its risk rating');
     return this.db.transaction(async (tx) => {
-      if (risk !== 'high') await lockCredit(tx, institutionId);
+      if (risk !== 'high') {
+        await lockCredit(tx, institutionId);
+        // The same request may have decided while this one waited, and used the identity checks: its answer stands.
+        const meanwhile = await this.made(tx, asked, key);
+        if (meanwhile) return meanwhile;
+      }
       // Read first: a decision this proposal does not see counts as made after it.
       const last = await tx.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from org.kyb_decision where institution_id = $1', [institutionId]);
       const { blocking, hits } = await this.standing(tx, institutionId);
@@ -389,7 +445,7 @@ export class InstitutionKyb {
     }
     const control = people.filter((p) => p.roles.includes('control') && !replaced.has(p.id));
     if (!control.length) out.push('no_control_person');
-    for (const p of control) if (!p.partyId || !(await this.hasT2(client, p.partyId))) out.push(`control_person_not_t2:${p.id}`);
+    for (const p of control) if (!p.identityCheck?.counts && (!p.partyId || !(await this.hasT2(client, p.partyId)))) out.push(`control_person_not_t2:${p.id}`);
     return out;
   }
 
@@ -443,7 +499,8 @@ export class InstitutionKyb {
     const r = await client.query<PersonRow>(
       `select p.id, p.institution_id, p.full_name, p.roles, p.party_id,
               (select max(s.tier) from identity.kyc_session s where s.party_id = p.party_id and s.status = 'approved') as kyc_tier,
-              exists (select 1 from identity.staff_account a where a.id = p.created_by) as by_staff
+              exists (select 1 from identity.staff_account a where a.id = p.created_by) as by_staff,
+              (select to_jsonb(i) || jsonb_build_object('counts', ${COUNTS}) from org.kyb_identity_check i where i.person_id = p.id order by i.seq desc limit 1) as identity_check
          from org.kyb_person p where p.institution_id = $1 order by p.created_at, p.id`,
       [institutionId],
     );
@@ -522,7 +579,21 @@ interface PersonRow {
   kyc_tier?: 'T1' | 'T2' | null;
   /** Added by staff, which for this record is compliance, and not from an institution's application. */
   by_staff?: boolean;
+  identity_check?: IdentityCheckRow | null;
 }
+
+interface IdentityCheckRow {
+  id: string;
+  person_id: string;
+  reference: string | null;
+  note: string;
+  recorded_by: string;
+  recorded_at: string | Date;
+  counts: boolean;
+}
+
+/** Whether identity check `i` of person `p` still counts: no person has decided about the institution since. The sweep's lapse is not a person's. */
+const COUNTS = `not exists (select 1 from org.kyb_decision d where d.institution_id = p.institution_id and d.seq > coalesce(i.after_decision, 0) and d.decided_by <> '${KYB_SWEEP_ACTOR.partyId}')`;
 
 interface DecisionRow {
   status: KybStatus;
@@ -547,7 +618,9 @@ interface CheckRow {
   decided_at: string | Date | null;
 }
 
-const toPerson = (r: PersonRow): KybPerson => ({ id: r.id, fullName: r.full_name, roles: r.roles, ...(r.party_id ? { partyId: r.party_id } : {}), ...(r.kyc_tier ? { kycTier: r.kyc_tier } : {}) });
+const toPerson = (r: PersonRow): KybPerson => ({ id: r.id, fullName: r.full_name, roles: r.roles, ...(r.party_id ? { partyId: r.party_id } : {}), ...(r.kyc_tier ? { kycTier: r.kyc_tier } : {}), ...(r.identity_check ? { identityCheck: toIdentityCheck(r.identity_check) } : {}) });
+
+const toIdentityCheck = (r: IdentityCheckRow): KybIdentityCheck => ({ id: r.id, personId: r.person_id, ...(r.reference ? { reference: r.reference } : {}), note: r.note, recordedBy: r.recorded_by, recordedAt: iso(r.recorded_at), counts: r.counts });
 
 const toDecision = (d: DecisionRow): KybDecision => ({ status: d.status, ...(d.risk ? { risk: d.risk } : {}), reasons: d.reasons, decidedBy: d.decided_by, decidedAt: iso(d.decided_at) });
 

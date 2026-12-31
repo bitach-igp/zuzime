@@ -10,7 +10,7 @@ import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { GATE_KEY_USED_COPY, missingGateWords } from '../providers/flag-errors.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow, PayoutEndOutcomeUnknownError, type HeldPayout, type PayoutEndRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybIdentityCheckView, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow, PayoutEndOutcomeUnknownError, type HeldPayout, type PayoutEndRow, TopUpEndOutcomeUnknownError, type TopUpEndLoad, type TopUpEndRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -277,13 +277,15 @@ const CREATE_TIMEOUT_MS = 20_000;
 /** The queue reads at most this many pages of 50: a longer queue is narrowed with the filters. */
 const CASE_PAGES = 4;
 
+const identityCheck = (c: Schemas['KybIdentityCheck'] | undefined): KybIdentityCheckView | undefined => c && { reference: c.reference, note: c.note, recordedAt: c.recordedAt, counts: c.counts };
+
 /** The record as the API answers it, with the pending high-risk approval's outcome read off its payload. */
 export const kybView = (r: Schemas['KybRecord']): KybView => {
   const p = r.pendingApproval;
   const payload = (p?.payload ?? {}) as { status?: KybStatus; risk?: Risk };
   return {
     decision: { status: r.decision.status, risk: r.decision.risk, reasons: [...r.decision.reasons], decidedAt: r.decision.decidedAt },
-    people: r.people.map((x) => ({ id: x.id, fullName: x.fullName, roles: [...x.roles], linked: x.partyId !== undefined, partyId: x.partyId, replaced: x.replaced, kycTier: x.kycTier })),
+    people: r.people.map((x) => ({ id: x.id, fullName: x.fullName, roles: [...x.roles], linked: x.partyId !== undefined, partyId: x.partyId, replaced: x.replaced, kycTier: x.kycTier, identityCheck: identityCheck(x.identityCheck) })),
     checks: r.checks.map((c) => ({ id: c.id, kind: c.kind, personId: c.personId, result: c.result, provider: c.provider, evidenceRef: c.evidenceRef, checkedAt: c.checkedAt, disposition: c.disposition })),
     blocking: [...r.blocking],
     ...(p ? { pendingApproval: { id: p.id, status: p.status, outcome: payload.status ?? 'approved', risk: payload.risk, proposedByMe: r.proposedByMe === true } } : {}),
@@ -621,6 +623,60 @@ const payoutEndWrite = async (payoutId: string, asked: (r: Schemas['AdminPayoutE
     if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
     if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
     if (Object.hasOwn(PAYOUT_END_REFUSALS, detail)) throw new AdminDataError(e.problem.code === 'VALIDATION_FAILED' ? 'INVALID' : 'CONFLICT', e.message, PAYOUT_END_REFUSALS[detail]);
+    return mapError(e);
+  }
+};
+
+/** A per-diem load that waits for finance (T-2392), field by field. */
+const topUpEndLoad = (r: Schemas['AdminTopUpEndLoad'], market: Market): TopUpEndLoad => {
+  if (!r?.id || !r.amount || typeof r.onlyBankCanEnd !== 'boolean') throw new Error('The answer was not a load that waits');
+  const a = r.attempt;
+  const p = r.proposal;
+  return {
+    id: r.id,
+    market,
+    amount: fromWire(r.amount),
+    createdAt: r.createdAt,
+    ...(r.topUp ? { topUp: fromWire(r.topUp) } : {}),
+    ...(a ? { attempt: { number: a.number, ...(a.state ? { state: a.state } : {}), memo: a.memo } } : {}),
+    returned: r.returned,
+    ...(r.returnCode ? { returnCode: r.returnCode } : {}),
+    onlyBankCanEnd: r.onlyBankCanEnd,
+    ...(r.endableFrom ? { endableFrom: r.endableFrom } : {}),
+    ...(p ? { proposal: { id: p.id, outcome: p.outcome, ...(p.reference ? { reference: p.reference } : {}), ...(p.paidOn ? { paidOn: p.paidOn } : {}), ...(p.attempt ? { attempt: p.attempt } : {}), requestedBy: p.requestedBy, expiresAt: p.expiresAt } } : {}),
+  };
+};
+/** The `reason` of the API's 409 (`wallet/per-diem-topup-end.ts`), each answered in words of its own. */
+const TOPUP_END_REASONS = ['not_per_diem', 'not_pending', 'bank_call_may_start', 'too_soon', 'key_conflict', 'attempt_ended', 'bank_answered', 'no_submitted_attempt', 'payment_returned', 'key_used', 'proposal_open', 'changed'];
+/** The API's texts that carry no reason (`wallet/per-diem-topup-end.ts`, `approvals/service.ts`). */
+const TOPUP_END_REFUSALS: Record<string, string> = {
+  'Request already approved': 'decided',
+  'Request already rejected': 'decided',
+  'Request expired': 'decided',
+  'reference must not be an account or card number': 'reference_account',
+  'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes': 'reference_shape',
+  'paidOn is a day from the day of the load to today': 'paid_on_range',
+  'paidOn is the day it was paid, as yyyy-mm-dd': 'paid_on_format',
+  'reference and paidOn say how and when the payer was repaid': 'repayment',
+  'reason must not quote an account or card number': 'reason_account',
+  'reason is required, at most 500 characters': 'reason_length',
+};
+/** A decision write. Only the API's own refusal says what happened, and done is only the asked load's answer that `asked` accepts. */
+const topUpEndWrite = async (loadId: string, asked: (r: Schemas['AdminTopUpEnd']) => boolean, write: (signal: AbortSignal) => Promise<Schemas['AdminTopUpEnd']>): Promise<TopUpEndRow> => {
+  try {
+    const r = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+    if (!r?.id || r.loadId !== loadId.toLowerCase() || !asked(r)) throw new Error('The answer was not the one asked for');
+    return { id: r.id, status: r.status, outcome: r.outcome, loadState: r.loadState };
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new TopUpEndOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+    const detail = e.problem.detail ?? '';
+    if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
+    if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    const { reason } = e.problem as { reason?: unknown };
+    if (typeof reason === 'string' && TOPUP_END_REASONS.includes(reason)) throw new AdminDataError('CONFLICT', e.message, reason);
+    if (Object.hasOwn(TOPUP_END_REFUSALS, detail)) throw new AdminDataError(e.problem.code === 'VALIDATION_FAILED' ? 'INVALID' : 'CONFLICT', e.message, TOPUP_END_REFUSALS[detail]);
     return mapError(e);
   }
 };
@@ -1129,6 +1185,10 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       const body = { fullName: input.fullName, roles: input.roles, ...(input.partyId ? { partyId: input.partyId } : {}) };
       await kybWrite(() => client.post('/admin/institutions/{id}/kyb/people', { path: { id: institutionId }, body, idempotencyKey: key }));
     },
+    async recordKybIdentityCheck(institutionId, input, key) {
+      const body = { personId: input.personId, ...(input.reference ? { reference: input.reference } : {}), note: input.note };
+      await kybWrite(() => client.post('/admin/institutions/{id}/kyb/identity-checks', { path: { id: institutionId }, body, idempotencyKey: key }));
+    },
     async recordKybCheck(institutionId, input) {
       const body = { kind: input.kind, ...(input.personId ? { personId: input.personId } : {}), result: input.result, evidenceRef: input.evidenceRef, ...(input.reason ? { reason: input.reason } : {}) };
       await kybWrite(() => client.post('/admin/institutions/{id}/kyb/checks', { path: { id: institutionId }, body }));
@@ -1382,6 +1442,39 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async rejectPayoutEnd({ payoutId, market, key, proposalId, reason }) {
       return payoutEndWrite(payoutId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/payouts/{id}/end-proposals/reject', { path: { id: payoutId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
+    },
+    async listTopUpEnds({ market, cursor }) {
+      // Each market's API answers its own loads alone, and a cursor is one market's.
+      const markets = await Promise.all(
+        (market ? [market] : configured).map(async (m) => {
+          try {
+            return await addonRead(async () => {
+              const r = await marketClient(m)
+                .get('/admin/loads/topup-ends', { query: market && cursor ? { cursor } : {} })
+                .catch((e: unknown) => {
+                  if (e instanceof ApiError && e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+                  throw e;
+                });
+              return { market: m, items: r.items.map((l) => topUpEndLoad(l, m)), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+            }, 'The per-diem loads could not be read');
+          } catch (e) {
+            if (e instanceof AdminDataError && e.code !== 'FORBIDDEN') return { market: m, items: [], unread: true };
+            throw e;
+          }
+        }),
+      );
+      return { markets };
+    },
+    async proposeTopUpEnd(input) {
+      const body = { outcome: input.outcome, ...(input.reference !== undefined ? { reference: input.reference } : {}), ...(input.paidOn !== undefined ? { paidOn: input.paidOn } : {}) };
+      return topUpEndWrite(input.loadId, (r) => r.outcome === input.outcome, (signal) => marketClient(input.market).post('/admin/loads/{id}/topup-end-proposals', { path: { id: input.loadId }, body, idempotencyKey: input.key, signal }));
+    },
+    async approveTopUpEnd({ loadId, market, key, proposalId }) {
+      // An approval the API keeps without ending the load (T-2124) still waits, and says so.
+      return topUpEndWrite(loadId, (r) => r.id === proposalId && (r.status === 'approved' || r.status === 'awaiting_second_approval'), (signal) => marketClient(market).post('/admin/loads/{id}/topup-end-proposals/approve', { path: { id: loadId }, body: { proposalId }, idempotencyKey: key, signal }));
+    },
+    async rejectTopUpEnd({ loadId, market, key, proposalId, reason }) {
+      return topUpEndWrite(loadId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/loads/{id}/topup-end-proposals/reject', { path: { id: loadId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
     },
     async listAssistantClients(status) {
       try {

@@ -230,11 +230,17 @@ test('the first funding is the smallest amount for one person, and the amount is
   }
 });
 
-test('in staging each control person has an approved T2 identity check before the decision', () => {
+test('in staging each control person has an approved T2 or the recorded bank check before the decision', () => {
   assert.ok(read('apps/api/src/institutions/kyb.ts').includes('control_person_not_t2'));
+  const heading = 'Record the bank’s identity check';
+  assert.ok(read('apps/admin/app/institutions/[id]/kyb/page.tsx').includes(`<h3>${heading}</h3>`));
   const kyb = envSteps('Staging').find((s) => /KYB page/.test(s));
-  const t2 = kyb.search(/each control person has an approved T2 identity check/);
-  assert.ok(t2 >= 0 && t2 < kyb.indexOf('decides'));
+  const either = kyb.search(/each control person has one of two things: an approved T2 identity check[^.]*, or the bank's own identity check/);
+  assert.ok(either >= 0 && either < kyb.indexOf('decides'));
+  assert.ok(kyb.includes(`"${heading}"`) && kyb.indexOf(heading) < kyb.indexOf('decides'));
+  const live = envSteps('Production').find((s) => /its KYB are done/.test(s));
+  assert.match(live, /T2 approved or the bank's check recorded for each control person before the decision/);
+  assert.match(live, /T-2346/);
 });
 
 test('staging says where the institution id comes from, and sets it for T-2257 before the application', () => {
@@ -257,4 +263,25 @@ test('the first sign-in is told by the words of the app, and how sandbox money a
   assert.match(signIn, /account recovery/);
   const money = list[stepOf(list, 'institutions.perDiemFunding') - 1].split('Seen: ')[0];
   assert.match(money, /inside the bank's sandbox/);
+});
+
+test('the night that counts after a funding is the first run after the Israel day of the funding has ended (T-2388)', () => {
+  const night = section(read(RUN_FILE), NIGHT);
+  assert.match(night, /the first run that starts after the Israel day of the funding has ended/);
+  assert.match(night, /between 00:00 and 03:00 Israel time is read by the run of the next date/);
+  const worker = read('apps/worker/src/recon/us-banking.ts');
+  assert.match(worker, /const day = previousIsraelDay\(now\);/);
+  const pointer = /which night: item 4 of "What a clean night has read"/;
+  assert.match(envSteps('Staging')[11], pointer);
+  assert.match(envSteps('Production').at(-1), pointer);
+});
+
+test('the staging step that creates the institution names the country as the form does (T-2388)', () => {
+  const view = read('apps/admin/src/institutions/view.ts');
+  const label = view.match(/COUNTRY_LABEL = '([^']+)'/)[1];
+  const choice = view.match(/\{ market: 'US', words: '([^']+)' \}/)[1];
+  const step = envSteps('Staging')[3];
+  assert.ok(step.includes(`"${label}"`), 'the form\'s label');
+  assert.ok(step.includes(choice), 'the form\'s choice');
+  assert.doesNotMatch(read(RUN_FILE), /market US\./);
 });

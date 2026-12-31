@@ -1,4 +1,4 @@
-// The KYB page's actions (T-0926): add a person (T-1796), record a check or run the
+// The KYB page's actions (T-0926): add a person (T-1796), record the bank's identity check of a control person (T-2346), record a check or run the
 // provider checks (T-1797), dispose of a hit, decide, or give a high-risk approval its second approval.
 // Compliance only; the API holds every rule, and a refusal comes back on the redirect as a code the page puts
 // in words. The decide form is checked here first, and its key makes a double submit decide once. A write with
@@ -6,7 +6,7 @@
 // Next.js serves a page or a route handler at one path, not both.
 import { getAdminData } from '../../../../../src/data/index.ts';
 import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError } from '../../../../../src/data/types.ts';
-import { kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm } from '../../../../../src/institutions/kyb.ts';
+import { kybErrorWords, kybRetryPage, parseBankCheckForm, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm } from '../../../../../src/institutions/kyb.ts';
 import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
 import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
@@ -21,6 +21,9 @@ function errorCode(action: string | undefined, e: AdminDataError): string {
     case 'add-person':
       if (e.code === 'INVALID' && e.field === 'partyId') return 'PERSON_ACCOUNT';
       return own({ CONFLICT: 'PERSON_CONFLICT', INVALID: 'PERSON_INVALID' });
+    case 'record-bank-check':
+      if (e.code === 'INVALID' && e.field === 'personId') return 'BANK_CHECK_PERSON';
+      return own({ CONFLICT: 'BANK_CHECK_CONFLICT', INVALID: 'BANK_CHECK_INVALID', NOT_FOUND: 'BANK_CHECK_PERSON' });
     case 'record-check':
       return own({ CONFLICT: 'CHECK_FAILED', INVALID: 'CHECK_INVALID' });
     case 'run-checks':
@@ -47,6 +50,13 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
         if (!parsed.ok) return to(`person=${parsed.problems.join(',')}`);
         await data.addKybPerson(id, parsed.input, field(form, 'key') ?? '', by, now);
         return to('done=person_added');
+      }
+      // The bank's reference and the note stay in the body as well.
+      case 'record-bank-check': {
+        const parsed = parseBankCheckForm({ personId: field(form, 'personId'), reference: field(form, 'reference'), note: field(form, 'note') });
+        if (!parsed.ok) return to(`bank=${parsed.problems.join(',')}`);
+        await data.recordKybIdentityCheck(id, parsed.input, field(form, 'key') ?? '', by, now);
+        return to('done=bank_check_recorded');
       }
       // The registry number, names and evidence references stay in the body too.
       case 'record-check': {
