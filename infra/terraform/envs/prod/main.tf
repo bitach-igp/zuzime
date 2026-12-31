@@ -783,6 +783,8 @@ module "internal_alb" {
   # T-1133: every request here comes from a console task's address, so a per-IP SSO limit would be shared by all staff: off. The SSO rules
   # sit on the public ALB, which the browser reaches directly.
   sso_rate_limits = null
+  # T-2297: the public join operations reach the API through the public ALB only, so their per-IP limit is off here for the same reason.
+  join_rate_limits = null
 
   # The trust boundary (T-0069): the API believes the client address the sender forwards, so only the two consoles' security groups may connect, not
   # the VPC (anything else inside it could forge x-forwarded-for). T-1497: the admin console is the second sender: its staff ceremonies

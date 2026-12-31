@@ -19,12 +19,15 @@ export async function POST(request: Request): Promise<Response> {
     return typeof v === 'string' ? v : undefined;
   };
   const typed = { name: text('name'), market: text('market'), reason: text('reason'), key: text('key') };
-  const stay = (status: number, code: string, words: string): Response =>
+  const stay = (status: number, code: string, words: string, countryWords?: string): Response =>
     request.headers.get(STEP_UP_PROMPT_HEADER)
-      ? problem(status, code, words)
-      : new Response(newInstitutionRetryPage(typed, words), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+      ? problem(status, code, [words, countryWords].filter(Boolean).join(' '))
+      : new Response(newInstitutionRetryPage(typed, words, countryWords), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
   const parsed = parseNewInstitution(typed);
-  if (!parsed.ok) return stay(422, 'VALIDATION_FAILED', parsed.problems.map(newInstitutionProblemWords).join(' '));
+  if (!parsed.ok) {
+    const above = parsed.problems.filter((p) => p !== 'market').map(newInstitutionProblemWords).join(' ');
+    return stay(422, 'VALIDATION_FAILED', above, parsed.problems.includes('market') ? newInstitutionProblemWords('market') : undefined);
+  }
   try {
     const made = await (await getAdminData()).createInstitution(parsed.input, parsed.key, by, new Date());
     return to(`/institutions/${encodeURIComponent(made.id)}?done=created`);
