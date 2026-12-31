@@ -1,16 +1,32 @@
 // A07 Providers & Flags (T-0902): every port with its binding in each market (T-0913), the flags that
-// gate it (club-wide), release gate progress, pending two-person flips, and the kill switch.
+// gate it (club-wide), release gate progress, pending two-person flips, and the kill switch. The flags no
+// port row shows are listed under the table (T-2325).
 import { getConfig } from '../../src/config.ts';
 import { getAdminData } from '../../src/data/index.ts';
-import { providerRows } from '../../src/providers/bindings.ts';
+import { otherFlagRows, providerRows, type FlagRow } from '../../src/providers/bindings.ts';
 import { FLAG_AUDIT_EMPTY_COPY, FLAG_AUDIT_RESTRICTED_COPY, FLAG_AUDIT_UNAVAILABLE_COPY, loadFlagAudit } from '../../src/providers/audit-view.ts';
 import { CHECKLIST_INFO_COPY, checklistEnforced } from '../../src/providers/release-gates.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 import { ownApprovalHere } from '../../src/ui/own-approval.ts';
 
+/** One flag of a list: the link to its page, on or off, its gates and a pending approval. */
+function FlagLine({ flag: f }: { flag: FlagRow }) {
+  return (
+    <>
+      <a href={`/providers/${encodeURIComponent(f.key)}`}>{f.key}</a> <span className={`tag ${f.on ? 'green' : ''}`}>{f.on ? 'on' : 'off'}</span>{' '}
+      <span className="muted">
+        gates {f.gatesTicked}/{f.gatesTotal}
+      </span>
+      {f.pending ? <span className="tag amber">awaiting 2nd approval</span> : null}
+    </>
+  );
+}
+
 export default async function ProvidersPage() {
   const data = await getAdminData();
-  const rows = providerRows(await data.listBindings(), await data.listFlags());
+  const flags = await data.listFlags();
+  const rows = providerRows(await data.listBindings(), flags);
+  const others = otherFlagRows(rows, flags);
   const audit = await loadFlagAudit(data, await currentActor());
   const own = ownApprovalHere();
   return (
@@ -48,11 +64,7 @@ export default async function ProvidersPage() {
               <td>
                 {r.flags.map((f) => (
                   <div key={f.key}>
-                    <a href={`/providers/${encodeURIComponent(f.key)}`}>{f.key}</a> <span className={`tag ${f.on ? 'green' : ''}`}>{f.on ? 'on' : 'off'}</span>{' '}
-                    <span className="muted">
-                      gates {f.gatesTicked}/{f.gatesTotal}
-                    </span>
-                    {f.pending ? <span className="tag amber">awaiting 2nd approval</span> : null}
+                    <FlagLine flag={f} />
                   </div>
                 ))}
               </td>
@@ -60,6 +72,28 @@ export default async function ProvidersPage() {
           ))}
         </tbody>
       </table>
+      {others.length > 0 ? (
+        <>
+          <h2>Other flags</h2>
+          <p className="muted">Flags that no row above shows.</p>
+          <table>
+            <thead>
+              <tr>
+                <th>Flag</th>
+              </tr>
+            </thead>
+            <tbody>
+              {others.map((f) => (
+                <tr key={f.key}>
+                  <td>
+                    <FlagLine flag={f} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      ) : null}
       <h2>Recent flag changes</h2>
       {audit.kind === 'unavailable' ? <p className="muted">{FLAG_AUDIT_UNAVAILABLE_COPY}</p> : null}
       {audit.kind === 'ok' && !audit.restricted && audit.rows.length === 0 ? <p className="muted">{FLAG_AUDIT_EMPTY_COPY}</p> : null}
