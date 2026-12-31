@@ -5,6 +5,7 @@
 // The workflow logic is deterministic over an `activities` interface so tests drive it
 // without a vendor and the scheduler (ADR-002) runs it unchanged.
 import { DomainError, money, type Money } from '@zuz/domain';
+import { approversRequired } from '../../approvals/service.ts';
 
 export interface AllowanceMember {
   memberPartyId: string;
@@ -91,7 +92,6 @@ export class AttemptSuperseded extends Error {
 
 export const MAX_PARALLEL = 20;
 export const CHILD_RETRIES = 3;
-export const SECOND_APPROVER_THRESHOLD_ILS_MINOR = 500_000n;
 
 export const workflowId = (scheduleId: string, runDate: string): string => `allowance:${scheduleId}:${runDate}`;
 export const transferKey = (wf: string, memberPartyId: string): string => `${wf}:${memberPartyId}`;
@@ -101,7 +101,7 @@ export async function preview(a: AllowanceActivities, scheduleId: string, runDat
   if (!s.active) throw new DomainError('VALIDATION_FAILED', 'Schedule is not active');
   const members = await a.listMembers(s.institutionId, s.memberFilter);
   const total = money(s.amount.minor * BigInt(members.length), s.amount.currency);
-  const p: Preview = { workflowId: workflowId(scheduleId, runDate), scheduleId, runDate, memberCount: members.length, total, members, requiresSecondApproval: total.currency === 'ILS' && total.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR };
+  const p: Preview = { workflowId: workflowId(scheduleId, runDate), scheduleId, runDate, memberCount: members.length, total, members, requiresSecondApproval: approversRequired('allowance_run', total) > 1 };
   await a.recordRun(p, 'preview');
   return p;
 }
