@@ -2367,7 +2367,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Enrol a passkey (two-step; omit `response` to get options)
-         * @description REQ-AUTH-001. Authenticated by the otp-session token from verifyOtp, or an access token when adding a device. Adding a device also needs a step-up token younger than 5 minutes in X-Step-Up on both steps, else 401 STEP_UP_REQUIRED (REQ-AUTH-006); sign-up and recovery send none. Both steps send the same `deviceId`; the ceremony, the stored passkey and the device row are keyed by it, and refresh later names it. A per-minute limit per source address is shared by the three ceremony routes (`AUTH_CEREMONY_RATE_PER_MINUTE`, 30 by default); past it 429 RATE_LIMITED with `retryAfterSeconds`.
+         * @description REQ-AUTH-001. Authenticated by the otp-session token from verifyOtp, or an access token when adding a device. Adding a device also needs a step-up token younger than 5 minutes in X-Step-Up on both steps, else 401 STEP_UP_REQUIRED (REQ-AUTH-006); sign-up and recovery send none. With purpose recovery, the first sign-in of a person whose account an institution's approval made answers `firstSignIn` and takes `dateOfBirth` (REQ-AUTH-003). Both steps send the same `deviceId`; the ceremony, the stored passkey and the device row are keyed by it, and refresh later names it. A per-minute limit per source address is shared by the three ceremony routes (`AUTH_CEREMONY_RATE_PER_MINUTE`, 30 by default); past it 429 RATE_LIMITED with `retryAfterSeconds`.
          */
         readonly post: operations["registerPasskey"];
         readonly delete?: never;
@@ -7291,6 +7291,16 @@ export interface components {
             /** @enum {string} */
             readonly status: "due" | "paid" | "waived";
         };
+        /** @description Set with purpose recovery and a valid otp-session while the account was made by an institution's approval and nobody has signed in to it (T-2302, REQ-AUTH-003). No other caller is told. */
+        readonly FirstSignIn: {
+            /**
+             * @description required: send `dateOfBirth`. no_match: it is not the one on file; nothing else is answered or changed, and another can be sent with the same otp-session. matched: send it again with `response` and there is no hold. spent: no tries are left, and going on is a recovery with its 24 h hold.
+             * @enum {string}
+             */
+            readonly dateOfBirth: "required" | "no_match" | "matched" | "spent";
+            /** @description Counted on the account, over all its codes */
+            readonly triesLeft: number;
+        };
         /** @enum {string} */
         readonly FlagGateOutcome: "met" | "not_applicable" | "withdrawn";
         readonly FlagGateSignoff: {
@@ -8536,10 +8546,15 @@ export interface components {
             readonly tokens?: components["schemas"]["TokenPair"];
         };
         readonly PasskeyRegisterRequest: {
+            /**
+             * Format: date
+             * @description Optional (T-2302), read with purpose recovery only: the date of birth that the person gave when they asked to join, sent on both steps of a first sign-in once `firstSignIn` was answered. With the right date the first passkey is made with no hold. Sent without it, the step that carries `response` applies the 24 h hold. Ignored for every other recovery. Never answered back.
+             */
+            readonly dateOfBirth?: string;
             readonly deviceId: components["schemas"]["DeviceId"];
             readonly deviceName?: string;
             /**
-             * @description recovery enrols a passkey on the otp-session of a recovery verification and applies the 24 h hold (REQ-AUTH-003)
+             * @description recovery enrols a passkey on the otp-session of a recovery verification and applies the 24 h hold (REQ-AUTH-003); a first sign-in that proves the date of birth has no hold (see `dateOfBirth`)
              * @default register
              * @enum {string}
              */
@@ -8551,6 +8566,7 @@ export interface components {
         };
         readonly PasskeyRegisterResult: {
             readonly credentialId?: string;
+            readonly firstSignIn?: components["schemas"]["FirstSignIn"];
             readonly options?: Record<string, never>;
             readonly tokens?: components["schemas"]["TokenPair"];
         };
