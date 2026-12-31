@@ -5,7 +5,7 @@ import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { GATE_KEY_USED_COPY, missingGateWords } from '../providers/flag-errors.ts';
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type GateSignoff, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type GateSignoff, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow, type ClosureRefundDetail, type ClosureRefundProposalInput, type ClosureRefundResolutionRow, type HeldPayout, type PayoutEndRow, type TopUpEndLoad, type TopUpEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -801,6 +801,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?
     ...memoryAddons(customers[0]!.partyId, opsCases, log, ownApproval),
     ...memoryClosureRefunds(customers[0]!.partyId, opsCases, log, ownApproval),
     ...memoryHeldPayouts(log, ownApproval),
+    ...memoryTopUpEnds(log, ownApproval),
     ...memoryLegal(log, ownApproval),
     ...memoryFxEnds(opsCases, log, ownApproval),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log, ownApproval),
@@ -1608,6 +1609,74 @@ function memoryHeldPayouts(log: (actor: AdminActor, action: string, subject: str
       row.status = 'rejected';
       log(by, 'payout_end.reject', payout.id, now, reason);
       return { ...row };
+    },
+  };
+}
+
+// The per-diem loads that wait for finance (T-2392): one finance can end and one only the bank can, with the rules of T-2381 that the page shows.
+function memoryTopUpEnds(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void, ownApproval: boolean): Pick<AdminData, 'listTopUpEnds' | 'proposeTopUpEnd' | 'approveTopUpEnd' | 'rejectTopUpEnd'> {
+  const load = (tail: string, onlyBankCanEnd: boolean): TopUpEndLoad => {
+    const id = `01932e5a-0000-7000-8000-00000000${tail}`;
+    return { id, market: 'IL', amount: money(37_000n, 'ILS'), createdAt: '2026-10-27T09:00:00Z', topUp: money(10_000n, 'USD'), attempt: { number: 1, state: 'submitted', memo: `topup:${id}:1` }, returned: false, onlyBankCanEnd, ...(onlyBankCanEnd ? {} : { endableFrom: '2026-10-28T09:00:00Z' }) };
+  };
+  const loads = [load('fd01', false), load('fd02', true)];
+  const keys = new Map<string, { id: string; asked: string }>();
+  const made = new Map<string, TopUpEndRow & { loadId: string }>();
+  const requireRole = (by: AdminActor, ...roles: string[]) => {
+    if (!roles.some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', `Needs one of: ${roles.join(', ')}`);
+  };
+  const row = ({ loadId: _l, ...r }: TopUpEndRow & { loadId: string }): TopUpEndRow => r;
+  const decide = (loadId: string, proposalId: string, by: AdminActor, approving = false) => {
+    const kept = made.get(proposalId);
+    if (!kept || kept.loadId !== loadId) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
+    const found = loads.find((l) => l.id === loadId);
+    if (found?.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
+    if (found.proposal.requestedBy === by.subject && !(ownApproval && approving)) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    return { kept, found, proposal: found.proposal };
+  };
+  return {
+    async listTopUpEnds(_query, by) {
+      requireRole(by, 'admin', 'finance', 'ops');
+      return { markets: [{ market: 'IL', items: structuredClone(loads) }] };
+    },
+    async proposeTopUpEnd(input, by, now) {
+      requireRole(by, 'finance');
+      const { key, ...rest } = input;
+      const asked = createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      const prior = keys.get(key);
+      if (prior) {
+        if (prior.asked !== asked) throw new AdminDataError('CONFLICT', 'Key used', 'key_used');
+        return row(made.get(prior.id)!);
+      }
+      const found = loads.find((l) => l.id === input.loadId);
+      if (!found) throw new AdminDataError('CONFLICT', 'Not waiting', 'not_pending');
+      if (found.onlyBankCanEnd) throw new AdminDataError('CONFLICT', 'The bank answered', 'bank_answered');
+      if (found.proposal) throw new AdminDataError('CONFLICT', 'A proposal is open', 'proposal_open');
+      const id = `01932e5a-0000-7000-8000-00000000fe${String(made.size + 1).padStart(2, '0')}`;
+      found.proposal = { id, outcome: input.outcome, ...(input.reference ? { reference: input.reference } : {}), ...(input.paidOn ? { paidOn: input.paidOn } : {}), ...(found.attempt ? { attempt: found.attempt.number } : {}), requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.set(id, { id, loadId: found.id, status: 'awaiting_second_approval', outcome: input.outcome, loadState: 'pending' });
+      keys.set(key, { id, asked });
+      log(by, 'topup_end.propose', found.id, now);
+      return row(made.get(id)!);
+    },
+    async approveTopUpEnd({ loadId, proposalId }, by, now) {
+      requireRole(by, 'finance');
+      const done = made.get(proposalId);
+      // A repeat of an approval writes nothing more.
+      if (done?.loadId === loadId && done.status === 'approved') return row(done);
+      const { kept, found, proposal } = decide(loadId, proposalId, by, true);
+      loads.splice(loads.indexOf(found), 1);
+      Object.assign(kept, { status: 'approved', loadState: proposal.outcome === 'payer_repaid' ? 'failed' : 'settled' });
+      log(by, 'topup_end.approve', loadId, now);
+      return row(kept);
+    },
+    async rejectTopUpEnd({ loadId, proposalId, reason }, by, now) {
+      requireRole(by, 'finance');
+      const { kept, found } = decide(loadId, proposalId, by);
+      delete found.proposal;
+      kept.status = 'rejected';
+      log(by, 'topup_end.reject', loadId, now, reason);
+      return row(kept);
     },
   };
 }

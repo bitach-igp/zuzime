@@ -28,7 +28,7 @@ Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-
    Seen: it answers 0 and 0.
 3. **US banking.** T-2308, the US account screen, is deployed. Turn on `institutions.usBankingRecon`, the flag of the nightly reconciliation alone. It stays on from here. Turn on `institutions.usBanking`. Wait for `us-banking-recon`, which starts at 03:00 Israel time.
    Seen: both flags' pages say on. By 06:00 the run has finished, and `/ops?kind=recon_break&status=open` lists nothing. No institution has an account yet, so this night shows that the job runs, and no more.
-4. **The institution and its staff.** An admin creates the institution on `/institutions/new` with the market US. On its Staff page an admin adds one person as admin and one as finance, each by the party id of the Zuz account they already have. A person with no Zuz account first makes one in the app. A different Zuz admin approves each of the two roles. Write down the institution id for step 6: the institution id is the last part of the address of its page.
+4. **The institution and its staff.** An admin creates the institution on `/institutions/new`, choosing United States (payments in dollars) at "Country it is registered in". On its Staff page an admin adds one person as admin and one as finance, each by the party id of the Zuz account they already have. A person with no Zuz account first makes one in the app. A different Zuz admin approves each of the two roles. Write down the institution id for step 6: the institution id is the last part of the address of its page.
    Seen: both people are active with their role, no grant is open, and each of them can sign in to the institution console.
 5. **KYB.** On the institution's KYB page compliance adds the people and records the checks. Before the decision each control person has one of two things: an approved T2 identity check of their linked Zuz account (T-2310), or the bank's own identity check, recorded by compliance (T-2311, T-2346). Either is enough.
    For the T2, the person makes the check themselves in the app, with "Verify now" on Home, and it can take a business day, so ask for it when step 4 starts. The engineering lead says how a check is decided in the environment.
@@ -48,7 +48,7 @@ Needs T-2279, T-2280, T-2290, T-2298, T-2299, T-2304, T-2305, T-2308, T-2310, T-
     Seen: `/us-banking` in the institution console shows a balance of at least the amount of the allowance.
 11. **Funding.** T-2320, the nightly match of a per-diem credit to its transfer, is deployed. Turn on `institutions.perDiemFunding`. In the institution console, on `/allowances`, finance makes a one-time schedule with the smallest amount that the form takes. A schedule pays every active beneficiary of the institution, and there is one. Before the run, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
     Seen: the run says one beneficiary paid, and the person's account shows the credit once. After a reload of both pages it is still there once.
-12. **The night after.** Wait for one night of `us-banking-recon` after the funding.
+12. **The night after.** Wait for one night of `us-banking-recon` after the funding (which night: item 4 of "What a clean night has read").
     Seen: the run has finished by 06:00 Israel time, and `/ops?kind=recon_break&status=open` lists nothing. "What a clean night has read" shows that the run read the institution and matched the allowance.
 13. **Off and on again.** Turn each flag off and on again once, in the reverse order: `institutions.perDiemFunding`, `phase1.joinPage`, `wallet.perDiem`, `institutions.usBanking`. Leave `institutions.usBankingRecon` on. Look at the app and the institution console each time a flag is off.
     Seen: with a flag off its own screens answer that they are not available, with no error page. With it on again the same account, card and balance are back, and nothing was paid twice.
@@ -75,7 +75,7 @@ Production starts when every step of staging is done, the clean night after its 
 9. **Funding.** T-2304, T-2305 and T-2320 are deployed. Turn on `institutions.perDiemFunding`. Start with the smallest amount, as in staging: finance makes a one-time schedule with the smallest amount that the form takes. Before the run, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
    Seen: the run says one beneficiary paid, and the person's account shows the credit once.
 10. **More people.** Wait for two nights of `us-banking-recon`, then add the next people as in step 7.
-    Seen: both nights are clean, as in step 12 of staging, "What a clean night has read" shows for each that the run read the institution, the first night after the funding of step 9 shows its allowance with `matched` true, and no case of the kinds below is open.
+    Seen: both nights are clean, as in step 12 of staging, "What a clean night has read" shows for each that the run read the institution, the first night after the funding of step 9 shows its allowance with `matched` true (which night: item 4 of "What a clean night has read"), and no case of the kinds below is open.
 
 ## What a clean night has read
 A night with no case is clean only when the run read the institution. A run covers the institutions of the worker's markets whose own US account the bank approved before 03:00, and it reads the day before. Engineering checks four things.
@@ -83,7 +83,7 @@ A night with no case is clean only when the run read the institution. A run cove
 1. **The markets.** Where one market's services are built, the worker's `INSTITUTION_MARKETS` contains `US` (`docs/setup/secrets.md`, T-2299). Where the services of both are built, it is not set, and the worker of the market `US` covers the institution.
 2. **The run.** In the worker's log the line `job_ran` of that night with the job `us-banking-recon` has no `skipped`. A line with `flag_off` read nothing: both flags were off at 03:00. That night does not count; see that `institutions.usBankingRecon` is on, and wait for the next one.
 3. **The institution.** Run the SQL below, as a role that may read these tables. The first answer has a row with the institution's id and the market `US`, with a time before the run started. The second has the run of that night, finished before 06:00 Israel time.
-4. **The allowance**, on the night after a funding. The third answer has the row of the allowance with `matched` true: the run found its debit in the institution's account.
+4. **The allowance**, on the night after a funding: the first run that starts after the Israel day of the funding has ended. A funding between 00:00 and 03:00 Israel time is read by the run of the next date, not by the one a few hours later. The third answer has the row of the allowance with `matched` true: the run found its debit in the institution's account.
 
 ```sql
 begin transaction read only;

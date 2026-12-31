@@ -17,7 +17,7 @@ import { toWire, type Money } from '@zuz/domain';
 import { openCase } from '../ops/cases.ts';
 import { closedKey } from './load-closed.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
-import { livePaymentIds, openPaidAfterFailureCase, PAGE_EXPIRED, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
+import { approvedTopUpEnd, livePaymentIds, openPaidAfterFailureCase, PAGE_EXPIRED, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey } from './load-cases.ts';
 import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
@@ -337,7 +337,8 @@ export class HostedLoadRecon {
       if (now.getTime() - due > RECON_TOPUP_GRACE_MS) {
         // People have it already: the stuck case is undecided, or the payment came on a load that had ended, which has a case of its own whatever was decided.
         const told = await db.query(`select 1 from ops.case where (dedupe_key = $1 and status in ('open', 'investigating')) or dedupe_key = any($2::text[]) limit 1`, [topUpCaseKey(t.id), [paidAfterExpiryKey(t.id), paidAfterFailureKey(t.id)]]);
-        if (told.rows.length === 0) breaks += await raise('topup_missing', { attempts: attempts.map((a) => a.n) });
+        // Finance recorded the money as paid to the per-diem by hand (T-2394): no top-up is owed.
+        if (told.rows.length === 0 && !(await approvedTopUpEnd(db, t.id, 'paid_by_hand'))) breaks += await raise('topup_missing', { attempts: attempts.map((a) => a.n) });
       }
     }
     if (!paid && settled.length > 0 && !(await this.returnTold(t.id))) breaks += await raise('topup_without_payment', { topupTransferIds });

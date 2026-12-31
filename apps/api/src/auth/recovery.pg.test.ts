@@ -169,11 +169,13 @@ run('first sign-ins of one account at once, on real Postgres', { timeout: 60_000
     } finally {
       park.gate.release();
     }
-    await one;
+    const completed = await one;
+    // The first sign-in's own answer depends on whether its session was made before or after the recovery took the account's row.
+    if (completed.status === 200) expect(completed.body.tokens).toBeTruthy();
+    else expect(completed).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
     expect((await two).body.tokens?.restrictedUntil).toBeTruthy();
     const after = await account(partyId);
-    expect(after).toMatchObject({ status: 'restricted', passkeys: ['phone-2'] });
-    expect(after.sessions).toContain('phone-2');
+    expect(after).toEqual({ status: 'restricted', passkeys: ['phone-2'], sessions: ['phone-2'] });
   });
 
   it('two dates that do not match at once take two tries', async () => {

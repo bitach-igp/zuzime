@@ -74,8 +74,16 @@ const plain = (s: string): string => s;
 
 /** SES errors that mean the message itself is wrong; every other failure is the provider's or ours to fix. */
 const REJECTED_MESSAGE = new Set(['BadRequestException', 'MessageRejected']);
-/** SES errors that refuse the request for now: the mail was not taken (T-2097). After any other failure it may have gone. */
-const NOT_TAKEN = new Set(['TooManyRequestsException', 'LimitExceededException', 'SendingPausedException', 'AccountSuspendedException', 'MailFromDomainNotVerifiedException']);
+/**
+ * Errors after which the mail was not taken. SES refuses the request for now (T-2097), or for who we are or what we may do: the
+ * signature, the key, the token or the permission (T-2387). `CredentialsProviderError` is the SDK's own, met before a request is
+ * made. After any other failure the mail may have gone.
+ */
+const NOT_TAKEN = new Set([
+  'TooManyRequestsException', 'LimitExceededException', 'SendingPausedException', 'AccountSuspendedException', 'MailFromDomainNotVerifiedException',
+  'AccessDeniedException', 'UnrecognizedClientException', 'InvalidClientTokenId', 'InvalidSignatureException', 'SignatureDoesNotMatch',
+  'IncompleteSignature', 'MissingAuthenticationTokenException', 'ExpiredTokenException', 'ExpiredToken', 'CredentialsProviderError',
+]);
 
 const UTF8 = 'UTF-8';
 const content = (Data: string) => ({ Data, Charset: UTF8 });
