@@ -1588,7 +1588,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2296](T-2296.md) | ADM | The flag page signs off each gate, and opens the flip when all are signed (after T-2294, T-2295) | REQ-ADM-002 | phase 1 · P0 · CODED 2026-12-30 (#1745); reviewed after merge 2026-12-31: APPROVE. |
 | [T-2297](T-2297.md) | INF | The edge limits requests on the join paths by address | REQ-INS-031 | phase 1 · P0 · BUILT 2026-12-31 (#1758) |
 | [T-2298](T-2298.md) | PLT | A worker covers the institutions of each market it is told to | REQ-INS-022, REQ-INS-026, REQ-NOT-003 | phase 1 · P0 · CODED 2026-12-30 (#1732); reviewed after merge 2026-12-31: APPROVE. |
-| [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-30 |
+| [T-2299](T-2299.md) | INF | Each environment states its bank binding and the institution markets its worker covers (after T-2298, T-2187) | REQ-INS-028, REQ-INS-022 | phase 1 · P0 · BUILT 2026-12-31 (#1760) |
 | [T-2300](T-2300.md) | INS | BLOCKED: the join page shows the terms and privacy lines before a person sends their details (after T-2291) | REQ-INS-031 | phase 1 · P0 · BLOCKED 2026-12-30 |
 | [T-2301](T-2301.md) | INS | A person who already has an account can take their place at an institution from the join request | REQ-INS-031, REQ-INS-002 | phase 1 · P2 · SLICED 2026-12-30 |
 | [T-2302](T-2302.md) | AUTH | The first sign-in of a person an institution approved has its own path (after T-2280; reviewer-money) | REQ-AUTH-003, REQ-AUTH-001, REQ-INS-031 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
@@ -1619,3 +1619,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
 | [T-2331](T-2331.md) | INS | Allowance runs: the approval limit (after T-2307; reviewer-money) | REQ-INS-004, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2332](T-2332.md) | INS | Allowance runs: the run request (after T-2331; reviewer-money) | REQ-INS-003, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
+| [T-2391](T-2391.md) | APP | On a phone, a per-diem answer with no money sent asks the member to look first after a purse payment got no answer (after T-2031; reviewer-money; built by the session in apps/mobile; the triggers of `wallet.perDiem` and `p2p.enabled` add T-2391 in an app build in the stores, and `p2p.enabled` the Hebrew QR check of T-2023 on a real phone) | REQ-PAY-001, REQ-PAY-005 | phase 1 · P1 · SLICED 2026-12-31 |
