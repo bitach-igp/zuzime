@@ -4,15 +4,17 @@
 //
 // A release for an enrolment waits until an earlier open has settled (T-2069). In one transaction it takes the `org.member` row, which `open`
 // holds across its provider call, `for update nowait`, and keeps it across the port's release. A held row, or an attempt with no outcome
-// younger than `OPEN_SETTLE_MS` (stored refs or not), is 409: the port is not asked and `mobile.release_refused` follows the request's entry.
+// younger than `OPEN_SETTLE_MS` (stored refs or not), is 409: the port is not asked.
 //
 // The mobile is passed to the port and nowhere else: not to the audit, a log line or an answer. A reason that looks like it carries a
 // number is refused. The port's own error text is never passed on.
 //
 // The audit entry of the request is committed before the port is asked, so a release is on record even if the call stops after it;
-// `mobile.released` follows when the port released something, `mobile.release_nothing_held` when it answered that it held nothing. A
-// repeat answers `released: false`, so the operation takes no Idempotency-Key. A request with neither after it has no recorded outcome
-// (the port failed, or the audit of the release did): a later `release_nothing_held` says so, as the earlier call may have released.
+// `mobile.released` follows when the port released something, `mobile.release_nothing_held` when it answered that it held nothing, and
+// `mobile.release_refused` when nothing was released: the port refused (`refusal` `mobile_in_use` or `not_accepted`) or an earlier open
+// holds the release back (`open_in_progress` or `open_settling`). A repeat answers `released: false`, so the operation takes no
+// Idempotency-Key. A request with none of the three after it has no recorded outcome (the port did not answer or failed in a way it
+// does not name, or the record of its answer failed): a later `release_nothing_held` says so, as the earlier call may have released.
 import { DomainError, isUuidShape } from '@zuz/domain';
 import { FundingAccountError, MemberAccountError, type FundingAccountPort, type MemberAccountPort, type ReleaseMobileResult } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
@@ -65,10 +67,15 @@ function digitValue(digit: string): string {
 
 const off = (): DomainError => new DomainError('FEATURE_OFF', 'Releasing a mobile is not available');
 
+/** Why nothing was released, as `mobile.release_refused` records it. */
+type Refusal = 'mobile_in_use' | 'not_accepted' | 'open_in_progress' | 'open_settling';
+
 /** A release that an earlier open holds back; the port was not asked. */
 class OpenNotSettled extends DomainError {
+  readonly refusal: Refusal;
   constructor(message: string, reason: 'open_in_progress' | 'open_settling') {
     super('IDEMPOTENCY_CONFLICT', message, { reason });
+    this.refusal = reason;
   }
 }
 
@@ -106,6 +113,14 @@ function parse(body: unknown): Input {
 
 const releases = <P extends { releaseMobile?: unknown }>(port: unknown): port is P & Required<Pick<P, 'releaseMobile'>> =>
   typeof (port as { releaseMobile?: unknown } | null | undefined)?.releaseMobile === 'function';
+
+/** The refusal an error stands for, or `undefined` where it does not say that nothing was released. */
+function refusalOf(e: unknown): Refusal | undefined {
+  if (e instanceof OpenNotSettled) return e.refusal;
+  if (!(e instanceof FundingAccountError) && !(e instanceof MemberAccountError)) return undefined;
+  if (e.code === 'DUPLICATE_MOBILE') return 'mobile_in_use';
+  return e.code === 'VALIDATION_FAILED' ? 'not_accepted' : undefined;
+}
 
 /** The port's error as ours, with fixed text: an unknown one goes on and is answered as a 500 with no detail. */
 function mapPortError(e: unknown): unknown {
@@ -161,7 +176,8 @@ export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Hand
       try {
         result = await release();
       } catch (e) {
-        if (e instanceof OpenNotSettled) await d.audit.record({ ...entry, action: 'mobile.release_refused', payload: note(pending) }, req.now);
+        const refusal = refusalOf(e);
+        if (refusal) await d.audit.record({ ...entry, action: 'mobile.release_refused', payload: { ...note(pending), refusal } }, req.now);
         throw mapPortError(e);
       }
       await d.audit.record({ ...entry, action: result.released ? 'mobile.released' : 'mobile.release_nothing_held', payload: note(!result.released && pending) }, req.now);
