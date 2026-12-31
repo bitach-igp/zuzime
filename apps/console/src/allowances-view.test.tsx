@@ -30,6 +30,7 @@ import AllowancesPage from '../app/allowances/page.tsx';
 import { ApproveButton, RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
 import { API_TIMEOUT_MS, WRITE_TIMEOUT_MS } from './api.ts';
+import { fmt } from './allowances.ts';
 import { COPY, t, type CopyKey, type Locale } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 
@@ -419,5 +420,50 @@ describe('a one-time schedule that has run (T-2321, REQ-INS-003, TST-INS-003)', 
   it('the words say that it runs one time and that a new schedule pays again, in both languages', () => {
     expect(COPY.en['allowances.run.once']).toMatch(/one time.*new schedule/);
     expect(COPY.he['allowances.run.once']).toMatch(/פעם אחת.*תוכנית חדשה/);
+  });
+});
+
+describe('the second-approver note and the waiting line (T-2331, REQ-INS-004)', () => {
+  const m = (minor: string, currency: 'ILS' | 'USD') => ({ minor, currency });
+  const answer = (status: string, total: ReturnType<typeof m>, above: ReturnType<typeof m>, needs: boolean) => ({ ...preview, status, total, rows: [{ memberName: 'Student', amount: total }], needsSecondApproval: needs, secondApprovalAbove: above });
+  const words = { en: { ILS: '₪5,000.00', USD: '$1,250.00' }, he: { ILS: '5,000.00', USD: '1,250.00' } };
+  const cases = (['en', 'he'] as const).flatMap((locale) => ([['ILS', '500000', '500001'], ['USD', '125000', '125001']] as const).map((c) => [locale, ...c] as const));
+
+  it.each(cases)('%s, %s: over the value the note and the waiting line name it; at it there is no note', async (locale, currency, at, over) => {
+    const above = m(at, currency);
+    previewReply = { status: 200, body: answer('preview', m(over, currency), above, true) };
+    reply = { status: 200, body: answer('awaiting_second_approval', m(over, currency), above, true) };
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    expect(screen.getByTestId('preview-approver').textContent).toBe(t('allowances.preview.approver', locale, { above: fmt(above, locale) }));
+    expect(screen.getByTestId('preview-approver').textContent).toContain(words[locale][currency]);
+    await click('run-go');
+    expect(screen.getByTestId('run-waiting').textContent).toBe(t('allowances.run.waiting', locale, { above: fmt(above, locale) }));
+    expect(screen.getByTestId('run-waiting').textContent).toContain(words[locale][currency]);
+    cleanup();
+    previewReply = { status: 200, body: answer('preview', above, above, false) };
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    expect(screen.getByTestId('preview-total')).toBeTruthy();
+    expect(screen.queryByTestId('preview-approver')).toBeNull();
+  });
+
+  it('the answer decides, whatever the total is', async () => {
+    const show = async (body: unknown) => {
+      cleanup();
+      previewReply = { status: 200, body };
+      render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale="en" canRun runs={[]} />);
+      await click('run-preview');
+      return screen.queryByTestId('preview-approver')?.textContent;
+    };
+    expect(await show(answer('preview', m('100', 'USD'), m('50', 'USD'), true))).toContain('Over $0.50: ');
+    expect(await show(answer('preview', m('9000000', 'ILS'), m('9000000', 'ILS'), false))).toBeUndefined();
+  });
+
+  it('a waiting run with no amount in its answer still says that it waits', async () => {
+    reply = { status: 200, body: { ...preview, status: 'awaiting_second_approval' } };
+    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} locale="en" />);
+    await click(`approve-${SCHEDULE}-${DATE}`);
+    expect(screen.getByTestId('run-waiting').textContent).toBe(COPY.en['allowances.status.awaiting_second_approval']);
   });
 });
