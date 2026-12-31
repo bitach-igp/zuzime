@@ -305,7 +305,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Hosted USD loads that reach the member's per-diem account as one book payment from the institution's home account (REQ-WAL-016)",
-    "turnOnTrigger": "wallet.perDiem is on; T-2085 to T-2091 are merged; migration ledger/0074 is applied on real Postgres; PRV-205 is closed"
+    "turnOnTrigger": "wallet.perDiem is on; T-2085 to T-2091 are merged; migration ledger/0074 is applied on real Postgres; PRV-205 is closed; T-2380 is merged and deployed"
   },
   {
     "key": "wallet.funderLink",
