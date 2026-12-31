@@ -14,6 +14,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { dispatch } from '../server.ts';
+import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
 import { linkRef } from '../ops/external-ref.ts';
@@ -314,6 +315,7 @@ describe('a release waits until an earlier open has settled (T-2069)', () => {
     expect([...answerOf(r), reasonOf(r)]).toEqual([409, 'IDEMPOTENCY_CONFLICT', 'open_settling']);
     expect(asked).toEqual([]);
     expect(await actions(id)).toEqual(['mobile.release_requested', 'mobile.release_refused']);
+    expect((await audit(id))[1]!.payload).toEqual({ target: 'enrolment', refusal: 'open_settling' });
     expect(await wholeAudit()).not.toContain(DIGITS);
   });
 
@@ -369,6 +371,112 @@ describe('a release waits until an earlier open has settled (T-2069)', () => {
       ['mobile.release_refused', true],
       ['mobile.release_requested', undefined],
       ['mobile.release_nothing_held', true],
+    ]);
+  });
+});
+
+describe('a refused release has its refusal on record (T-2386)', () => {
+  const subjects = async () => [
+    { target: 'party', body: { partyId: uuidv7(NOW) }, PortError: FundingAccountError },
+    { target: 'enrolment', body: { enrolmentId: await enrolment(INST) }, PortError: MemberAccountError },
+  ];
+  const idOf = (body: { partyId?: string; enrolmentId?: string }) => (body.partyId ?? body.enrolmentId)!;
+  const release = (body: object) => post({ ...body, mobile: MOBILE, reason: 'refused open' });
+  const fails = (error: Error) => (answer = async () => Promise.reject(error));
+  const nothingHeld = () => (answer = async () => ({ released: false }));
+  const marks = async (subject: string) => (await audit(subject)).map((e) => [e.action, e.payload['refusal'], e.payload['earlierOutcomeUnrecorded']]);
+  const refusals = [
+    ['DUPLICATE_MOBILE', 'mobile_in_use', 409],
+    ['VALIDATION_FAILED', 'not_accepted', 422],
+  ] as const;
+
+  it('C1 each refusal of the port follows its request, and a later release that holds nothing has no mark', async () => {
+    for (const [portCode, refusal, status] of refusals) {
+      for (const { target, body, PortError } of await subjects()) {
+        fails(new PortError(portCode, `held ${MOBILE}`));
+        expect((await release(body)).status).toBe(status);
+        const entry = { actor_id: ops.staffId, actor_role: 'ops', subject: idOf(body), reason: 'refused open' };
+        expect(await audit(idOf(body))).toEqual([
+          { ...entry, action: 'mobile.release_requested', payload: { target } },
+          { ...entry, action: 'mobile.release_refused', payload: { target, refusal } },
+        ]);
+        nothingHeld();
+        expect((await release(body)).body).toEqual({ released: false });
+        expect((await audit(idOf(body))).at(-1)).toEqual({ ...entry, action: 'mobile.release_nothing_held', payload: { target } });
+      }
+    }
+    expect(await wholeAudit()).not.toContain(DIGITS);
+  });
+
+  it('C2 a refusal carries forward that an earlier release has no known outcome', async () => {
+    for (const [portCode, refusal] of refusals) {
+      for (const { body, PortError } of await subjects()) {
+        fails(new PortError('PROVIDER_UNAVAILABLE', `down ${MOBILE}`));
+        await release(body);
+        fails(new PortError(portCode, `held ${MOBILE}`));
+        for (let i = 0; i < 2; i += 1) await release(body);
+        nothingHeld();
+        await release(body);
+        expect(await marks(idOf(body))).toEqual([
+          ['mobile.release_requested', undefined, undefined],
+          ['mobile.release_requested', undefined, undefined],
+          ['mobile.release_refused', refusal, true],
+          ['mobile.release_requested', undefined, undefined],
+          ['mobile.release_refused', refusal, true],
+          ['mobile.release_requested', undefined, undefined],
+          ['mobile.release_nothing_held', undefined, true],
+        ]);
+      }
+    }
+    expect(await wholeAudit()).not.toContain(DIGITS);
+  });
+
+  it('C3 a failure the port does not name records no refusal', async () => {
+    for (const { body, PortError } of await subjects()) {
+      const unnamed = [new Error(`boom ${MOBILE}`), new PortError('PROVIDER_UNAVAILABLE', `down ${MOBILE}`), new PortError('IDEMPOTENCY_CONFLICT', `odd ${MOBILE}`), Object.assign(new Error('not of the port'), { code: 'DUPLICATE_MOBILE' })];
+      for (const error of unnamed) {
+        fails(error);
+        await release(body);
+      }
+      expect((await audit(idOf(body))).map((e) => e.action)).toEqual(unnamed.map(() => 'mobile.release_requested'));
+      nothingHeld();
+      await release(body);
+      expect((await marks(idOf(body))).at(-1)).toEqual(['mobile.release_nothing_held', undefined, true]);
+    }
+  });
+
+  it('C4 a refusal whose record failed leaves the release with no known outcome', async () => {
+    const body = { partyId: uuidv7(NOW) };
+    const record = AuditService.prototype.record;
+    const lost = vi.spyOn(AuditService.prototype, 'record').mockImplementation(async function (this: AuditService, input, now, to) {
+      if (input.action === 'mobile.release_refused') throw new Error('audit down');
+      return record.call(this, input, now, to);
+    });
+    try {
+      fails(new FundingAccountError('DUPLICATE_MOBILE', 'held'));
+      expect((await release(body)).status).toBe(500);
+    } finally {
+      lost.mockRestore();
+    }
+    nothingHeld();
+    await release(body);
+    expect((await marks(body.partyId)).at(-1)).toEqual(['mobile.release_nothing_held', undefined, true]);
+  });
+
+  it('C5 a release refused while an open is in flight says so', async () => {
+    const enrolmentId = await enrolment(INST);
+    /** The enrolment's row is held by another transaction: PGlite is one connection, so the lock error is stood in for. */
+    const held: Database = {
+      query: (text, params) => db.query(text, params),
+      transaction: (fn) => db.transaction((tx) => fn({ query: (text, params) => (text.includes('for update nowait') ? Promise.reject(Object.assign(new Error('held'), { code: '55P03' })) : tx.query(text, params)) })),
+    };
+    const handler = mobileReleaseHandlers({ db: held, audit: new AuditService(db), partyPort: undefined, enrolmentPort: { releaseMobile: releaser('enrolment') }, homeOf: async () => 'h:home' })['releaseAdminMobile']!;
+    const call = handler(makeRequest({ method: 'POST', path: '/admin/mobile-releases', principal: { kind: 'staff', partyId: uuidv7(NOW), subject: uuidv7(NOW), roles: ['ops'], sessionId: 'staff:s', deviceId: 'admin-console' }, body: { enrolmentId, mobile: MOBILE, reason: 'x' }, now: NOW }));
+    expect((await call).body).toMatchObject({ reason: 'open_in_progress' });
+    expect(asked).toEqual([]);
+    expect((await audit(enrolmentId)).map((e) => [e.action, e.payload])).toEqual([
+      ['mobile.release_requested', { target: 'enrolment' }],
+      ['mobile.release_refused', { target: 'enrolment', refusal: 'open_in_progress' }],
     ]);
   });
 });
