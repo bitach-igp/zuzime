@@ -57,6 +57,7 @@ const en = {
 
   doneTitle: 'We received your details',
   doneBody: 'Your organization will review them. You can close this page.',
+  doneNext: 'When your organization approves, get the Zuz app and sign in with this phone number.',
 
   goneTitle: 'This link is not valid',
   goneBody: 'Ask your organization for a new link.',
@@ -137,6 +138,7 @@ const he: JoinCopy = {
 
   doneTitle: 'קיבלנו את הפרטים שלכם',
   doneBody: 'הארגון שלכם יבדוק אותם. אפשר לסגור את העמוד.',
+  doneNext: 'אחרי האישור של הארגון, הורידו את אפליקציית Zuz והיכנסו עם מספר הטלפון הזה.',
 
   goneTitle: 'הקישור הזה לא תקף',
   goneBody: 'בקשו מהארגון שלכם קישור חדש.',

@@ -201,6 +201,17 @@ describe('the join page (TST-INS-031)', () => {
     expect(text(partner)).not.toMatch(/מסכי|הסכמ|מאשר|מקבל את|קראתי/);
   });
 
+  it.each(LANGS)('%s: the last step says what comes next, and has no link while there is no store address (T-2303)', (lang) => {
+    const done = block(lang, 'done');
+    expect(text(done)).toBe(`${JOIN_COPY[lang].doneTitle} ${JOIN_COPY[lang].doneBody} ${JOIN_COPY[lang].doneNext}`);
+    expect(done).not.toMatch(/<a\b|href=/);
+  });
+
+  it('the next step names the approval, the Zuz app and this phone number, in that order (T-2303)', () => {
+    expect(JOIN_COPY.en.doneNext).toMatch(/approve.*Zuz app.*this phone number/i);
+    expect(JOIN_COPY.he.doneNext).toMatch(/אישור.*אפליקציית Zuz.*מספר הטלפון הזה/);
+  });
+
   it('sends nothing by itself: no form has an address, a field with a name of its own, or a submit the browser would carry out', () => {
     for (const form of tags(html, 'form')) {
       expect(form).toContain('method="dialog"');

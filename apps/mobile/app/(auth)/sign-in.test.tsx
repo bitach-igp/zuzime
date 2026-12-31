@@ -18,12 +18,13 @@ import { createSignInModel } from './signin.model.ts';
 import { SupportProvider } from '../../src/support.ts';
 import SignInScreen, { SignInView, useSignInModel } from './sign-in.tsx';
 
-const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark', os: 'web', back: [] as (() => boolean)[] }));
+const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark', os: 'web', fontScale: 1, width: 390, back: [] as (() => boolean)[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
     ...real,
     useColorScheme: () => phone.scheme,
+    useWindowDimensions: () => ({ width: phone.width, height: 844, scale: 2, fontScale: phone.fontScale }),
     Platform: { ...real.Platform, get OS() { return phone.os; } },
     // The phone's own back: the newest listener that answers true takes the press.
     BackHandler: { addEventListener: (_: string, l: () => boolean) => (phone.back.push(l), { remove: () => void phone.back.splice(phone.back.indexOf(l), 1) }) },
@@ -320,7 +321,7 @@ describe('phone numbers in Hebrew (T-1949)', () => {
 });
 
 describe('the Emergency link (T-2137, TST-UX-001)', () => {
-  const STEPS = ['passkey', 'recovery', 'signup', 'verify', 'locked', 'enrol', 'done'] as const;
+  const STEPS = ['passkey', 'recovery', 'signup', 'verify', 'locked', 'birth', 'enrol', 'done'] as const;
   function mount(locale: Locale, emergency: string | undefined) {
     cleanup();
     vi.mocked(createSignInModel).mockClear();
@@ -422,5 +423,95 @@ describe('the words about a hold stay until Continue (T-2202, TST-AUTH-003)', ()
     }
     await signedIn('en');
     expect(phone.back).toEqual([]);
+  });
+});
+
+describe('the first sign-in of a person an institution approved (T-2303, TST-AUTH-003, TST-INS-031)', () => {
+  type Result = Awaited<ReturnType<AuthApi['registerPasskey']>>;
+  const options = {} as Record<string, never>;
+  async function show(locale: Locale, answer: Result, open: 'cantUsePasskey' | 'startSignUp' = 'cantUsePasskey') {
+    cleanup();
+    const registerPasskey = vi.fn(async (): Promise<Result> => answer);
+    const model = createSignInModel({ api: { ...api, verifyOtp: async () => ({ verified: true, attemptsLeft: 5, otpSessionToken: 'otps' }), registerPasskey }, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter('/(auth)/sign-in'), now: () => new Date('2026-12-31T09:00:00Z'), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <SignInView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => model[open]());
+    await act(async () => model.setPhone('+972501234567'));
+    await act(async () => model.sendCode());
+    await act(async () => model.setCode('123456'));
+    await act(async () => model.submitCode());
+    return { model, registerPasskey };
+  }
+  const FIELDS = ['day', 'month', 'year'] as const;
+  const required: Result = { options, firstSignIn: { dateOfBirth: 'required', triesLeft: 3 } };
+
+  it.each(['en', 'he'] as const)('welcomes and asks for the day, the month and the year, each named, with no word of a hold (%s)', async (locale) => {
+    const { model, registerPasskey } = await show(locale, required);
+    const step = screen.getByTestId('screen-first-sign-in');
+    expect(step.textContent).toContain(COPY[locale]['signin.first.title']);
+    expect(step.textContent).toContain(COPY[locale]['signin.first.subtitle']);
+    expect(screen.queryByTestId('recovery-hold')).toBeNull();
+    for (const f of FIELDS) {
+      const field = screen.getByLabelText(COPY[locale][`signin.first.${f}`]);
+      expect(field).toBe(screen.getByTestId(`birth-${f}`));
+      expect(field.getAttribute('inputmode')).toBe('numeric');
+    }
+    expect(document.activeElement).toBe(screen.getByTestId('birth-day'));
+    expect(getComputedStyle(screen.getByTestId('birth-fields')).direction).toBe(locale === 'he' ? 'rtl' : 'ltr');
+
+    // Continue waits for all three, then sends them once.
+    expect(screen.getByTestId('birth-submit').getAttribute('aria-disabled')).toBe('true');
+    for (const [f, v] of [['day', '3'], ['month', '2'], ['year', '2001']] as const) await act(async () => void fireEvent.change(screen.getByTestId(`birth-${f}`), { target: { value: v } }));
+    expect(model.store.get().birth).toEqual({ day: '3', month: '2', year: '2001' });
+    registerPasskey.mockResolvedValueOnce({ firstSignIn: { dateOfBirth: 'no_match', triesLeft: 2 } });
+    await act(async () => void fireEvent.click(screen.getByTestId('birth-submit')));
+    expect(registerPasskey).toHaveBeenLastCalledWith({ purpose: 'recovery', dateOfBirth: '2001-02-03' });
+    expect(screen.getByTestId('signin-error').textContent).toContain(COPY[locale]['signin.first.noMatch']);
+    expect(screen.getByTestId('birth-tries').textContent).toContain('2');
+    for (const f of FIELDS) expect((screen.getByTestId(`birth-${f}`) as HTMLInputElement).value).toBe('');
+  });
+
+  it.each(['en', 'he'] as const)('at the largest text size, and on a narrow phone, the fields are one under the other and the words are whole (%s)', async (locale) => {
+    const direction = () => getComputedStyle(screen.getByTestId('birth-fields')).flexDirection;
+    try {
+      await show(locale, required);
+      expect(direction()).toBe('row');
+      for (const size of [{ fontScale: 2, width: 390 }, { fontScale: 1, width: 320 }]) {
+        Object.assign(phone, size);
+        await show(locale, required);
+        expect(direction()).toBe('column');
+        for (const key of ['signin.first.title', 'signin.first.subtitle', 'signin.first.day', 'signin.first.month', 'signin.first.year', 'common.continue', 'common.back'] as const) {
+          for (const el of screen.getAllByText(COPY[locale][key])) expect(getComputedStyle(el).textOverflow, key).not.toBe('ellipsis');
+        }
+      }
+    } finally {
+      Object.assign(phone, { fontScale: 1, width: 390 });
+    }
+  });
+
+  it('Back leaves the step', async () => {
+    const { model } = await show('en', required);
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: COPY.en['common.back'] })));
+    expect(model.store.get().mode).toBe('passkey');
+  });
+
+  it.each(['en', 'he'] as const)('after the last try the passkey step says why and shows the hold (%s)', async (locale) => {
+    await show(locale, { options, firstSignIn: { dateOfBirth: 'spent', triesLeft: 0 } });
+    expect(screen.getByTestId('screen-enrol')).toBeTruthy();
+    expect(screen.getByTestId('signin-error').textContent).toContain(COPY[locale]['signin.first.spent']);
+    expect(screen.getByTestId('recovery-hold').textContent).toContain(COPY[locale]['verify.recoveryHold']);
+  });
+
+  it.each(['en', 'he'] as const)('a number that has an account: the code step says so, with the number in its field (%s)', async (locale) => {
+    const { model, registerPasskey } = await show(locale, { options }, 'startSignUp');
+    registerPasskey.mockResolvedValueOnce({ options }).mockRejectedValueOnce(Object.assign(new Error('taken'), { code: 'IDEMPOTENCY_CONFLICT', status: 409 }));
+    await act(async () => model.createPasskey());
+    expect(screen.getByTestId('screen-recovery')).toBeTruthy();
+    expect(screen.getByTestId('signin-notice').textContent).toContain(COPY[locale]['signin.hasAccount']);
+    expect(screen.queryByTestId('signin-error')).toBeNull();
+    expect((screen.getByTestId('signin-phone') as HTMLInputElement).value).toBe('+972501234567');
   });
 });

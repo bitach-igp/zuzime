@@ -135,6 +135,8 @@ function Steps({ lang, notice }: { lang: Lang; notice: JoinNoticeVersion }) {
       <div data-join="done" hidden>
         <h2>{c.doneTitle}</h2>
         <p>{c.doneBody}</p>
+        {/* No store link: the site's config has no store address yet. */}
+        <p>{c.doneNext}</p>
       </div>
 
       <div data-join="gone" hidden>
