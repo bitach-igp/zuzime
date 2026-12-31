@@ -29,6 +29,9 @@ How to sign in (a passkey account, no user name or password)
 4. Accept the system "Create a passkey" prompt. The device needs a screen lock.
 Later launches use "Sign in with passkey". If "Can't use passkey?" is chosen, the same code is used. If the passkey cannot be created on your device, a screen recording of this whole flow is here: [[H: screen-recording link]].
 
+Who can hold an account
+A bank account is for a person who is 14 or older, and under 18 it needs the consent of a parent or guardian. An institution (a non-profit organization) opens it for the person. The account you create in the steps above is for sign-in and holds no money.
+
 What is on in this build
 - Create an account and sign in with a passkey [[H: confirm on in staging]]
 - Read the terms and the privacy policy in the app [[H: confirm on in staging]]
@@ -63,7 +66,7 @@ User name: none. Password: none. Zuz has no user name or password. An account is
 
 <!-- block:play-app-access:start -->
 ```text
-Test build on our staging environment: sample data, no real money. No user name or password; sign in with a passkey. Choose Create account, enter any phone number, enter the one-time code [[H: staging one-time code]], accept "Create a passkey" (screen lock needed). Same features for every account. Recording: [[H: screen-recording link]]. Close account: Home, Settings, Close account. Contact: [[H: contact name]], [[H: contact e-mail]]
+Test build on our staging environment: sample data, no real money. No user name or password; sign in with a passkey. Choose Create account, enter any phone number, enter the one-time code [[H: staging one-time code]], accept "Create a passkey" (screen lock needed). Same features for every account. Institutions open bank accounts: 14+; under 18 with consent. Recording: [[H: screen-recording link]]. Close account: Home, Settings, Close account. Contact: [[H: contact name]], [[H: contact e-mail]]
 ```
 <!-- block:play-app-access:end -->
 
