@@ -27,6 +27,7 @@ const STAFF_DECIDES: Record<ApprovalKind, boolean> = {
   addon_resolution: true,
   closure_refund: true,
   payout_end: true,
+  topup_end: true,
   zuz_staff_change: false,
   allowance_run: false,
   payout: false,

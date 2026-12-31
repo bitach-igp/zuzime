@@ -6,7 +6,9 @@
 //   request is read. The framed address is the vendor's answer for that load at the moment of the view, never one from the request, and it is never stored.
 // - The page only reads. A payment is settled by the webhook and the sweep, as before; a message from the frame runs in the payer's browser and
 //   can be forged, so all it does is show a line of text and, where PAYMENT_RETURN_ORIGIN is set (T-2096), move to our own fixed `/payment/done`.
-// - The token is a bearer of one thing: seeing a load's amount and paying it. It is short-lived, never logged by this API, and sent to nobody (`no-referrer`).
+// - The token is a bearer of one thing: seeing a load's amount and paying it. It works until the vendor's page ends, 24 hours where that page has no
+//   expiry (T-2383); it is never logged by this API, and sent to nobody (`no-referrer`). What it opens is decided at each view.
+// - One API process asks the vendor, in one clock minute, at most 10 times for one load, 20 times for one payer's loads together and 120 times in all.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { DomainError, format, isUuidShape, type Money } from '@zuz/domain';
 import { isHttpsUrl } from '@zuz/ports';
@@ -14,12 +16,14 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import { route, type Handler, type HttpResponse } from '../http.ts';
 import { ACH_FLAG } from './load-workflow.ts';
 
-/** How long an address works. The app asks for the load again for a new one. */
-export const TOKEN_TTL_MS = 60 * 60_000;
+/** How long an address works where the vendor's page has no expiry. The app asks for the load again for a new one. */
+export const TOKEN_TTL_MS = 24 * 60 * 60_000;
 /** Pages one API process asks the vendor for in one clock minute; a token that does not verify uses none. */
 export const PAGES_PER_MINUTE = 120;
 /** Of those, the most for one load, so reloading one page does not use up the others' share. */
 export const PAGES_PER_LOAD = 10;
+/** Of those, the most for one payer's loads together. */
+export const PAGES_PER_PAYER = 20;
 const CONTEXT = 'wallet.pay_page';
 const TOKEN = /^([0-9a-f-]{36})\.([0-9a-z]{1,11})\.([A-Za-z0-9_-]{43})$/;
 
@@ -51,10 +55,10 @@ export class PayPageLinks {
     return this.index(`${id}.${exp}`, CONTEXT).toString('base64url');
   }
 
-  /** The address for a load, until `expiresAt` at the latest; undefined where this API is not served on https. */
+  /** The address for a load, working until `expiresAt`, the vendor page's end, or for TOKEN_TTL_MS where it has none; undefined where this API is not served on https. */
   urlFor(loadId: string, expiresAt: string | undefined, now: Date): string | undefined {
     if (!isHttpsUrl(this.base)) return undefined;
-    const end = Math.min(now.getTime() + TOKEN_TTL_MS, expiresAt === undefined ? Infinity : Date.parse(expiresAt));
+    const end = expiresAt === undefined ? now.getTime() + TOKEN_TTL_MS : Date.parse(expiresAt);
     const exp = Math.floor(end / 1000).toString(36);
     return `${this.base}${loadId}.${exp}.${this.mac(loadId, exp)}`;
   }
@@ -121,9 +125,11 @@ function payPage(p: Payable, returnTo: string | undefined): HttpResponse<string>
   return html(200, `<p class="amount" dir="ltr">${esc(format(p.amount, 'en-US'))}</p>${lines(COPY.statement)}<div id="done"${returnTo === undefined ? '' : ` data-return="${esc(returnTo)}"`} hidden>${lines(COPY.done)}</div>${frame}${lines(COPY.after)}`, { origin, moves: returnTo !== undefined });
 }
 
-export function payPageHandlers(d: { links: PayPageLinks; flags: FeatureFlags; loads: { payable(loadId: string, now: Date): Promise<Payable | undefined> }; /** `PaymentReturn.done`, from configuration (T-2096). Unset, the page stays where it is. */ returnTo?: string }): Record<string, Handler> {
-  // One minute's views, by load. A load is noted only when a view is spent, so there are never more than PAGES_PER_MINUTE of them.
-  let bucket = { minute: -1, used: 0, byLoad: new Map<string, number>() };
+export function payPageHandlers(d: { links: PayPageLinks; flags: FeatureFlags; loads: { payerOf(loadId: string): Promise<string | undefined>; payable(loadId: string, now: Date): Promise<Payable | undefined> }; /** `PaymentReturn.done`, from configuration (T-2096). Unset, the page stays where it is. */ returnTo?: string }): Record<string, Handler> {
+  // One minute's views, by load and by payer. Either is noted only when a view is spent, so there are never more than PAGES_PER_MINUTE of each.
+  let bucket = { minute: -1, used: 0, byLoad: new Map<string, number>(), byPayer: new Map<string, number>() };
+  const full = (id: string) => (bucket.byLoad.get(id) ?? 0) >= PAGES_PER_LOAD || bucket.used >= PAGES_PER_MINUTE;
+  const busy = () => html(429, lines(COPY.unavailable));
   const closed = () => html(404, lines(COPY.closed));
   return {
     // Public: the token is the permission. Every answer is a page, since a person reads it.
@@ -131,11 +137,16 @@ export function payPageHandlers(d: { links: PayPageLinks; flags: FeatureFlags; l
       const id = d.links.read(req.params['token'] ?? '', req.now);
       if (id === undefined || !(await d.flags.isOn(ACH_FLAG))) return closed();
       const minute = Math.floor(req.now.getTime() / 60_000);
-      if (bucket.minute !== minute) bucket = { minute, used: 0, byLoad: new Map() };
-      const ofLoad = bucket.byLoad.get(id) ?? 0;
-      if (ofLoad >= PAGES_PER_LOAD || bucket.used >= PAGES_PER_MINUTE) return html(429, lines(COPY.unavailable));
+      if (bucket.minute !== minute) bucket = { minute, used: 0, byLoad: new Map(), byPayer: new Map() };
+      if (full(id)) return busy();
+      const payer = await d.loads.payerOf(id);
+      if (payer === undefined) return closed();
+      // Checked again, in one step with the spend: other views run while the record is read.
+      const ofPayer = bucket.byPayer.get(payer) ?? 0;
+      if (full(id) || ofPayer >= PAGES_PER_PAYER) return busy();
       bucket.used += 1;
-      bucket.byLoad.set(id, ofLoad + 1);
+      bucket.byLoad.set(id, (bucket.byLoad.get(id) ?? 0) + 1);
+      bucket.byPayer.set(payer, ofPayer + 1);
       try {
         const payable = await d.loads.payable(id, req.now);
         return payable ? payPage(payable, d.returnTo) : closed();

@@ -4,11 +4,17 @@
 //
 // The workflow logic is deterministic over an `activities` interface so tests drive it
 // without a vendor and the scheduler (ADR-002) runs it unchanged.
-import { DomainError, money, type Money } from '@zuz/domain';
+import { DomainError, money, toWire, type Money } from '@zuz/domain';
 import { approversRequired } from '../../approvals/service.ts';
 
 export interface AllowanceMember {
   memberPartyId: string;
+}
+
+/** How many people a run pays and how much in all, as its preview showed them (T-2332). */
+export interface ExpectedRun {
+  memberCount: number;
+  total: Money;
 }
 
 export interface Preview {
@@ -96,20 +102,32 @@ export const CHILD_RETRIES = 3;
 export const workflowId = (scheduleId: string, runDate: string): string => `allowance:${scheduleId}:${runDate}`;
 export const transferKey = (wf: string, memberPartyId: string): string => `${wf}:${memberPartyId}`;
 
-export async function preview(a: AllowanceActivities, scheduleId: string, runDate: string): Promise<Preview> {
+/** Refuses a run whose list is not the one it was asked for with: the count, the currency and the amount must each be the same (T-2332). */
+export function requireExpected(p: Pick<Preview, 'memberCount' | 'total'>, expected: ExpectedRun): void {
+  if (p.memberCount === expected.memberCount && p.total.currency === expected.total.currency && p.total.minor === expected.total.minor) return;
+  throw new DomainError('IDEMPOTENCY_CONFLICT', 'The people or the total of this run changed; this request paid nobody', { reason: 'run_changed', current: { memberCount: p.memberCount, total: toWire(p.total) } });
+}
+
+/** The run's plan with the amount each member is paid, both from one reading. */
+async function plan(a: AllowanceActivities, scheduleId: string, runDate: string): Promise<{ p: Preview; amount: Money }> {
   const s = await a.loadSchedule(scheduleId);
   if (!s.active) throw new DomainError('VALIDATION_FAILED', 'Schedule is not active');
   const members = await a.listMembers(s.institutionId, s.memberFilter);
   const total = money(s.amount.minor * BigInt(members.length), s.amount.currency);
   const p: Preview = { workflowId: workflowId(scheduleId, runDate), scheduleId, runDate, memberCount: members.length, total, members, requiresSecondApproval: approversRequired('allowance_run', total) > 1 };
   await a.recordRun(p, 'preview');
-  return p;
+  return { p, amount: s.amount };
 }
 
-/** The workflow body. Deterministic: every effect goes through `a`; concurrency is bounded; results are idempotent. */
-export async function run(a: AllowanceActivities, scheduleId: string, runDate: string, requestedBy: string): Promise<RunSummary> {
-  const p = await preview(a, scheduleId, runDate);
-  const s = await a.loadSchedule(scheduleId);
+export const preview = async (a: AllowanceActivities, scheduleId: string, runDate: string): Promise<Preview> => (await plan(a, scheduleId, runDate)).p;
+
+/**
+ * The workflow body. Deterministic: every effect goes through `a`; concurrency is bounded; results are idempotent. A request passes the numbers it
+ * was made with as `expected`: they are compared with the list paid below, before the run asks for or gets an approval (T-2332).
+ */
+export async function run(a: AllowanceActivities, scheduleId: string, runDate: string, requestedBy: string, expected?: ExpectedRun): Promise<RunSummary> {
+  const { p, amount } = await plan(a, scheduleId, runDate);
+  if (expected) requireExpected(p, expected);
   if (!(await a.isApproved(p.workflowId, p.total, requestedBy))) {
     await a.recordRun(p, 'awaiting_second_approval');
     throw new DomainError('FORBIDDEN', 'Awaiting second approval', { workflowId: p.workflowId });
@@ -129,7 +147,7 @@ export async function run(a: AllowanceActivities, scheduleId: string, runDate: s
       while (attempts < CHILD_RETRIES) {
         attempts += 1;
         try {
-          const answer = await a.payMember(p.workflowId, key, m.memberPartyId, s.amount, attempt);
+          const answer = await a.payMember(p.workflowId, key, m.memberPartyId, amount, attempt);
           if (answer.status === 'pending') {
             await a.recordPayment(p.workflowId, m.memberPartyId, key, 'pending', attempts, undefined, undefined, attempt);
             pending += 1;
@@ -161,9 +179,9 @@ export async function run(a: AllowanceActivities, scheduleId: string, runDate: s
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, Math.max(1, p.members.length)) }, worker));
-  if (superseded) return { workflowId: p.workflowId, status: 'running', superseded: true, attempt, paid, pending, failures, total: money(s.amount.minor * BigInt(paid), s.amount.currency) };
+  if (superseded) return { workflowId: p.workflowId, status: 'running', superseded: true, attempt, paid, pending, failures, total: money(amount.minor * BigInt(paid), amount.currency) };
   const status = pending > 0 ? 'running' : failures === 0 ? 'completed' : 'failed';
-  const summary: RunSummary = { workflowId: p.workflowId, status, paid, pending, failures, attempt, total: money(s.amount.minor * BigInt(paid), s.amount.currency) };
+  const summary: RunSummary = { workflowId: p.workflowId, status, paid, pending, failures, attempt, total: money(amount.minor * BigInt(paid), amount.currency) };
   const end = await a.recordRun(p, status, { failures, attempt });
   // On the per-diem rail the end read the rows: they, not this invocation's counts, say how the run stands (and the event is already enqueued).
   if (end) return { ...summary, status: end.status, paid: end.paid, pending: end.pending, failures: end.failures, total: end.total };
