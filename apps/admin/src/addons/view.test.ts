@@ -1,7 +1,7 @@
 // T-1841 (REQ-MKT-001, REQ-ADM-005): the add-on orders pages. What they show each role, what their one route sends, and what they
 // say when an answer is lost. The pages and the route run here against the in-memory data.
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import OrderPage from '../../app/addon-orders/[orderId]/page.tsx';
 import { POST } from '../../app/addon-orders/[orderId]/actions/route.ts';
 import ListPage from '../../app/addon-orders/page.tsx';
@@ -28,7 +28,10 @@ const LPA = 'LPA:1$smdp.example.com$SECRET-MATCHING-ID';
 const sold = { orderId: UNKNOWN, market: 'IL' as const, key: 'form-key-1', note: 'On the vendor list', outcome: 'purchased' as const, vendorOrderId: 'V-100', iccid: ICCID, lpa: LPA };
 
 let data: AdminData;
+// The pages read the clock themselves, so it is held at NOW: a proposal made here must not expire with the calendar.
+afterEach(() => vi.useRealTimers());
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'], now: NOW });
   data = memoryAdminData();
   held.data = data;
   held.actor = FIN;
