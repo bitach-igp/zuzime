@@ -214,8 +214,12 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
    beta review (**verify**).
 7. Questionnaires in App Store Connect: App Privacy (section 7), export compliance (the app uses only the system's HTTPS and
    passkey cryptography; answer the encryption question yourself, `ITSAppUsesNonExemptEncryption` is deliberately **not** set in
-   `app.json`; **verify** the current wording), age rating, content rights, category Finance.
+   `app.json`; **verify** the current wording), age rating (below), content rights, category Finance.
 8. Financial-services declarations and the publisher's authority: **verify** with counsel before submitting (rollout plan 3.6).
+9. Age rating: the audience is 14 and older, with a guardian's consent under 18, so the age rating questionnaire is answered again.
+   Apple's ratings are 4+, 9+, 13+, 16+ and 18+ (**verify** in App Store Connect). None starts at 14, and a rating of 16+ or higher is
+   above the age of a holder of 14 or 15.
+   Date of the new answers: ______ (**H**: written by the person who gives them).
 
 ## 5. Google Play: H items
 
@@ -227,9 +231,15 @@ it is built (`apps/mobile/app.config.ts`, only with `EXPO_PUBLIC_APP_ENV=staging
    `apps/web/src/app-ids.ts`.
 4. Create a **service account** for EAS to upload (Setup, API access) with release permissions, and keep its JSON key out of the
    repository (section 6). The very first upload of an app must be done by hand in the console (**verify**; the API may refuse it).
-5. Fill the forms: Data safety (section 7), content rating, target audience (adults), financial features declaration (**verify**;
-   rollout plan 3.6), privacy policy URL (T-0048 page on `zuzime.com`), ads (none), app access (section 8).
+5. Fill the forms: Data safety (section 7), content rating, target audience (14 and older, with a guardian's consent
+   under 18; below), financial features declaration (**verify**; rollout plan 3.6), privacy policy URL (T-0048 page on `zuzime.com`), ads (none), app access (section 8).
 6. Internal testing track first; then closed testing with the cohort.
+
+### Target audience
+
+A holder is **14 or older, with a guardian's consent under 18**, and an institution opens the account (the age rule:
+`apps/api/src/wallet/per-diem-eligibility.ts` and its test). In Play's target age groups this is **13-15** (which starts a year below
+14), **16-17** and **18 and over** (**verify** the groups, and what choosing a group under 18 asks for, in the console).
 
 ### Store records (2026-12-29)
 
@@ -248,6 +258,9 @@ Content rating answers given on 2026-12-29:
 | Advertising ID | Not used |
 
 A change in the app that changes an answer means a new questionnaire before that build is released.
+
+A change of audience does too: with the audience at 14 and older (above), the questionnaire is answered again.
+Date of the new answers: ______ (**H**: written by the person who gives them).
 
 ## 6. Expo and GitHub: H items, and how to produce signed artifacts
 
@@ -302,7 +315,8 @@ and Google treat that as collection by us, not as sharing (**verify** the curren
 | Data | Why collected | Apple manifest type | Apple label | Google Data safety type | Linked to the person | When | Source in code |
 |---|---|---|---|---|---|---|---|
 | Name | Account, sending and receiving, receipts | `NSPrivacyCollectedDataTypeName` | Contact Info, Name | Personal info, Name | Yes | Sign-up and profile | `apps/mobile/app/settings/name.tsx` |
-| E-mail address | Account, receipts, notices | `NSPrivacyCollectedDataTypeEmailAddress` | Contact Info, Email Address | Personal info, Email address | Yes | Not collected in phase 1: the app has no field for the member's own address; a funder's invitation by e-mail reads the invitee's address only while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
+| E-mail address | Account, receipts, notices, the account's owner details; the member's own address is stored sealed | `NSPrivacyCollectedDataTypeEmailAddress` | Contact Info, Email Address | Personal info, Email address | Yes | Not collected in phase 1 by the app: the member's own address is collected on the web join page, not by the app, unless T-1759 is in the build; a funder's invitation by e-mail reads the invitee's address only while `billing.stripe` or `wallet.funderLink` is on | `apps/web/app/welcome/page.tsx`, `apps/api/src/institutions/join/public-submit.ts`, `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
+| Date of birth | A holder is 14 or older, and under 18 needs a guardian's consent; it is also one of the account's owner details, which go to the bank partner when the account is opened. Stored sealed | `NSPrivacyCollectedDataTypeOtherDataTypes` (**verify** the Apple type) | Other Data, Other Data Types (**verify**) | Personal info, Other info (**verify**) | Yes | Not collected in phase 1 by the app: it is collected on the web join page, not by the app, unless T-1759 is in the build | `apps/web/app/welcome/page.tsx`, `apps/api/src/institutions/join/public-submit.ts`, `apps/api/src/me/funding-details.ts` |
 | Phone number | Sign-in code, recipient lookup, notices | `NSPrivacyCollectedDataTypePhoneNumber` | Contact Info, Phone Number | Personal info, Phone number | Yes | Sign-up; a recipient's number is typed, or picked while `p2p.contactPick` is on, only in the send and invite screens, which need `p2p.enabled` or `phase1.recipientInvite`, and a funder's invitation screens also take a number, while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/(auth)/signin.model.ts`, `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
 | User ID and passkey (the account's party id, session tokens, the passkey's credential id and public key) | Account, sign-in, session | `NSPrivacyCollectedDataTypeUserID` | Identifiers, User ID | Personal info, User IDs | Yes | Sign-up and every sign-in | `apps/mobile/src/session.ts`, `apps/mobile/src/secure-session.ts`, `apps/mobile/src/native-passkeys.ts` |
 | Device and install id, device model, language, push token | Passkey and session binding, fraud limits, a label for the passkey in the device list, the language of the sign-in code, push delivery | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID | Device or other IDs | Yes | After sign-in: the install id rides with every passkey step, and with the start and the exchange of a sign-in with Apple or Google while `auth.social.enabled` is on; the device model (the hardware name, never the owner's name for the phone) is sent with the passkey registration and shown in the device list; the language (`en` or `he`) goes with the sign-in code request and the consent; the push token is registered after sign-in and removed on sign-out through `POST` and `DELETE /me/push-token` (T-1255 and T-1258; the APNs key and FCM credentials are a person's, in Expo, H) | `apps/mobile/src/session.ts`, `apps/mobile/src/device.ts`, `apps/mobile/src/native-device.ts`, `apps/mobile/app/(auth)/sign-in.tsx`, `apps/mobile/src/api.ts`, `apps/mobile/src/native-push.ts` |
@@ -328,6 +342,10 @@ manifest in `app.json` names exactly the types of the rows that are collected in
 file (a test in `apps/mobile/src/config.test.ts` checks both). The API also counts passkey sign-in requests per source address for a rate
 limit: only a keyed hash of the address is kept, in a counter with no account id, which is swept after its window
 (`apps/api/src/auth/rate-limit.ts`); confirm the form answer for it with the rows above (**verify**).
+
+The web join page (`apps/web/app/welcome`) is not the app: what only it collects stays out of the manifest (**verify** whether either
+store form counts it). A build that holds the funding-details screen (T-1759) collects the e-mail address and the date of birth in the
+app: both rows, the manifest and both store forms change before that build is submitted.
 
 Qualification evidence (`phase1.qualificationEvidence`): the app has no screen that uploads it and no document or image picker, so nothing is declared for it (a test in `apps/mobile/src/config.test.ts` checks this).
 
