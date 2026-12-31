@@ -766,6 +766,39 @@ describe('adding a person to a KYB record (T-1796)', () => {
     expect((await data.getKyb(INST, WHO))!.people.map((p) => [p.id, p.linked, p.partyId, p.kycTier, p.replaced])).toEqual([['p-1', false, undefined, undefined, true], ['p-2', true, ACCOUNT, 'T2', undefined]]);
   });
 
+  it('T-2346: records the bank’s identity check with the form key, with and without a reference; a refusal names its field; the record says whether it counts', async () => {
+    const PERSON = '01932e5a-0000-7000-8000-0000000000c1';
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const refusal = (field: string) => Response.json({ type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', field }, { status: 422, headers: { 'content-type': 'application/problem+json' } });
+    const identityCheck = { id: 'i-1', personId: PERSON, reference: 'BNK-77', note: 'Folder 4', recordedBy: 'cmp-1', recordedAt: '2026-12-31T09:00:00Z', counts: false };
+    const people = [{ id: PERSON, fullName: 'Dov Example', roles: ['control'], identityCheck }, { id: 'p-2', fullName: 'Noa Example', roles: ['board'] }];
+    const answers = [
+      Response.json(identityCheck, { status: 201 }),
+      Response.json(identityCheck, { status: 201 }),
+      refusal('personId'),
+      refusal('note'),
+      Response.json({ institutionId: INST, decision: { status: 'needs_more_info', reasons: [] }, people, checks: [], blocking: [] }),
+    ];
+    const seen: unknown[] = [];
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.body) seen.push({ method: init.method, path: url.pathname + url.search, key: new Headers(init.headers).get('idempotency-key'), body: JSON.parse(String(init.body)) });
+      return answers.shift()!;
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: fetchImpl });
+    const bare = { personId: PERSON, note: 'Folder 4' };
+    const path = `/v1/admin/institutions/${INST}/kyb/identity-checks`;
+    await data.recordKybIdentityCheck(INST, { ...bare, reference: 'BNK-77' }, 'form-key-1', WHO, NOW);
+    await data.recordKybIdentityCheck(INST, bare, 'form-key-2', WHO, NOW);
+    expect(seen).toEqual([
+      { method: 'POST', path, key: 'form-key-1', body: { ...bare, reference: 'BNK-77' } },
+      { method: 'POST', path, key: 'form-key-2', body: bare },
+    ]);
+    for (const field of ['personId', 'note']) await expect(data.recordKybIdentityCheck(INST, bare, 'form-key-3', WHO, NOW)).rejects.toMatchObject({ code: 'INVALID', field });
+    expect((await data.getKyb(INST, WHO))!.people.map((p) => p.identityCheck)).toEqual([{ reference: 'BNK-77', note: 'Folder 4', recordedAt: '2026-12-31T09:00:00Z', counts: false }, undefined]);
+  });
+
   it('T-1797: records a check and runs the provider checks on their paths; FEATURE_OFF, an outage and a 422 map', async () => {
     const INST = '01932e5a-0000-7000-8000-0000000000f1';
     const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
@@ -2658,6 +2691,7 @@ describe('an answer that is unclear (T-2203, TST-ADM-004, TST-INS-011)', () => {
     () => d.decideKyb(INST, { status: 'rejected', reasons: ['r'], key: 'form-key-2' }, WHO, NOW),
     () => d.approveKybDecision('a1', WHO, NOW),
     () => d.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW),
+    () => d.recordKybIdentityCheck(INST, { personId: 'p-1', note: 'n' }, 'form-key-3', WHO, NOW),
   ];
   const thrown = async (call: () => Promise<unknown>) => call().then(() => 'answered', (e: unknown) => e);
 
