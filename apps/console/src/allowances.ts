@@ -6,6 +6,7 @@
 // member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does. Its key stays with the
 // name, the amount and the cadence until there is a clear answer (src/keyed.ts, T-2223), so pressing again is the same schedule.
 // Only a run the API answers as completed reads as paid: a running one is still paying.
+// A run is asked for with the count and total the person saw (T-2332); when the API says they changed, the new numbers are shown and nothing is sent again.
 // A one-time schedule whose run paid is not offered again (T-2321); the API refuses a second date.
 // Finance stops a schedule from its page (T-1812): asked once to confirm, and an answer that did not arrive is said as such.
 import { format, fromWire, type Money } from '@zuz/domain';
@@ -19,6 +20,11 @@ import { withStepUp } from './step-up.ts';
 export type Schedule = Schemas['AllowanceSchedule'];
 export type RunSummary = Schemas['AllowanceRunSummary'];
 export type RunResult = Schemas['AllowanceRun'];
+/** The count and total a run is asked for with: its preview's, or the waiting run's for its second approver (T-2332). */
+export type RunNumbers = Schemas['AllowanceRunExpected'];
+/** The API's answer that the run is another one now, with its numbers; that request paid nobody. */
+export type RunChanged = { status: 'changed' } & RunNumbers;
+export type RunAnswer = RunResult | RunChanged;
 export type Role = Schemas['MyInstitution']['role'];
 export type ScheduleRequest = Schemas['AllowanceScheduleRequest'];
 export type Cadence = ScheduleRequest['cadence'];
@@ -63,6 +69,7 @@ export type PreviewView = { kind: 'preview'; run: RunResult; total: Money } | { 
 export type RunView =
   | { kind: 'completed' | 'failed'; run: RunResult }
   | { kind: 'waiting' | 'running'; run: RunResult }
+  | { kind: 'changed'; now: RunNumbers }
   | { kind: 'cancelled' }
   | { kind: 'off' }
   | { kind: 'unknown' }
@@ -71,18 +78,30 @@ export type RunView =
 /** A run that may or may not have been made: neither the API's codes nor the console's own. */
 const RUN_UNKNOWN = 'OUTCOME_UNKNOWN';
 
+const RUN_CHANGED: NonNullable<components['responses']['AllowanceRunRefused']['content']['application/problem+json']['reason']> = 'run_changed';
+
+/** The API's own refusal of numbers that changed; nothing for any other error, or when the new numbers are not there to show. */
+export function changedRun(e: unknown): RunChanged | undefined {
+  if (!(e instanceof ApiError) || e.status !== 409 || e.problem['reason'] !== RUN_CHANGED) return undefined;
+  const { memberCount, total } = (e.problem['current'] ?? {}) as Partial<RunNumbers>;
+  if (!Number.isSafeInteger(memberCount) || !/^\d+$/.test(String(total?.minor)) || (total?.currency !== 'ILS' && total?.currency !== 'USD')) return undefined;
+  return { status: 'changed', memberCount: memberCount!, total: { minor: total.minor, currency: total.currency } };
+}
+
 /**
  * Only a refusal of the API keeps its code. No answer, a time-out and a 5xx leave open whether the run was made. So does every
- * conflict: another start or approval of the same run may be paying, and the answer does not say which conflict it is.
+ * conflict but one: another start or approval of the same run may be paying. Numbers that changed (T-2332) come back as the answer they are.
  */
-export function runRefusal(e: unknown): Result<never> {
+export function runRefusal(e: unknown): Result<RunChanged> {
+  const changed = changedRun(e);
+  if (changed) return { ok: true, value: changed };
   if (!(e instanceof ApiError) || e.status >= 500 || e.status === 408 || e.status === 409) return { ok: false, code: RUN_UNKNOWN };
   return { ok: false, code: String(e.code ?? e.status) };
 }
 
 export interface RunDeps {
   preview(scheduleId: string, date: string): Promise<Result<RunResult>>;
-  run(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>>;
+  run(scheduleId: string, date: string, idempotencyKey: string, expected: RunNumbers): Promise<Result<RunAnswer>>;
   /** The passkey step-up ceremony; false when the person cancelled or it failed. */
   stepUp(): Promise<boolean>;
   newKey(): string;
@@ -98,15 +117,17 @@ export async function previewRun(d: RunDeps, scheduleId: string, date: string): 
   return { kind: 'preview', run: r.value, total };
 }
 
-/** Runs (or, for the second finance member, approves) once per key; one step-up and one retry when the API asks. */
-export async function executeRun(d: RunDeps, scheduleId: string, date: string): Promise<RunView> {
+/** Runs (or, for the second finance member, approves) once per key, with the numbers the person saw; one step-up and one retry when the API asks. */
+export async function executeRun(d: RunDeps, scheduleId: string, date: string, expected: RunNumbers): Promise<RunView> {
   const key = d.newKey();
   // A call to the console server that fails leaves the run open too; a ceremony that fails comes before any payment.
-  const r = await withStepUp(
-    () => d.run(scheduleId, date, key).catch(runRefusal),
+  const { memberCount, total } = expected;
+  const r = await withStepUp<RunAnswer>(
+    () => d.run(scheduleId, date, key, { memberCount, total }).catch(runRefusal),
     () => d.stepUp().catch(() => false),
   );
   if (!r.ok) return r.code === RUN_UNKNOWN ? { kind: 'unknown' } : r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
+  if (r.value.status === 'changed') return { kind: 'changed', now: { memberCount: r.value.memberCount, total: r.value.total } };
   if (r.value.status === 'awaiting_second_approval') return { kind: 'waiting', run: r.value };
   const { status } = r.value;
   if (status === 'completed' || status === 'failed' || status === 'running') return { kind: status, run: r.value };

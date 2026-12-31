@@ -33,7 +33,7 @@ let hook: App; // T-1457: the same database and registry, wallet and ACH on, US 
 let registry: ProviderRegistry;
 let signingKey: SigningKey;
 /** The app again, on the same database, fake, bank and sign-ins, with the payer's return origin set or not and the vendor's page framed or not (T-2096). */
-let appWith: (o: { framed: boolean; returnOrigin?: string }) => App;
+let appWith: (o: { framed: boolean; returnOrigin?: string; pageTtlMinutes?: number }) => App;
 let pii: PiiCipher;
 // Opens the per-diems. `MemberAccountService.open` calls the vendor inside a transaction, and PGlite has one connection, so an adapter whose key ledger is the same
 // database would wait on its own transaction (a pool does not). The app's binding is the one under test; this opener is a second adapter on the same fake with an in-memory ledger.
@@ -83,9 +83,9 @@ beforeAll(async () => {
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'institutions.usBanking': true, 'institutions.deposits': true });
   app = createApp({ db, registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
   hook = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), crowdedWebhookSecrets: [HOOK_SECRET], pii, identity: new PostgresIdentityRepository(db, pii) });
-  appWith = ({ framed, returnOrigin }) => {
+  appWith = ({ framed, returnOrigin, pageTtlMinutes }) => {
     const { CROWDED_EMBED_HOSTS: embed, ...rest } = config;
-    const r = createRegistry('sim', clock, overridesFromConfig({ ...rest, ...(framed ? { CROWDED_EMBED_HOSTS: embed } : {}) }, db, undefined, fake.fetch)).registry;
+    const r = createRegistry('sim', clock, overridesFromConfig({ ...rest, ...(framed ? { CROWDED_EMBED_HOSTS: embed } : {}), ...(pageTtlMinutes ? { CROWDED_PAGE_TTL_MINUTES: pageTtlMinutes } : {}) }, db, undefined, fake.fetch)).registry;
     r.register('institution-banking', 'crowded', () => bank);
     r.bind({ capability: 'institution-banking', market: 'US', provider: 'crowded', mode: 'sim' });
     return createApp({ db, registry: r, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => T, flags, pii, identity: new PostgresIdentityRepository(db, pii), ...(returnOrigin ? { paymentReturnOrigin: returnOrigin } : {}) });
@@ -292,6 +292,29 @@ describe('the payment page on our own address (T-2083, TST-WAL-002)', () => {
     } finally {
       fake.paymentUrlBase = 'https://pay.fake.invalid';
     }
+  });
+
+  it('a page that lasts a day is opened by the address from the start for as long, and no longer once it is paid (T-2383)', async () => {
+    const long = appWith({ framed: true, pageTtlMinutes: 24 * 60 });
+    const m = await member(chapters.A);
+    const res = await post(m, {}, 't2383-life-0001', long);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const load = res.body as LoadView;
+    const after = (hours: number) => new Date(T.getTime() + hours * 60 * 60_000);
+    const end = after(24).toISOString();
+    expect(load.action!.expiresAt).toBe(end);
+    const got = await dispatch(long, { method: 'GET', url: `/v1/loads/${load.id}`, headers: { authorization: `Bearer ${m.access}` }, rawBody: '', now: T });
+    expect((got.body as LoadView).action).toEqual(load.action);
+    for (const hours of [2, 23]) {
+      const open = await view(load.action!.url, long, after(hours));
+      expect(open.status, `after ${hours} hours`).toBe(200);
+      expect(open.body as string).toContain('<iframe');
+    }
+    expect((await view(load.action!.url, long, after(24))).status).toBe(404);
+    fake.payIntent(`${chapters.A}:-:${(await linkOf(load.id))!.split(':')[2]!}`, 'card');
+    const paid = await view(load.action!.url, long, after(2));
+    expect(paid.status).toBe(404);
+    expect(paid.body as string).not.toContain('<iframe');
   });
 
   it('with funding.ach off the page is closed; a vendor page that cannot be framed is answered as before', async () => {

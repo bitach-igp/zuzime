@@ -1970,11 +1970,13 @@ paths:
       summary: The payment page of a hosted load, on our own address (public)
       description: >-
         REQ-WAL-002 (T-2083). PUBLIC on purpose: the browser that opens a hosted load's `action.url` has no session. The token is made by this API
-        for one load, is signed and lasts at most an hour; a new read of the load gives a new one. The page frames the payment provider's own
+        for one load, is signed, and works until the `action.expiresAt` answered beside it, or for 24 hours where the provider's page has no
+        expiry; a new read of the load gives a new one. The page frames the payment provider's own
         page for that load, read from the provider at each view; nothing else in the request is used. Opening it changes nothing, and a load
         is settled by the provider's events and our own checks, never by this page. Every answer is an HTML page with its own
         Content-Security-Policy. 404 when the token is not one of ours or has ended, when the load has nothing left to pay, and while
-        `funding.ach` is off; 429 past 10 pages a minute for one load or 120 for one API process; 503 when the provider does not answer.
+        `funding.ach` is off; 429 past 10 pages a minute for one load, 20 for one payer's loads together or 120 in all, each counted in one
+        API process; 503 when the provider does not answer.
       security: []
       parameters:
         - { name: token, in: path, required: true, schema: { type: string } }
@@ -4484,7 +4486,10 @@ paths:
       description: >-
         REQ-INS-003/004. Org finance; over ₪5,000.00 or $1,250.00 needs a second approver, who posts the same run; a preview
         and a waiting run say so in `needsSecondApproval` and `secondApprovalAbove`. Idempotent; workflow id
-        allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes
+        allowance:{schedule}:{date}. A run carries the count and total its preview showed in `expected` (T-2332; a missing one
+        answers 422) and pays exactly that list: any difference in count, currency or amount answers 409 IDEMPOTENCY_CONFLICT
+        with `reason: run_changed` and the current numbers in `current`, and the request records no approval and pays nobody. The second
+        approver sends the numbers of the waiting run. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes
         (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that
         the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`,
         `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or
@@ -4507,6 +4512,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AllowanceRun" }
+        "409": { $ref: "#/components/responses/AllowanceRunRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/ach-pulls:
     get:
@@ -5901,6 +5907,126 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/loads/topup-ends:
+    get:
+      operationId: listAdminTopUpEnds
+      tags: [admin]
+      summary: The per-diem loads that wait for finance, oldest first, each with its open proposal
+      description: >-
+        REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `admin`, `finance` or `ops` role. The loads of this API's market on the
+        per-diem rail that are `pending` and whose top-up case is dismissed or whose payment came back, oldest first; `nextCursor` is
+        present while there are more. Each has its amount, what the top-up was to send, the last attempt with the memo the bank is asked
+        by, whether the payment came back and with which code, from when it can be ended, whether only the bank's answer can end it, and
+        the proposal that waits for its second finance member. No name, phone number or account number. A `cursor` this API did not give
+        answers VALIDATION_FAILED. Answers with `wallet.perDiemLoads` off too.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of loads that wait for finance
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminTopUpEndPage" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/loads/{id}/topup-end-proposals:
+    post:
+      operationId: proposeAdminTopUpEnd
+      tags: [admin]
+      summary: Propose what finance read at the bank about a per-diem load's top-up
+      description: >-
+        REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role. For a `pending` load of this market on the per-diem rail
+        for which no further bank call can start; any other answers 409 with a `reason`, as does a load that only the bank's answer can
+        end, and an outcome that does not fit the attempt. `topup_paid` (the bank shows the attempt's payment) and `paid_by_hand` (it shows
+        none with that memo, and one made by hand to the per-diem) take the bank's reference and the day, from the day of the load to today
+        in the market's time zone; `payer_repaid` takes both too, and may leave both out for a load whose payment came back. A reference
+        that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal
+        is the first of two approvals and ends nothing; one is open per load. A repeat with the same Idempotency-Key answers the same
+        proposal; the key with other content answers 409. Audited. Works with `wallet.perDiemLoads` off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              additionalProperties: false
+              properties:
+                outcome: { type: string, enum: [topup_paid, paid_by_hand, payer_repaid] }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Letters, digits, spaces, dots, hyphens and slashes. Left out only with paidOn, for payer_repaid on a load whose payment came back" }
+                paidOn: { type: string, format: date, description: "Goes with reference" }
+      responses:
+        "201":
+          description: The proposal, waiting for a second finance member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminTopUpEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/loads/{id}/topup-end-proposals/approve:
+    post:
+      operationId: approveAdminTopUpEnd
+      tags: [admin]
+      summary: Approve the open proposal of a per-diem load, which ends the load
+      description: >-
+        REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal the approver read: one that was rejected or ran out of time answers 409. The last attempt and the load end together, with
+        no bank call and no journal. What a proposal needs is read again: a load that changed in the meantime answers 409 with a `reason`
+        and nothing is written. A repeat on an approved proposal writes nothing. A `proposalId` that is not one of this load's answers 404.
+        Audited. Works with `wallet.perDiemLoads` off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The proposal after the decision, with the status of the load
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminTopUpEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/loads/{id}/topup-end-proposals/reject:
+    post:
+      operationId: rejectAdminTopUpEnd
+      tags: [admin]
+      summary: Reject the open proposal of a per-diem load; nothing changes on the load
+      description: >-
+        REQ-WAL-016, REQ-ADM-005 (T-2382). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The load, its attempt and
+        its case stay as they are and a new proposal can be made. Audited. Works with `wallet.perDiemLoads` off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId, reason]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The proposal, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminTopUpEnd" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/plans:
@@ -8167,6 +8293,20 @@ components:
               - type: object
                 properties:
                   reason: { type: string, enum: [last_admin] }
+    AllowanceRunRefused:
+      description: >-
+        IDEMPOTENCY_CONFLICT. `reason` is `run_changed` when the run is not the one in `expected` (the request paid nobody, and `current`
+        has its numbers now), `schedule_already_ran` for a second date of a `once` schedule, and `run_in_progress` while the
+        same run is paying. A 409 may carry no `reason` when another start of the run was under way.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [run_changed, schedule_already_ran, run_in_progress] }
+                  current: { $ref: "#/components/schemas/AllowanceRunExpected" }
     AllowanceStopRefused:
       description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
       content:
@@ -11102,6 +11242,48 @@ components:
         requestedBy: { type: string, format: uuid }
         expiresAt: { type: string, format: date-time }
         payoutState: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, rejected, cancelled] }
+    AdminTopUpEndPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AdminTopUpEndLoad" } }
+        nextCursor: { type: string }
+    AdminTopUpEndLoad:
+      type: object
+      required: [id, amount, createdAt, returned, onlyBankCanEnd]
+      properties:
+        id: { type: string, format: uuid, description: "The load" }
+        amount: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time }
+        topUp: { $ref: "#/components/schemas/Money" }
+        attempt:
+          type: object
+          required: [number, memo]
+          properties:
+            number: { type: integer }
+            state: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled], description: "Absent when the attempt has no transfer" }
+            memo: { type: string, description: "The memo of the payment: what the bank is asked by" }
+        returned: { type: boolean, description: "The load's payment came back" }
+        returnCode: { type: string, description: "Present when returned. Text of the payment provider; show it as plain text" }
+        onlyBankCanEnd: { type: boolean, description: "The bank answered this top-up: the load ends from that answer, and no proposal is taken" }
+        endableFrom: { type: string, format: date-time, description: "From when a proposal is taken. Absent when onlyBankCanEnd, and when no time is stored to count from" }
+        proposal: { $ref: "#/components/schemas/AdminTopUpEnd" }
+    AdminTopUpEnd:
+      type: object
+      required: [id, loadId, outcome, status, approvals, required, requestedBy, expiresAt, loadState]
+      properties:
+        id: { type: string, format: uuid }
+        loadId: { type: string, format: uuid }
+        outcome: { type: string, enum: [topup_paid, paid_by_hand, payer_repaid] }
+        reference: { type: string, description: "Staff-entered text. Show it as plain text" }
+        paidOn: { type: string, format: date }
+        attempt: { type: integer, description: "The number of the attempt the proposal was made on" }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string, format: uuid }
+        expiresAt: { type: string, format: date-time }
+        loadState: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
     RosterImportRequest:
       type: object
       required: [csv, mapping, commit]
@@ -11154,6 +11336,14 @@ components:
         scheduleId: { type: string, format: uuid }
         date: { type: string, format: date }
         dryRun: { type: boolean }
+        expected: { $ref: "#/components/schemas/AllowanceRunExpected", description: "Required when dryRun is false: the numbers of the preview, or of the waiting run for its second approver. A preview needs none" }
+    AllowanceRunExpected:
+      type: object
+      description: How many members a run pays and how much in all
+      required: [memberCount, total]
+      properties:
+        memberCount: { type: integer, minimum: 0 }
+        total: { $ref: "#/components/schemas/Money" }
     AllowanceRun:
       type: object
       required: [workflowId, status, memberCount, total]

@@ -258,3 +258,24 @@ test('the first sign-in is told by the words of the app, and how sandbox money a
   const money = list[stepOf(list, 'institutions.perDiemFunding') - 1].split('Seen: ')[0];
   assert.match(money, /inside the bank's sandbox/);
 });
+
+test('the night that counts after a funding is the first run after the Israel day of the funding has ended (T-2388)', () => {
+  const night = section(read(RUN_FILE), NIGHT);
+  assert.match(night, /the first run that starts after the Israel day of the funding has ended/);
+  assert.match(night, /between 00:00 and 03:00 Israel time is read by the run of the next date/);
+  const worker = read('apps/worker/src/recon/us-banking.ts');
+  assert.match(worker, /const day = previousIsraelDay\(now\);/);
+  const pointer = /which night: item 4 of "What a clean night has read"/;
+  assert.match(envSteps('Staging')[11], pointer);
+  assert.match(envSteps('Production').at(-1), pointer);
+});
+
+test('the staging step that creates the institution names the country as the form does (T-2388)', () => {
+  const view = read('apps/admin/src/institutions/view.ts');
+  const label = view.match(/COUNTRY_LABEL = '([^']+)'/)[1];
+  const choice = view.match(/\{ market: 'US', words: '([^']+)' \}/)[1];
+  const step = envSteps('Staging')[3];
+  assert.ok(step.includes(`"${label}"`), 'the form\'s label');
+  assert.ok(step.includes(choice), 'the form\'s choice');
+  assert.doesNotMatch(read(RUN_FILE), /market US\./);
+});

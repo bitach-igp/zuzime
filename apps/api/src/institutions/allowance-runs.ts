@@ -1,5 +1,6 @@
 // POST /institutions/{id}/allowance-runs (T-0607, REQ-INS-003/004, SEQ-07): an institution's finance staff
-// preview a schedule's run for a date, or run it. The run is the allowance workflow (one per schedule and
+// preview a schedule's run for a date, or run it. A run names the count and total its preview showed (`expected`, T-2332) and pays that list or
+// nobody: any difference answers IDEMPOTENCY_CONFLICT with reason `run_changed` and the current numbers, before an approval. The run is the allowance workflow (one per schedule and
 // date, workflow id allowance:{schedule}:{date}); over the second-approver value of its currency
 // (`SECOND_APPROVER_THRESHOLD_MINOR`) it waits until a second finance member asks for the same run, and its preview and its
 // waiting answer say so (T-2331). Every payment is an allowance transfer, so the monitoring job and the member's history
@@ -31,8 +32,8 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
-import { preview, run } from './allowance/workflow.ts';
+import { alreadyRan, endOpenPayments, INSTITUTIONS_MONEY_FLAG, latestApprovalOf, lockSchedule, PER_DIEM_FUNDING_FLAG, perDiemEnrolments, ranOnAnotherDate, type AllowanceRail, type PostgresAllowanceActivities } from './allowance/activities.ts';
+import { preview, requireExpected, run, type ExpectedRun } from './allowance/workflow.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -40,7 +41,19 @@ const DATE = /^\d{4}-\d{2}-\d{2}$/;
 interface RunRequest {
   scheduleId: string;
   date: string;
-  dryRun: boolean;
+  /** The numbers of the preview, on a run; `undefined` on a preview. */
+  expected: ExpectedRun | undefined;
+}
+
+function parseExpected(body: unknown): ExpectedRun {
+  const b = (body ?? {}) as Record<string, unknown>;
+  const memberCount = b['memberCount'];
+  const total = (b['total'] ?? {}) as Record<string, unknown>;
+  const { minor, currency } = total;
+  if (typeof memberCount !== 'number' || !Number.isSafeInteger(memberCount) || memberCount < 0 || typeof minor !== 'string' || !/^\d{1,19}$/.test(minor) || (currency !== 'ILS' && currency !== 'USD')) {
+    throw new DomainError('VALIDATION_FAILED', 'expected must be the memberCount and total of the preview');
+  }
+  return { memberCount, total: money(BigInt(minor), currency) };
 }
 
 function parse(body: unknown): RunRequest {
@@ -52,7 +65,7 @@ function parse(body: unknown): RunRequest {
   if (!DATE.test(date) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) throw new DomainError('VALIDATION_FAILED', 'date must be a calendar date, YYYY-MM-DD');
   if (typeof b['dryRun'] !== 'boolean') throw new DomainError('VALIDATION_FAILED', 'dryRun must be true or false');
   // One spelling: the id goes into the workflow id and the transfer keys.
-  return { scheduleId: scheduleId.toLowerCase(), date, dryRun: b['dryRun'] };
+  return { scheduleId: scheduleId.toLowerCase(), date, expected: b['dryRun'] ? undefined : parseExpected(b['expected']) };
 }
 
 export interface AllowanceRunDeps {
@@ -284,7 +297,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
                 (select array_agg(dd.decided_by order by dd.at) from ops.approval_decision dd where dd.request_id = a.id and dd.decision = 'approve') as approvers
            from org.allowance_run r
            join org.allowance_schedule s on s.id = r.schedule_id
-           left join ops.approval_request a on a.kind = 'allowance_run' and a.subject = r.workflow_id
+           left join lateral (${latestApprovalOf('r.workflow_id')}) a on true
           where s.institution_id = $1
           order by r.run_date desc, r.created_at desc limit ${HISTORY_LIMIT}`,
         [institutionId],
@@ -325,7 +338,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       const schedule = await d.activities.loadSchedule(b.scheduleId);
       if (schedule.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Schedule not found');
 
-      if (!b.dryRun) {
+      if (b.expected) {
         await requireStepUp(d.stepUp, req);
         assertNotRestricted(p, 'payout', req.now);
       }
@@ -340,15 +353,19 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         // The bank holds the money, not the ledger: no headroom refusal (REQ-INS-029). A schedule the rail cannot pay is refused here, before
         // any approval is asked for; `startRun` refuses it too, as the backstop.
         if (schedule.amount.currency !== 'USD') throw new DomainError('VALIDATION_FAILED', 'per-diem allowances are in USD');
-      } else {
+      } else if (perDiemOnly) {
         // With `institutions.perDiemFunding` alone nothing runs on the ledger, a date stored on it included; `startRun` refuses it again.
-        if (perDiemOnly) throw moneyOff();
+        throw moneyOff();
+      }
+      // Here, so that a changed list says so whatever the balance; `run` compares again, with the list it pays.
+      if (b.expected) requireExpected(planned, b.expected);
+      if (rail === 'ledger') {
         // A preview, or a first request, the account cannot cover is refused before any approval is asked for (REQ-INS-008).
         await d.credit.requireHeadroom(institutionId, await owedByRun(d.db, planned), planned.workflowId);
       }
       const view = { workflowId: planned.workflowId, memberCount: planned.memberCount, total: toWire(planned.total), rail };
       const secondApprovalAbove = toWire(money(SECOND_APPROVER_THRESHOLD_MINOR[planned.total.currency], planned.total.currency));
-      if (b.dryRun) {
+      if (!b.expected) {
         // One row per member the run would pay, by roster name (staff-entered, untrusted text).
         const names = await d.db.query<{ member_party_id: string; member_name: string }>('select member_party_id, member_name from org.member where institution_id = $1 and member_party_id = any($2::uuid[])', [institutionId, planned.members.map((m) => m.memberPartyId)]);
         const byParty = new Map(names.rows.map((x) => [x.member_party_id, x.member_name]));
@@ -359,7 +376,7 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
       // The row again, directly before the run (its approval or second approval, then its payments): the run is not one transaction.
       await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone);
       try {
-        const done = await run(activities, b.scheduleId, b.date, p.partyId);
+        const done = await run(activities, b.scheduleId, b.date, p.partyId, b.expected);
         return ok({ ...view, status: done.status, total: toWire(done.total), failures: done.failures, ...(done.status === 'running' ? { pending: done.pending } : {}) });
       } catch (e) {
         if (e instanceof DomainError && e.code === 'FORBIDDEN' && e.extra['workflowId'] === planned.workflowId) return ok({ ...view, status: 'awaiting_second_approval', needsSecondApproval: true, secondApprovalAbove });

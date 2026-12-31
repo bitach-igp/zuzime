@@ -179,6 +179,22 @@ describe('SesNotifyAdapter', () => {
     for (const e of [new TypeError('fetch failed'), named('timeout'), named('AbortError'), named('InternalServiceErrorException'), named('NotFoundException'), new Error('no MessageId')]) expect(await saysSo(e), e.name).toBeUndefined();
   });
 
+  it('TST-NOT-001 says `notTaken` for a refusal of the signature, the key, the token or the permission (T-2387)', async () => {
+    const failure = async (name: string) => {
+      const adapter = new SesNotifyAdapter({ client: { sendEmail: () => Promise.reject(named(name, 'refused for noa@example.com')) }, from: 'club@zuz.example', templates });
+      return adapter.send(n(), 'key-auth-1234').catch((x: unknown) => x);
+    };
+    for (const name of ['AccessDeniedException', 'UnrecognizedClientException', 'InvalidClientTokenId', 'InvalidSignatureException', 'SignatureDoesNotMatch', 'IncompleteSignature', 'MissingAuthenticationTokenException', 'ExpiredTokenException', 'ExpiredToken', 'CredentialsProviderError']) {
+      expect(await failure(name), name).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: `SES send failed (${name})`, notTaken: true });
+    }
+    // A server error, a timeout and a name that is not on the list: the mail may have gone.
+    for (const name of ['InternalFailure', 'ServiceUnavailable', 'InternalServiceErrorException', 'TimeoutError', 'UnknownError', 'SomeNewException']) {
+      const err = (await failure(name)) as NotifyError;
+      expect(err.code, name).toBe('PROVIDER_UNAVAILABLE');
+      expect(err.notTaken, name).toBeUndefined();
+    }
+  });
+
   it('answers getDelivery for an unknown id with UNKNOWN_MESSAGE', async () => {
     await expect(make().adapter.getDelivery('nope')).rejects.toMatchObject({ code: 'UNKNOWN_MESSAGE' });
   });
