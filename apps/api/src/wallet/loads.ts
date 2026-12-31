@@ -309,6 +309,12 @@ export class LoadService implements LoadActivities {
     return url ? { ...view, action: { ...view.action, url } } : view;
   }
 
+  /** The payer of the load a page token names, from our own record (T-2383); undefined where the id names no load. */
+  async payerOf(id: string): Promise<string | undefined> {
+    const t = await this.d.transfers.get(id);
+    return t?.kind === 'load' ? t.fromPartyId : undefined;
+  }
+
   /**
    * What our payment page frames for a load (T-2083): the vendor's page as it answers now, or undefined when there is nothing left to pay. The id comes
    * from a token this API signed. It only reads: a payment seen here is settled by the webhook, the sweep or the member's own read.
