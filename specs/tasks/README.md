@@ -1616,4 +1616,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2326](T-2326.md) | CRD | The API has a page of its own for a per-diem card's details, and says when the app can open it (after T-2280; reviewer-money) | REQ-CRD-002, REQ-CRD-011 | phase 1 · P0 · SLICED 2026-12-31 |
 | [T-2327](T-2327.md) | CRD | BLOCKED: the card details page shows the bank partner's card component (after T-2326; reviewer-money) | REQ-CRD-002, REQ-CRD-011 | phase 1 · P0 · BLOCKED 2026-12-31 |
 | [T-2328](T-2328.md) | APP | A member opens their per-diem card's details from the per-diem screen (after T-2326; reviewer-money) | REQ-CRD-002, REQ-CRD-011, REQ-AUTH-006 | phase 1 · P0 · SLICED 2026-12-31 |
+| [T-2323](T-2323.md) | SETUP | RUN-19 says what each step needs to know, and keeps the nightly reconciliation on when the flags go back (after T-2316) | REQ-INS-022, REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
