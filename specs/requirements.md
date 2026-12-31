@@ -6,7 +6,7 @@ Snapshot of Tab 3 §2-3. Full Given/When/Then acceptance lives in the live spec;
 |---|---|---|
 | REQ-AUTH-001 | P1 | Register with phone OTP and enrol a passkey |
 | REQ-AUTH-002 | P1 | Passkeys are the default sign-in; OTP only for recovery |
-| REQ-AUTH-003 | P1 | OTP recovery puts the account in a 24 h restricted state |
+| REQ-AUTH-003 | P1 | OTP recovery puts the account in a 24 h restricted state; the first sign-in to an account that an approval made does not, once the person gave the date of birth on file |
 | REQ-AUTH-004 | P2 | Sign in with Apple and Google offered together or not at all; it signs in only a member already linked |
 | REQ-AUTH-005 | P2 | Deleting an Apple-linked account revokes the Apple token |
 | REQ-AUTH-006 | P1 | Money actions need step-up younger than 5 minutes |
@@ -274,3 +274,11 @@ Written for the card T-2322. It bounds the two-person rule of the rows named her
 - The admin console MUST offer the proposer Approve only where this section allows it, and say why.
 
 Acceptance: given staging and admin A who proposed `wallet.enabled` off, when A approves with a fresh step-up, then the flag is off and its audit entry carries `approvedOwnProposal`; given production, or a deployment that is not stated, when A approves, then the answer is 409 and the flag stays on until admin B approves; and given staging and a role change of staff member C that A proposed, when A approves, then the answer is 403 and C's roles are unchanged.
+
+## REQ-AUTH-003 acceptance: the first sign-in after an approval (2026-12-31)
+
+Written for the card T-2302. It adds one exception to the 24-hour hold and changes nothing else in the row: what the hold stops, and every other recovery, stay as they are. If the live spec (Tab 3) differs, Tab 3 wins and this section is updated to match. Tests: `TST-AUTH-003`, `TST-AUTH-001` (T-0114, T-2302).
+
+| ID | P | Requirement | Acceptance | Flag |
+|---|---|---|---|---|
+| REQ-AUTH-003 | P1 | A recovery by one-time code MUST hold the account for 24 hours. The exception is a first sign-in: the recovery operation on an active account that an approved join request made (REQ-INS-031) and that has never had a passkey, a session or an Apple or Google link. There the API MUST ask for the date of birth after the code; when it is the one on file, the first passkey and the tokens MUST be made with no hold and no "recovered" notice, and one audit entry MUST say `account.first_sign_in`. Dates that do not match MUST be counted on the account over all its codes; after three, or when no date is sent with the passkey, the hold applies. Only the holder of a valid code for that phone MUST learn that it is a first sign-in, and a date MUST NOT be answered, logged or audited. | Given Dana, whose join request was approved, when she confirms her phone by code and gives her date of birth, then she has one passkey and one session and the account is `active` with no hold; given three dates that do not match, each with a code of its own, when the right one follows, then the account is recovered with the hold; given no date, then the hold applies; given a member who signed up on their own, or Dana's next recovery, when a date is sent, then the hold applies; and given an unknown phone or a closed account, then the answer is the one every failed recovery has. | — |

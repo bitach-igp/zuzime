@@ -6,6 +6,7 @@ import type { PasskeyAuthenticationResponse, PasskeyRegistrationResponse } from 
 import { clientIp, rateBucketOf } from '../client-ip.ts';
 import { created, noContent, ok, requirePrincipal, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CeremonyRateLimiter } from './rate-limit.ts';
+import { firstSignInDate } from './first-sign-in.ts';
 import type { OtpService } from './otp.ts';
 import type { PasskeyService } from './passkeys.ts';
 import type { RecoveryService } from './recovery.ts';
@@ -74,8 +75,8 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
   const verifyOtp: Handler<{ otpId: string; code: string; purpose?: 'register' | 'recovery' }> = async (req) =>
     ok(await deps.otp.verify({ otpId: req.body.otpId, code: req.body.code, purpose: req.body.purpose ?? 'register' }));
 
-  /** otp-session bearer for a new account; access bearer plus a fresh step-up for adding a device; purpose=recovery runs recovery. */
-  const registerPasskey: Handler<{ deviceId: string; deviceName?: string; response?: PasskeyRegistrationResponse; purpose?: 'register' | 'recovery'; referralCode?: unknown }> = async (req) => {
+  /** otp-session bearer for a new account; access bearer plus a fresh step-up for adding a device; purpose=recovery runs recovery, which reads `dateOfBirth` for a first sign-in (T-2302). */
+  const registerPasskey: Handler<{ deviceId: string; deviceName?: string; response?: PasskeyRegistrationResponse; purpose?: 'register' | 'recovery'; referralCode?: unknown; dateOfBirth?: unknown }> = async (req) => {
     await deps.ceremonyRate.check(req);
     const deviceId = deviceIdOf(req.body);
     const deviceName = req.body.deviceName ?? 'This device';
@@ -87,7 +88,8 @@ export function authHandlers(deps: AuthDeps): Record<string, Handler> {
     }
     const otpSessionToken = bearerToken(req);
     if (req.body.purpose === 'recovery') {
-      return ok(await deps.recovery.recover({ otpSessionToken, deviceId, deviceName, ...(req.body.response ? { response: req.body.response } : {}) }));
+      const dateOfBirth = firstSignInDate(req.body.dateOfBirth);
+      return ok(await deps.recovery.recover({ otpSessionToken, deviceId, deviceName, ...(req.body.response ? { response: req.body.response } : {}), ...(dateOfBirth !== undefined ? { dateOfBirth } : {}) }));
     }
     return ok(await deps.passkeys.register({ otpSessionToken, deviceId, deviceName, ...(req.body.response ? { response: req.body.response } : {}), ...(req.body.referralCode !== undefined ? { referralCode: req.body.referralCode } : {}) }));
   };
