@@ -33,7 +33,7 @@ page.landing = () =>
 const stepUp = vi.mocked(passkeyStepUp);
 interface Call { op: string; key: string | null; stepUp: string | null; body: unknown }
 let calls: Call[];
-/** What the API answers next, by operation; a number is an error of that status, `lost` no answer. */
+/** What the API answers next, by operation; a number is an error of that status, `lost` no answer, `changed` a run whose numbers changed. */
 let replies: Record<string, (unknown | number | 'lost')[]>;
 const usd = (minor: string) => ({ minor, currency: 'USD' });
 const SCHEDULE = { id: 's1', name: 'n', amount: usd('5000'), cadence: 'once', cohort: { kind: 'listed', memberCount: 1 }, rail: 'per_diem', nextDate: '2026-12-30' };
@@ -62,6 +62,10 @@ beforeEach(() => {
     const h = new Headers(init?.headers);
     const op = `${init?.method} ${String(url).replace('http://api.example/v1', '')}`;
     calls.push({ op, key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    if (replies[op]?.[0] === 'changed') {
+      replies[op].shift();
+      return new Response(JSON.stringify({ type: 'about:blank', title: 't', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'run_changed', current: { memberCount: 0, total: usd('0') } }), { status: 409 });
+    }
     const next = replies[op]?.length ? replies[op].shift() : (ANSWERS[op] ?? (op.endsWith('/me/capabilities') ? { features: page.features } : { member: page.member, allowances: [], fees: [] }));
     if (next === 'lost') throw new TypeError('fetch failed');
     const status = typeof next === 'number' ? next : 200;
@@ -119,7 +123,7 @@ describe('a payment from the card (T-2307)', () => {
     expect(stepUp).toHaveBeenCalledTimes(1);
     expect(calls).toEqual([
       { op: MAKE, key: 'key-0001', stepUp: 'su-token', body: { name: 'Payment to Noa', amount: usd('5000'), cadence: 'once', cohort: { kind: 'listed', memberIds: ['m1'] } } },
-      { op: PAY, key: 'key-0002', stepUp: 'su-token', body: { scheduleId: 's1', date: '2026-12-30', dryRun: false } },
+      { op: PAY, key: 'key-0002', stepUp: 'su-token', body: { scheduleId: 's1', date: '2026-12-30', dryRun: false, expected: { memberCount: 1, total: usd('5000') } } },
     ]);
     expect(line()?.textContent).toBe(t('fundMember.paid', 'en', { amount: '$50.00' }));
     expect(line()?.getAttribute('role')).toBe('status');
@@ -189,6 +193,16 @@ describe('a payment from the card (T-2307)', () => {
     await said({ ...RUN, status: 'awaiting_second_approval' }, 'fundMember.waiting', true);
   });
 
+  it.each(['en', 'he'] as const)('a beneficiary the run would not pay now: it says nothing was paid, the amount stays open, and nothing is sent again (%s, T-2332)', async (locale) => {
+    replies[PAY] = ['changed'];
+    show(locale);
+    await type('50');
+    await press();
+    expect(line()?.textContent).toBe(COPY[locale]['fundMember.notPayable']);
+    expect(field().disabled).toBe(false);
+    expect(calls.map((c) => c.op)).toEqual([MAKE, PAY]);
+  });
+
   it('a cancelled passkey keeps the amount and sends nothing; an amount over the limit says so', async () => {
     show();
     stepUp.mockResolvedValueOnce(false);
@@ -205,7 +219,8 @@ describe('a payment from the card (T-2307)', () => {
 
 describe('the server actions (T-2307)', () => {
   const body: ScheduleRequest = { name: 'n', amount: { minor: '5000', currency: 'USD' }, cadence: 'once', cohort: { kind: 'listed', memberIds: ['m1'] } };
-  const all = () => [createFundSchedule(body, 'key-0001'), runFundSchedule('s1', '2026-12-30', 'key-0002'), readFundRun('s1')];
+  const EXPECTED = { memberCount: 1, total: { minor: '5000', currency: 'USD' as const } };
+  const all = () => [createFundSchedule(body, 'key-0001'), runFundSchedule('s1', '2026-12-30', 'key-0002', EXPECTED), readFundRun('s1')];
 
   it.each(['admin', 'staff'])('%s is refused with no request', async (role) => {
     page.role = role;

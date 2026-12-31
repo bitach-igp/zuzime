@@ -32,7 +32,7 @@ import { createSchedule as createAction, runAllowance } from '../app/allowances/
 import { NewSchedule } from '../app/allowances/Allowances.tsx';
 import { RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
-import { canApprove, checkSchedule, cohortText, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
+import { canApprove, checkSchedule, cohortText, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunAnswer, type RunDeps, type RunNumbers, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
 import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
 import type { Kept } from './keyed.ts';
 import { encodeLanding } from './session.ts';
@@ -42,16 +42,20 @@ const ils = (minor: string) => ({ minor, currency: 'ILS' as const });
 const preview = (rows: string[], total: string): RunResult => ({ workflowId: `allowance:${SCHEDULE}:2026-11-20`, status: 'preview', memberCount: rows.length, total: ils(total), rows: rows.map((m, i) => ({ memberName: `Student ${i}`, amount: ils(m) })) });
 const summary = (over: Partial<RunSummary> = {}): RunSummary => ({ workflowId: `allowance:${SCHEDULE}:2026-11-20`, scheduleId: SCHEDULE, scheduleName: 'Weekly', runDate: '2026-11-20', status: 'awaiting_second_approval', memberCount: 2, total: ils('600000'), paidTotal: ils('0'), paid: 0, failed: 0, approvedBy: [{ displayName: 'Finance •••• 0109' }], requestedBy: { displayName: 'Finance •••• 0109' }, requestedByMe: false, ...over });
 
+/** The numbers the person saw. */
+const SHOWN: RunNumbers = { memberCount: 2, total: ils('40000') };
+
 /** A fake API: the run answers in turn; the paid set shows who the "ledger" paid, keyed like the API. */
-function fakeDeps(opts: { preview?: Result<RunResult>; runs?: Result<RunResult>[]; stepUp?: boolean } = {}) {
-  const calls = { run: [] as string[], stepUp: 0 };
+function fakeDeps(opts: { preview?: Result<RunResult>; runs?: Result<RunAnswer>[]; stepUp?: boolean } = {}) {
+  const calls = { run: [] as string[], expected: [] as RunNumbers[], stepUp: 0 };
   const paid = new Set<string>();
   const runs = [...(opts.runs ?? [])];
   let n = 0;
   const deps: RunDeps = {
     preview: async () => opts.preview ?? { ok: false, code: 'NOT_FOUND' },
-    async run(scheduleId, date, key) {
+    async run(scheduleId, date, key, expected) {
       calls.run.push(key);
+      calls.expected.push(expected);
       const r = runs.shift() ?? { ok: false, code: 'NOT_FOUND' };
       // The API pays each member once per run (workflow id + member); a rerun adds nobody.
       if (r.ok && r.value.status === 'completed') for (let i = 0; i < r.value.memberCount; i++) paid.add(`allowance:${scheduleId}:${date}:${i}`);
@@ -95,11 +99,13 @@ describe('I07 allowances (T-0610)', () => {
   it('a run takes one step-up and retries once with the same key; a cancelled step-up pays nothing', async () => {
     const done: RunResult = { ...preview(['20000', '20000'], '40000'), status: 'completed', failures: 0 };
     const { deps, calls } = fakeDeps({ runs: [{ ok: false, code: 'STEP_UP_REQUIRED' }, { ok: true, value: done }] });
-    expect(await executeRun(deps, SCHEDULE, '2026-11-20')).toEqual({ kind: 'completed', run: done });
+    // A preview carries more than its numbers; only they are sent, both times.
+    expect(await executeRun(deps, SCHEDULE, '2026-11-20', { ...done })).toEqual({ kind: 'completed', run: done });
     expect([calls.run, calls.stepUp]).toEqual([['key-1', 'key-1'], 1]);
+    expect(calls.expected).toEqual([SHOWN, SHOWN]);
 
     const cancelled = fakeDeps({ runs: [{ ok: false, code: 'STEP_UP_REQUIRED' }], stepUp: false });
-    expect(await executeRun(cancelled.deps, SCHEDULE, '2026-11-20')).toEqual({ kind: 'cancelled' });
+    expect(await executeRun(cancelled.deps, SCHEDULE, '2026-11-20', SHOWN)).toEqual({ kind: 'cancelled' });
     expect(cancelled.calls.run).toEqual(['key-1']);
   });
 
@@ -107,15 +113,15 @@ describe('I07 allowances (T-0610)', () => {
     const waiting: RunResult = { ...preview(['300000', '300000'], '600000'), status: 'awaiting_second_approval' };
     const completed: RunResult = { ...waiting, status: 'completed', failures: 0 };
     const { deps } = fakeDeps({ runs: [{ ok: true, value: waiting }, { ok: true, value: completed }] });
-    expect((await executeRun(deps, SCHEDULE, '2026-11-20')).kind).toBe('waiting');
-    expect((await executeRun(deps, SCHEDULE, '2026-11-20')).kind).toBe('completed');
+    expect((await executeRun(deps, SCHEDULE, '2026-11-20', SHOWN)).kind).toBe('waiting');
+    expect((await executeRun(deps, SCHEDULE, '2026-11-20', SHOWN)).kind).toBe('completed');
   });
 
   it('a rerun shows the earlier result and pays nobody twice', async () => {
     const done: RunResult = { ...preview(['20000', '20000'], '40000'), status: 'completed', failures: 0 };
     const { deps, paid } = fakeDeps({ runs: [{ ok: true, value: done }, { ok: true, value: done }] });
-    await executeRun(deps, SCHEDULE, '2026-11-20');
-    const again = await executeRun(deps, SCHEDULE, '2026-11-20');
+    await executeRun(deps, SCHEDULE, '2026-11-20', SHOWN);
+    const again = await executeRun(deps, SCHEDULE, '2026-11-20', SHOWN);
     expect(again).toEqual({ kind: 'completed', run: done });
     expect(paid.size).toBe(2);
     // The screen offers no Run once the history holds the run; a preview does not count as one.
@@ -127,7 +133,7 @@ describe('I07 allowances (T-0610)', () => {
   it('FEATURE_OFF (institutions.money) is the off state, for the preview and the run', async () => {
     const { deps } = fakeDeps({ preview: { ok: false, code: 'FEATURE_OFF' }, runs: [{ ok: false, code: 'FEATURE_OFF' }] });
     expect(await previewRun(deps, SCHEDULE, '2026-11-20')).toEqual({ kind: 'off' });
-    expect(await executeRun(deps, SCHEDULE, '2026-11-20')).toEqual({ kind: 'off' });
+    expect(await executeRun(deps, SCHEDULE, '2026-11-20', SHOWN)).toEqual({ kind: 'off' });
   });
 
   it('copy: Hebrew mirrors every English key; names arrive as vars; the browser\'s first language decides', () => {
@@ -393,7 +399,7 @@ describe('what a run and a new schedule say (T-2211, REQ-INS-003/004)', () => {
     vi.unstubAllEnvs();
   });
 
-  const run = () => executeRun({ preview: async () => ({ ok: false, code: 'NOT_FOUND' }), run: runAllowance, stepUp: async () => true, newKey: () => 'key-00000001' }, SCHEDULE, '2026-11-20');
+  const run = () => executeRun({ preview: async () => ({ ok: false, code: 'NOT_FOUND' }), run: runAllowance, stepUp: async () => true, newKey: () => 'key-00000001' }, SCHEDULE, '2026-11-20', SHOWN);
 
   it.each<[string, Reply]>([
     ['no answer', 'down'],
@@ -404,10 +410,21 @@ describe('what a run and a new schedule say (T-2211, REQ-INS-003/004)', () => {
     ['the same run still paying', problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_in_progress' })],
     // A conflict with no reason can come of another start or approval of this run, which may be paying.
     ['a conflict that gives no reason', problem(409, 'IDEMPOTENCY_CONFLICT')],
+    ['changed numbers it does not give', problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_changed' })],
+    ['changed numbers that are not numbers', problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_changed', current: { memberCount: 'two', total: ils('40000') } })],
+    ['changed numbers of no amount', problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_changed', current: { memberCount: 2, total: { minor: '1.5', currency: 'ILS' } } })],
+    ['the reason of changed numbers on a 5xx', problem(500, 'INTERNAL', { reason: 'run_changed', current: { memberCount: 2, total: ils('40000') } })],
     ['a conflict that is not the API\'s own words', { status: 409, body: null, raw: '<html>Conflict</html>' }],
   ])('a run with %s has an outcome that is not confirmed', async (_name, reply) => {
     replies = [reply];
     expect(await run()).toEqual({ kind: 'unknown' });
+  });
+
+  it('a run whose numbers changed is told with the new ones, in bigint text, and is not sent again (T-2332)', async () => {
+    const now = { memberCount: 3, total: ils('9007199254740993') };
+    replies = [problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_changed', current: now }), 'down'];
+    expect(await run()).toEqual({ kind: 'changed', now });
+    expect(replies).toHaveLength(1);
   });
 
   it.each([[422, 'VALIDATION_FAILED'], [403, 'FORBIDDEN'], [429, 'RATE_LIMITED'], [401, 'UNAUTHENTICATED']] as const)('a run the API refused with %i %s is that refusal', async (status, code) => {
@@ -417,8 +434,8 @@ describe('what a run and a new schedule say (T-2211, REQ-INS-003/004)', () => {
 
   it('a run whose call to the console server fails is not confirmed; a passkey call that fails paid nothing', async () => {
     const deps = (over: Partial<RunDeps>): RunDeps => ({ ...fakeDeps().deps, ...over });
-    expect(await executeRun(deps({ run: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20')).toEqual({ kind: 'unknown' });
-    expect(await executeRun(deps({ run: async () => ({ ok: false, code: 'STEP_UP_REQUIRED' }), stepUp: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20')).toEqual({ kind: 'cancelled' });
+    expect(await executeRun(deps({ run: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20', SHOWN)).toEqual({ kind: 'unknown' });
+    expect(await executeRun(deps({ run: async () => ({ ok: false, code: 'STEP_UP_REQUIRED' }), stepUp: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20', SHOWN)).toEqual({ kind: 'cancelled' });
   });
 
   it.each(['en', 'he'] as const)('a cancelled passkey says the schedule was not created, and for a run that nothing was paid (%s)', async (locale) => {
@@ -542,7 +559,7 @@ describe('a new schedule with no clear answer (T-2223, REQ-INS-003, TST-INS-003)
 
 describe('a run that is still paying (T-2223, REQ-INS-004, TST-INS-004)', () => {
   const answered = (over: Partial<RunResult>): RunResult => ({ ...preview(['20000', '20000'], '40000'), ...over });
-  const outcome = (run: RunResult) => executeRun(fakeDeps({ runs: [{ ok: true, value: run }] }).deps, SCHEDULE, '2026-11-20');
+  const outcome = (run: RunResult) => executeRun(fakeDeps({ runs: [{ ok: true, value: run }] }).deps, SCHEDULE, '2026-11-20', SHOWN);
 
   it.each<[string, Partial<RunResult>, string]>([
     ['running with pending', { status: 'running', pending: 2 }, 'running'],

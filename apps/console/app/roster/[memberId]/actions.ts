@@ -4,7 +4,7 @@
 // one-time schedule, its run, and the run read back; an answer that leaves a call open comes back as unconfirmed.
 // The answer is data the card reads, not a thrown error; the address and the student's details are never in the request or the answer.
 import { ApiError } from '@zuz/sdk';
-import type { RunResult, RunSummary, Schedule, ScheduleRequest } from '../../../src/allowances.ts';
+import { changedRun, type RunAnswer, type RunNumbers, type RunSummary, type Schedule, type ScheduleRequest } from '../../../src/allowances.ts';
 import type { Result } from '../../../src/api.ts';
 import { answerOfError, canSend, type FunderLinkAnswer } from '../../../src/funder-link.ts';
 import { orUnconfirmed } from '../../../src/keyed.ts';
@@ -56,8 +56,17 @@ export async function createFundSchedule(body: ScheduleRequest, idempotencyKey: 
   return asFinance((api, id, heard) => heard(api.createSchedule(id, body, idempotencyKey)));
 }
 
-export async function runFundSchedule(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>> {
-  return asFinance((api, id, heard) => heard(api.runAllowance(id, { scheduleId, date, dryRun: false }, idempotencyKey)));
+/** Numbers that changed (T-2332) are a clear answer; any other conflict leaves the run open. */
+export async function runFundSchedule(scheduleId: string, date: string, idempotencyKey: string, expected: RunNumbers): Promise<Result<RunAnswer>> {
+  return asFinance((api, id, heard) =>
+    heard<RunAnswer>(
+      api.runAllowance(id, { scheduleId, date, dryRun: false, expected }, idempotencyKey).catch((e: unknown) => {
+        const changed = changedRun(e);
+        if (changed) return changed;
+        throw e;
+      }),
+    ),
+  );
 }
 
 /** The latest run of the schedule; a preview is not a run. */

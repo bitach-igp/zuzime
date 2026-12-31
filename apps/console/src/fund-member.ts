@@ -2,9 +2,9 @@
 // that member alone (T-0627), then its run (T-0607) on the day the API gives the schedule. A run pays a member once per schedule and date, so a
 // payment is held, with its schedule, its date and its two keys, until its outcome is known: the next press is the same payment whatever is
 // typed, and it is first looked for in the run history. A schedule that is not on the per-diem rail is never run from here, because its money
-// would not come from the institution's US account. The API's answer says that a payment failed, not why.
+// would not come from the institution's US account. The run is asked for with one beneficiary and the amount (T-2332). The API's answer says that a payment failed, not why.
 import { fromWire, money, type Money } from '@zuz/domain';
-import { checkSchedule, type Role, type RunResult, type RunSummary, type Schedule, type ScheduleRequest } from './allowances.ts';
+import { checkSchedule, type Role, type RunAnswer, type RunNumbers, type RunResult, type RunSummary, type Schedule, type ScheduleRequest } from './allowances.ts';
 import type { Result } from './api.ts';
 import type { CopyKey } from './i18n.ts';
 import { press, type Kept } from './keyed.ts';
@@ -68,7 +68,7 @@ export interface FundDeps {
   /** The passkey step-up ceremony; false when the person cancelled or it failed. `signedOut` is told when the sign-in had ended. */
   stepUp(signedOut: () => void): Promise<boolean>;
   makeSchedule(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>>;
-  run(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>>;
+  run(scheduleId: string, date: string, idempotencyKey: string, expected: RunNumbers): Promise<Result<RunAnswer>>;
   /** The run the schedule has had, if any; a preview is not a run. */
   look(scheduleId: string): Promise<Result<RunSummary | undefined>>;
   newKey(): string;
@@ -159,9 +159,12 @@ async function pay(d: FundDeps, p: Payment, order: { memberId: string; name: str
   }
 
   const { scheduleId, date } = h.made;
-  const r = await press(h.kept, 'run', () => h.keys.run, (key) => d.run(scheduleId, date!, key));
+  const r = await press(h.kept, 'run', () => h.keys.run, (key) => d.run(scheduleId, date!, key, { memberCount: 1, total: h.body.amount }));
   if (r.kind === 'refused' && !h.open) return refusal(r.code);
-  const view = r.kind === 'done' ? outcomeOf(r.value.status, fromWire(r.value.total), r.value.pending ?? 0, amount) : undefined;
+  const changed = r.kind === 'done' && r.value.status === 'changed';
+  // The run would not pay this beneficiary now, and paid nobody; after a call with no clear answer it is looked for, as any other.
+  if (changed && !h.open) return { kind: 'not_payable' };
+  const view = r.kind === 'done' && r.value.status !== 'changed' ? outcomeOf(r.value.status, fromWire(r.value.total), r.value.pending ?? 0, amount) : undefined;
   if (view) return ended(view);
   const seen = await look(scheduleId);
   return typeof seen === 'object' ? seen : unknown();

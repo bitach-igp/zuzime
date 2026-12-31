@@ -3315,7 +3315,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Dry-run or execute an allowance schedule for a date
-         * @description REQ-INS-003/004. Org finance; over ₪5,000.00 or $1,250.00 needs a second approver, who posts the same run; a preview and a waiting run say so in `needsSecondApproval` and `secondApprovalAbove`. Idempotent; workflow id allowance:{schedule}:{date}. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
+         * @description REQ-INS-003/004. Org finance; over ₪5,000.00 or $1,250.00 needs a second approver, who posts the same run; a preview and a waiting run say so in `needsSecondApproval` and `secondApprovalAbove`. Idempotent; workflow id allowance:{schedule}:{date}. A run carries the count and total its preview showed in `expected` (T-2332; a missing one answers 422) and pays exactly that list: any difference in count, currency or amount answers 409 IDEMPOTENCY_CONFLICT with `reason: run_changed` and the current numbers in `current`, with no approval recorded and nobody paid. The second approver sends the numbers of the waiting run. A run that moves money (`dryRun: false`) needs a step-up token younger than 5 minutes (REQ-AUTH-006); a preview does not, and lists the members it would pay by roster name. A run, or a preview, that the institution's balance and credit limit cannot cover answers INSUFFICIENT_FUNDS with `balance`, `creditLimit`, `reserved` and `needed` (REQ-INS-008). Behind `institutions.money`, or `institutions.perDiemFunding` for an institution on the per-diem rail; with that flag alone a run or a preview on the ledger rail answers 404 FEATURE_OFF. A `once` schedule pays on one date (T-2321): while its run on a date has paid anyone or is in flight, a run or a preview for another date answers 409 IDEMPOTENCY_CONFLICT with `reason: schedule_already_ran`; a run that paid nobody leaves the schedule free for another date.
          */
         readonly post: operations["runAllowance"];
         readonly delete?: never;
@@ -6820,10 +6820,17 @@ export interface components {
             /** @description Workflow id allowance:{schedule}:{date} */
             readonly workflowId: string;
         };
+        /** @description How many members a run pays and how much in all */
+        readonly AllowanceRunExpected: {
+            readonly memberCount: number;
+            readonly total: components["schemas"]["Money"];
+        };
         readonly AllowanceRunRequest: {
             /** Format: date */
             readonly date: string;
             readonly dryRun: boolean;
+            /** @description Required when dryRun is false: the numbers of the preview, or of the waiting run for its second approver. A preview needs none */
+            readonly expected?: components["schemas"]["AllowanceRunExpected"];
             /** Format: uuid */
             readonly scheduleId: string;
         };
@@ -9744,6 +9751,19 @@ export interface components {
         };
     };
     responses: {
+        /** @description IDEMPOTENCY_CONFLICT. `reason` is `run_changed` when the run is not the one in `expected` (nobody was paid, and `current` has its numbers now), `schedule_already_ran` for a second date of a `once` schedule, and `run_in_progress` while the same run is paying. A 409 may carry no `reason` when another start of the run was under way. */
+        readonly AllowanceRunRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    readonly current?: components["schemas"]["AllowanceRunExpected"];
+                    /** @enum {string} */
+                    readonly reason?: "run_changed" | "schedule_already_ran" | "run_in_progress";
+                };
+            };
+        };
         /** @description IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying. */
         readonly AllowanceStopRefused: {
             headers: {
@@ -15225,6 +15245,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AllowanceRun"];
                 };
             };
+            readonly 409: components["responses"]["AllowanceRunRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
