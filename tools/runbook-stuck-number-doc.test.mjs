@@ -33,7 +33,7 @@ test('every audit action, reason and route RUN-18 names is in the code', () => {
   const actions = new Set([...t.matchAll(/`(mobile\.[a-z_]+)`/g)].map((m) => m[1]));
   for (const a of ['mobile.release_requested', 'mobile.released', 'mobile.release_nothing_held', 'mobile.release_refused']) assert.ok(actions.has(a), `${a} is not named`);
   for (const a of actions) assert.ok(release().includes(`'${a}'`), `${a} is not an audit action of the release`);
-  for (const reason of ['open_in_progress', 'open_settling']) {
+  for (const reason of ['mobile_in_use', 'open_in_progress', 'open_settling']) {
     assert.ok(t.includes(`\`${reason}\``), `${reason} is not named`);
     assert.ok(release().includes(`'${reason}'`), `${reason} is not a reason of the release`);
   }
