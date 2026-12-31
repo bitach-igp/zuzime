@@ -18,6 +18,7 @@
 // An attempt gets a successor only when its transfer is `failed`, which PerDiemLeg writes only on the bank's own rejection; one that is pending or
 // unanswered never does. `INSUFFICIENT_FUNDS` starts the next one by itself, up to MAX_ATTEMPTS; every other rejection waits for its case to be
 // `resolved`. A case nobody has decided stops a new attempt whatever opened it, and a `dismissed` one stops it for good: a person may have paid by hand.
+// A load that no further bank call can start for, and that the bank did not settle, is ended by two finance members (T-2381, `per-diem-topup-end.ts`).
 import { createHash } from 'node:crypto';
 import { DomainError, type Money } from '@zuz/domain';
 import { isMemberAccountPort, type MemberAccountPort, type MoveRejection } from '@zuz/ports';
@@ -62,6 +63,9 @@ export async function mayHaveToppedUp(tx: SqlClient, loadId: string): Promise<bo
   return (await attemptsOf(tx, loadId)).some((a) => a.transfer?.state !== 'failed');
 }
 
+/** What the leg writes on an attempt's transfer: whoever meets the row checks it against this. */
+export const topUpNote = (enrolmentId: string | undefined, loadId: string, home: string): string => `pdt1:${enrolmentId}:${loadId}:h=${home}`;
+
 export interface PerDiemTopUpDeps {
   db: Database;
   flags: FeatureFlags;
@@ -88,7 +92,7 @@ export interface TopUpOutcome {
   transferId?: string;
 }
 
-interface Attempt {
+export interface Attempt {
   n: number;
   amount: Money;
   home: string;
@@ -272,17 +276,35 @@ class TopUp {
 
   /** `net` is not what an earlier attempt was for: nothing is sent. A payment the bank already has is still read to its end. */
   private async otherAmount(last: Attempt): Promise<TopUpOutcome> {
-    const { db, provider } = this.d;
+    const left = await this.cameBackUnanswered(last);
+    if (left) return left;
     const t = last.transfer;
     const stuck = await this.openStuck('amount_changed', last.n, t?.id);
     if (t?.state === 'settled') return { status: 'settled', transferId: t.id };
-    const answered = t?.state === 'submitted' && ((await refOf(db, PAYMENT_REF, t.id, provider)) !== undefined || (await getMarker(db, REJECTION_MARKER, t.id)) !== undefined);
+    const answered = t?.state === 'submitted' && (await this.answered(t.id));
     return (answered && (await this.drive(last))) || stuck;
+  }
+
+  /** Whether the bank's answer on this transfer is stored: a payment ref or a refusal. */
+  private async answered(transferId: string): Promise<boolean> {
+    const { db, provider } = this.d;
+    return (await refOf(db, PAYMENT_REF, transferId, provider)) !== undefined || (await getMarker(db, REJECTION_MARKER, transferId)) !== undefined;
+  }
+
+  /**
+   * Once the load's payment came back, an attempt with no answer stored ends the run as `stuck` before its amount, home or binding is judged: the
+   * case of the returned payment stands for it. `undefined` for every other attempt.
+   */
+  private async cameBackUnanswered(a: Attempt): Promise<TopUpOutcome | undefined> {
+    const t = a.transfer;
+    if (t?.state === 'failed' || t?.state === 'settled') return undefined;
+    if ((await getMarker(this.d.db, RETURNED_MARKER, this.load.id)) === undefined || (t && (await this.answered(t.id)))) return undefined;
+    return { status: 'stuck', ...(t ? { transferId: t.id } : {}) };
   }
 
   /** What the leg writes on the attempt's transfer: a run that meets the row checks it against this. */
   private note(a: Attempt): string {
-    return `pdt1:${this.enrolmentId}:${this.load.id}:h=${a.home}`;
+    return topUpNote(this.enrolmentId, this.load.id, a.home);
   }
 
   /**
@@ -305,6 +327,8 @@ class TopUp {
   /** Runs the attempt's one leg as far as the bank lets it go; `undefined` when the bank rejected it. */
   async drive(a: Attempt): Promise<TopUpOutcome | undefined> {
     const { db, transfers, provider, port, stuckAfterMs } = this.d;
+    const left = await this.cameBackUnanswered(a);
+    if (left) return left;
     const key = topUpKey(this.load.id, a.n);
     let told: TopUpOutcome | undefined;
     try {

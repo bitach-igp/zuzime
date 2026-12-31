@@ -11,8 +11,9 @@ import { linkRef } from '../ops/external-ref.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
+import { openReturnedCase, returnedCaseKey } from './load-cases.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
-import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, RETURNED_MARKER, SEND_MARKER, stopTopUp, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
+import { finishTopUp, isPerDiemRail, MAX_ATTEMPTS, mayHaveToppedUp, openTopUpCase, PER_DIEM_RAIL, perDiemRailSql, RAIL_MARKER, RETRY_AFTER_MS, RETURNED_MARKER, SEND_MARKER, stopTopUp, topUpCaseKey, topUpKey, topUpPerDiem } from './per-diem-topup.ts';
 
 const NOW = new Date('2026-12-28T09:00:00Z');
 const HOUR = 3_600_000;
@@ -326,6 +327,43 @@ describe('topUpPerDiem (T-2086, TST-WAL-016)', () => {
       expect([(await run(w, o)).status, await why(w), calls(w), await credited(w)], reason).toEqual(['stuck', reason, [1], 0n]);
       expect(await mayHaveToppedUp(db, w.load.id)).toBe(true);
     }
+  });
+
+  it('U13: once the payment came back, an unanswered attempt ends `stuck` before its home or the binding is judged: one case in all, and no call (T-2381)', async () => {
+    type Change = [string, (w: World) => unknown, Opts];
+    const changes: Change[] = [['home changed', (w) => homes.set(w.institution, 'h:another'), {}], ['home gone', (w) => homes.delete(w.institution), {}], ['binding gone', () => undefined, { port: undefined }]];
+    for (const [name, change, o] of changes) {
+      for (const earlier of [false, true]) {
+        const w = await world();
+        bank.outage = 'before';
+        await run(w);
+        // A stuck case that was opened and resolved before the payment came back is not opened again.
+        if (earlier) {
+          await db.transaction((tx) => openTopUpCase(tx, { loadId: w.load.id, attempt: 1, amount: NET, why: 'provider_unavailable' }, NOW));
+          await decide(w, 'resolved');
+        }
+        const deps = { db, flags: new StaticFlags(), transfers: new TransferService(db), port: 'port' in o ? o.port : bank, provider: PROVIDER, homeOf: async (id: string) => homes.get(id) };
+        expect(await stopTopUp(deps, w.load, 'RETURNED', NOW)).toBe(false);
+        const load = (await new TransferService(db).get(w.load.id))!;
+        await openReturnedCase(db, load, 'ld-returned', 'RETURNED', 'after_topup', NOW);
+        change(w);
+        for (let i = 0; i < 3; i++) {
+          const at = later((i + 1) * 48 * HOUR);
+          const swept = [await finishTopUp(deps, w.load, at), await run(w, { ...o, at }), await run(w, { ...o, at, net: usd(2_300n) })];
+          expect(swept.map((x) => x?.status), name).toEqual(['stuck', 'stuck', 'stuck']);
+          await db.query(`update ops.case set status = 'resolved' where dedupe_key = any($1::text[])`, [[returnedCaseKey(w.load.id), topUpCaseKey(w.load.id)]]);
+        }
+        const cases = (await db.query<{ kind: string; status: string }>(`select kind, status from ops.case where dedupe_key = any($1::text[]) order by kind`, [[returnedCaseKey(w.load.id), topUpCaseKey(w.load.id)]])).rows;
+        expect(cases, name).toEqual([{ kind: 'load_returned_after_release', status: 'resolved' }, ...(earlier ? [{ kind: 'per_diem_topup_stuck', status: 'resolved' }] : [])]);
+        expect([calls(w), await credited(w), await mayHaveToppedUp(db, w.load.id)], name).toEqual([[1], 0n, true]);
+      }
+    }
+    // The bank has the payment: it is still read to its end.
+    const answered = await world();
+    bank.pendingPayment(topUpKey(answered.load.id, 1));
+    await run(answered);
+    await putMarker(db, { kind: RETURNED_MARKER, subjectId: answered.load.id, value: 'RETURNED' });
+    expect([(await run(answered)).status, await credited(answered)]).toEqual(['settled', 2_400n]);
   });
 
   it('U8: over random orders of run, crash, outage, rejection and refill the per-diem is credited zero times or once', async () => {
