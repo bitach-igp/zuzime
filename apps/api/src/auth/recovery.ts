@@ -8,13 +8,15 @@
 // T-2122 (REQ-CRD-004/005): in the hold no card is unfrozen and no card limit is raised.
 // T-2141 (REQ-CRD-001): nor is a closed virtual card replaced.
 // T-2256 (REQ-CRD-009): nor is a physical card ordered or activated.
+// T-2302 (REQ-INS-031): the first sign-in of an account an institution's approval made comes here too; with the date of birth on file it has no hold (`first-sign-in.ts`).
 import { DomainError } from '@zuz/domain';
-import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
+import type { Clock, NotifyPort, PasskeyCredential, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
 import type { Principal } from '../http.ts';
 import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
+import type { FirstSignIn, FirstSignInAnswer } from './first-sign-in.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
 import type { IdentityRepository, PendingRevocation, UserAccount } from './repository.ts';
@@ -54,6 +56,15 @@ export interface RecoverInput {
   deviceId: string;
   deviceName: string;
   response?: PasskeyRegistrationResponse;
+  /** `YYYY-MM-DD`, read for a first sign-in only (T-2302); any other recovery ignores it. */
+  dateOfBirth?: string;
+}
+
+export interface RecoverResult {
+  options?: PasskeyRegistrationOptions;
+  tokens?: TokenPair;
+  /** Set while the account is one that waits for its first sign-in (T-2302). */
+  firstSignIn?: FirstSignInAnswer;
 }
 
 /** One answer for an unknown phone, a closed account and a failed recovery: it does not reveal whether the phone has an account. */
@@ -68,6 +79,7 @@ export class RecoveryService {
   private readonly clock: Clock;
   private readonly revoker: (() => RecoveryRevoker) | undefined;
   private readonly db: SqlClient | undefined;
+  private readonly firstSignIn: (() => FirstSignIn) | undefined;
   constructor(
     repo: IdentityRepository,
     otp: OtpService,
@@ -79,7 +91,10 @@ export class RecoveryService {
     revoker?: () => RecoveryRevoker,
     /** Where the alert's language is read; without it the alert is in English. */
     db?: SqlClient,
+    /** Read at the time of use, as the revoker is. Without it every account is recovered with the hold. */
+    firstSignIn?: () => FirstSignIn,
   ) {
+    this.firstSignIn = firstSignIn;
     this.db = db;
     this.revoker = revoker;
     this.repo = repo;
@@ -102,15 +117,19 @@ export class RecoveryService {
    * the member's `agent.grant` rows (T-1991) and their pending proposals (T-2172), the member's card-purchase rows of `agent.pending_intent` in
    * id order (T-2126: the user row first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
    */
-  async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
+  async recover(input: RecoverInput): Promise<RecoverResult> {
     const now = this.clock.now();
-    const { otpSessionToken, deviceId, deviceName, response } = input;
+    const { otpSessionToken, deviceId, deviceName, response, dateOfBirth } = input;
     const session = await this.otp.readSession(otpSessionToken, 'recovery');
     const user = await this.repo.findUserByPhone(session.phone);
     if (!user || user.status === 'closed') throw refused();
-    if (!response) return { options: await this.passkeys.recoveryOptions({ otpSessionToken, deviceId, partyId: user.partyId }) };
+    // T-2302: before the ceremony is taken, so a date that does not match costs a try and neither the code nor the new passkey.
+    const first = await this.firstSignIn?.().check(session.phone, dateOfBirth);
+    if (first?.dateOfBirth === 'no_match') return { firstSignIn: first };
+    if (!response) return { options: await this.passkeys.recoveryOptions({ otpSessionToken, deviceId, partyId: user.partyId }), ...(first ? { firstSignIn: first } : {}) };
 
     const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
+    if (first?.dateOfBirth === 'matched' && dateOfBirth !== undefined) return this.completeFirst({ otpSessionToken, deviceId, deviceName, dateOfBirth }, cred, partyId, now);
 
     const at = now.toISOString();
     const { cleared, appleToken, flowTokens } = await this.repo.withTransaction(async (tx, sql) => {
@@ -167,5 +186,27 @@ export class RecoveryService {
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
     const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId, partyId));
     return { tokens };
+  }
+
+  /**
+   * The first passkey of an account that has none (T-2302): one transaction, no hold and no notice; the tokens come after its commit. The
+   * account is judged again under its row lock, so of two at once the later one finds the other's passkey: it is refused, its code unspent,
+   * and changes nothing.
+   *
+   * Lock order: the `identity.otp_session` row, the user row `for update`, the new passkey and device rows, the audit chain last.
+   */
+  private async completeFirst(input: { otpSessionToken: string; deviceId: string; deviceName: string; dateOfBirth: string }, cred: PasskeyCredential, partyId: string, now: Date): Promise<RecoverResult> {
+    const { otpSessionToken, deviceId, deviceName, dateOfBirth } = input;
+    const at = now.toISOString();
+    await this.repo.withTransaction(async (tx, sql) => {
+      const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
+      const account = await tx.lockUserByPhone(phone);
+      const firstSignIn = this.firstSignIn?.();
+      if (!sql || !firstSignIn || !account || account.partyId !== partyId || !(await firstSignIn.stands(sql, account, dateOfBirth))) throw refused();
+      await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
+      await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
+      await firstSignIn.record(sql, partyId, now);
+    });
+    return { tokens: await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId, partyId)) };
   }
 }

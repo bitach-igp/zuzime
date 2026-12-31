@@ -521,6 +521,20 @@ describe('adding a passkey to a signed-in account carries a step-up (T-1740, REQ
     expect(tokensOf(r2)).toBeTruthy();
   });
 
+  it('T-2302: a recovery refuses a dateOfBirth that is no date without repeating it; one that is a date changes nothing for a member who signed up', async () => {
+    const m = await signUp();
+    now = new Date(now.getTime() + 11 * 60_000);
+    const session = await otpSession('recovery', m.phone);
+    for (const dateOfBirth of ['', '03/02/2001', '2001-2-3', '2001-02-03T00:00', 20010203, null, ['2001-02-03']]) {
+      const r = await post(PATH, { deviceId: 'd', purpose: 'recovery', dateOfBirth }, session);
+      expect(r).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', field: 'dateOfBirth', detail: 'dateOfBirth must be a date (YYYY-MM-DD)' } });
+    }
+    const r1 = await post(PATH, { deviceId: 'd', purpose: 'recovery', dateOfBirth: '2001-02-03' }, session);
+    expect(Object.keys(r1.body as object)).toEqual(['options']);
+    const r2 = await post(PATH, { deviceId: 'd', purpose: 'recovery', dateOfBirth: '2001-02-03', response: await new SimPasskeyDevice().register(optionsOf(r1)) }, session);
+    expect(r2.body).toMatchObject({ tokens: { restrictedUntil: new Date(now.getTime() + 24 * 3_600_000).toISOString() } });
+  });
+
   it('a bearer that does not verify, or has expired, is UNAUTHENTICATED and writes nothing', async () => {
     const m = await signUp();
     const before = await written();

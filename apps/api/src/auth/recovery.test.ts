@@ -62,6 +62,17 @@ describe('RecoveryService (REQ-AUTH-003)', () => {
     expect((await s.repo.getRestriction(s.partyId))?.reason).toBe('otp_recovery');
   });
 
+  it('a date of birth changes nothing where no first sign-in is known: the hold applies (T-2302)', async () => {
+    const s = await setup();
+    const { otpId } = await s.otp.start({ phone: '+972501234567', locale: 'en' });
+    const v = await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' });
+    const input = { otpSessionToken: v.otpSessionToken!, deviceId: 'iphone-new', deviceName: 'new phone', dateOfBirth: '2001-02-03' };
+    const step1 = await s.recovery.recover(input);
+    expect(Object.keys(step1)).toEqual(['options']);
+    const done = await s.recovery.recover({ ...input, response: await new SimPasskeyDevice().register(step1.options!) });
+    expect(done.tokens?.restrictedUntil).toBe(new Date(s.clock.now().getTime() + RECOVERY_HOLD_MS).toISOString());
+  });
+
   it('every previously bound device is signed out and notified', async () => {
     const s = await setup();
     await recover(s);
