@@ -122,7 +122,7 @@ describe('allowance workflow (REQ-INS-003)', () => {
         listMembers: async () => [{ memberPartyId: uuidv7() }],
         recordRun: async () => undefined,
         // The real approvals, as the activities ask them.
-        isApproved: (wf, t, by) => activities.isApproved(wf, t, by),
+        isApproved: (wf, t, by, count) => activities.isApproved(wf, t, by, count),
         startRun: start,
         payMember: pay,
         recordPayment: async () => undefined,
@@ -243,6 +243,68 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(attempts.get(members[7]!.memberPartyId)).toBe(3);
     expect(peak).toBeLessThanOrEqual(MAX_PARALLEL);
     expect(peak).toBeGreaterThan(1);
+  });
+});
+
+describe('what an approval of a run covers (T-2333, TST-INS-004, REQ-INS-004)', () => {
+  const ils = (minor: bigint) => money(minor, 'ILS');
+  const previewed = async (date: string) => (await preview(activities, await schedule(20_000n, 2), date)).workflowId;
+  const asks = (wf: string, minor: bigint, count: number, by = finance1) => activities.isApproved(wf, ils(minor), by, count);
+  const requests = async (wf: string) => (await db.query<{ subject: string; status: string }>(`select subject, status from ops.approval_request where kind = 'allowance_run' and subject like $1 order by length(subject), subject`, [`${wf}%`])).rows.map((x) => [x.subject.slice(wf.length), x.status]);
+
+  it('the run passes the count and the total it is about to pay', async () => {
+    const seen = vi.spyOn(activities, 'isApproved');
+    await run(activities, await schedule(20_000n, 3), '2026-11-20', finance1);
+    expect(seen.mock.calls).toEqual([[expect.any(String), ils(60_000n), finance1, 3]]);
+    seen.mockRestore();
+  });
+
+  it('a higher count alone, a higher total alone and another currency each need an approval of their own; lower ones do not', async () => {
+    const wf = await previewed('2026-11-21');
+    expect(await asks(wf, 40_000n, 2)).toBe(true);
+    for (const [minor, count] of [[40_000n, 2], [39_999n, 2], [40_000n, 1]] as const) expect(await asks(wf, minor, count)).toBe(true);
+    expect(await requests(wf)).toEqual([['', 'approved']]);
+    expect(await asks(wf, 40_000n, 3)).toBe(true);
+    expect(await requests(wf)).toHaveLength(2);
+    expect(await asks(wf, 40_001n, 3)).toBe(true);
+    expect(await requests(wf)).toHaveLength(3);
+    expect(await activities.isApproved(wf, money(100n, 'USD'), finance1, 1)).toBe(true);
+    expect((await requests(wf)).map((x) => x[0])).toEqual(['', '#2', '#3', '#4']);
+  });
+
+  it('the latest request is the one with the highest number, past nine', async () => {
+    const wf = await previewed('2026-11-22');
+    for (let i = 1; i <= 11; i++) expect(await asks(wf, BigInt(i) * 1_000n, i)).toBe(true);
+    expect((await requests(wf)).at(-1)).toEqual(['#11', 'approved']);
+    expect(await asks(wf, 11_000n, 11)).toBe(true);
+    expect(await requests(wf)).toHaveLength(11);
+    expect(await asks(wf, 600_000n, 12)).toBe(false);
+  });
+
+  it('a request whose count or amount cannot be compared covers no start: the next one is asked for, and it ends if it waits', async () => {
+    const by = { partyId: finance1, role: 'finance' };
+    const big = ils(900_000n);
+    for (const extra of [{ amount: big }, { amount: big, payload: { memberCount: 'two' } }, { amount: big, payload: { memberCount: null } }, { payload: { memberCount: 2 } }]) {
+      const wf = await previewed('2026-11-24');
+      const old = await approvals.request({ kind: 'allowance_run', subject: wf, scope: institutionId, requestedBy: by, ...extra }, now);
+      expect(await asks(wf, 600_000n, 2, finance2)).toBe(false);
+      expect(await requests(wf)).toEqual([['', old.status === 'approved' ? 'approved' : 'expired'], ['#2', 'awaiting_second_approval']]);
+      expect(await asks(wf, 600_000n, 2)).toBe(true);
+    }
+    // One that was turned down stays so, whatever it recorded.
+    const wf = await previewed('2026-11-24');
+    const old = await approvals.request({ kind: 'allowance_run', subject: wf, scope: institutionId, requestedBy: by, amount: big }, now);
+    await approvals.decide(old.id, { partyId: finance2, role: 'finance' }, 'reject', now, { expectedKind: 'allowance_run' });
+    expect(await asks(wf, 600_000n, 2, finance2)).toBe(false);
+    expect(await requests(wf)).toEqual([['', 'rejected']]);
+  });
+
+  it('a request that was turned down stays turned down, whatever the new total', async () => {
+    const wf = await previewed('2026-11-25');
+    expect(await asks(wf, 600_000n, 2)).toBe(false);
+    await approvals.decide((await approvals.find('allowance_run', wf))!.id, { partyId: finance2, role: 'finance' }, 'reject', now, { expectedKind: 'allowance_run' });
+    for (const [minor, count] of [[700_000n, 3], [600_000n, 2], [100n, 1]] as const) expect(await asks(wf, minor, count, finance2)).toBe(false);
+    expect(await requests(wf)).toEqual([['', 'rejected']]);
   });
 });
 

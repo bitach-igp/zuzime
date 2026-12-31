@@ -70,7 +70,7 @@ Snapshot of Tab 3 §2-3. Full Given/When/Then acceptance lives in the live spec;
 | REQ-INS-001 | P1 | Roster CSV import, all or nothing |
 | REQ-INS-002 | P1 | Invites and onboarding funnel |
 | REQ-INS-003 | P2 | Allowance runs with dry run, one workflow per date; a run names the count and total its preview showed and pays exactly that list |
-| REQ-INS-004 | P2 | Second finance approver over 5,000 ILS or 1,250 USD |
+| REQ-INS-004 | P2 | Second finance approver over 5,000 ILS or 1,250 USD; an allowance run is covered by the approval given for it (specified under PRV-207) |
 | REQ-INS-005 | P1 | No merchant-level spend for staff without consent |
 | REQ-INS-006 | P2 | Collections receipts and monthly export |
 | REQ-INS-007 | P2 | Recorded institution deposits post once, after a second finance approver |

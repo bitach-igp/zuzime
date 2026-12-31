@@ -8,7 +8,7 @@
 import { DomainError, type Currency, type Money } from '@zuz/domain';
 import { isMemberAccountPort } from '@zuz/ports';
 import { inTx } from '../../admin/institutions.ts';
-import type { ApprovalService } from '../../approvals/service.ts';
+import type { ApprovalRequest, ApprovalService } from '../../approvals/service.ts';
 import type { Database, SqlClient } from '../../db.ts';
 import type { FeatureFlags } from '../../billing/capabilities.ts';
 import type { AccountService } from '../../ledger/accounts.ts';
@@ -109,6 +109,19 @@ export async function perDiemEnrolments(client: SqlClient, institutionId: string
 // The run lock, always taken second (after `institution-credit`) when both are held; the one place its prefix is spelled (T-1204 P8).
 export const lockRun = async (tx: SqlClient, workflowId: string): Promise<void> => {
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('allowance-run:' || $1, 0))`, [workflowId]);
+};
+/**
+ * The subjects of a run's approval requests (T-2333), made and read here alone: the first is the workflow id, each further one
+ * `{workflow id}#{n}` from 2. `latestApprovalOf` is the query of the run's latest request, for a workflow id given as an SQL expression.
+ */
+const nextApprovalSubject = (wf: string, latest: string | undefined): string => (latest === undefined ? wf : `${wf}#${Number(latest.slice(wf.length + 1) || '1') + 1}`);
+export const latestApprovalOf = (wf: string): string =>
+  `select q.* from ops.approval_request q where q.kind = 'allowance_run' and (q.subject = ${wf} or starts_with(q.subject, ${wf} || '#')) order by length(q.subject) desc, q.subject desc limit 1`;
+/** Whether the request is for at least this count and total, in this currency (T-2333). One that cannot be compared covers nothing. */
+const covers = (r: ApprovalRequest, total: Money, memberCount: number | undefined): boolean => {
+  const count = r.payload['memberCount'];
+  if (!r.amount || typeof count !== 'number' || memberCount === undefined) return false;
+  return r.amount.currency === total.currency && total.minor <= r.amount.minor && memberCount <= count;
 };
 /**
  * The schedule's row lock (T-1811), held to the end of `tx`: a run's start and the stop of its schedule both take it before they read or write
@@ -520,10 +533,25 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     if (own.rowCount === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This workflow id or date belongs to another run');
   }
 
-  async isApproved(wf: string, total: Money, requestedBy: string) {
+  /** Whether the run's latest approval covers paying `total` to `memberCount` people (T-2333, PRV-207); asking is `requestedBy`'s approval of it. */
+  async isApproved(wf: string, total: Money, requestedBy: string, memberCount?: number) {
     const now = this.clock();
     const by = { partyId: requestedBy, role: 'finance' as const };
-    const req = await this.approvals.request({ kind: 'allowance_run', subject: wf, scope: (await this.institutionOf(wf)) ?? 'unknown', requestedBy: by, amount: total }, now);
+    // Under the run lock, so of two requests at once the second meets the first one's.
+    const req = await this.db.transaction(async (tx) => {
+      await lockRun(tx, wf);
+      const id = (await tx.query<{ id: string }>(latestApprovalOf('$1::text'), [wf])).rows[0]?.id;
+      const latest = id === undefined ? undefined : await this.approvals.get(id, tx);
+      // One that was turned down stays so for this date.
+      if (latest && (latest.status === 'rejected' || covers(latest, total, memberCount))) return latest;
+      // The next request replaces the latest, which ends if it still waits, and takes the approvers its own total needs.
+      if (latest) await this.approvals.expire(latest.id, now, tx);
+      return this.approvals.request(
+        { kind: 'allowance_run', subject: nextApprovalSubject(wf, latest?.subject), scope: (await this.institutionOf(wf, tx)) ?? 'unknown', requestedBy: by, amount: total, payload: memberCount === undefined ? {} : { memberCount } },
+        now,
+        { tx },
+      );
+    });
     if (req.status !== 'awaiting_second_approval' || req.requestedBy === requestedBy) return req.status === 'approved';
     // The same run asked for by a different finance member is their approval.
     return (await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'allowance_run', reason: 'second finance approver' })).status === 'approved';

@@ -59,7 +59,8 @@ export interface AllowanceActivities {
    * pending rows keep the run `running`, whatever `status` says.
    */
   recordRun(preview: Preview, status: 'preview' | 'awaiting_second_approval' | 'running' | 'completed' | 'failed', extra?: { failures?: number; attempt?: number }): Promise<AttemptEnd | void>;
-  isApproved(workflowId: string, total: Money, requestedBy: string): Promise<boolean>;
+  /** Whether the run is covered by the approval given for it (T-2333, PRV-207). */
+  isApproved(workflowId: string, total: Money, requestedBy: string, memberCount: number): Promise<boolean>;
   /**
    * Records the run as running only if the institution can cover what it still owes (T-0616, REQ-INS-008):
    * the check and the record commit together, so two runs cannot both pass on the same headroom.
@@ -128,7 +129,7 @@ export const preview = async (a: AllowanceActivities, scheduleId: string, runDat
 export async function run(a: AllowanceActivities, scheduleId: string, runDate: string, requestedBy: string, expected?: ExpectedRun): Promise<RunSummary> {
   const { p, amount } = await plan(a, scheduleId, runDate);
   if (expected) requireExpected(p, expected);
-  if (!(await a.isApproved(p.workflowId, p.total, requestedBy))) {
+  if (!(await a.isApproved(p.workflowId, p.total, requestedBy, p.members.length))) {
     await a.recordRun(p, 'awaiting_second_approval');
     throw new DomainError('FORBIDDEN', 'Awaiting second approval', { workflowId: p.workflowId });
   }
