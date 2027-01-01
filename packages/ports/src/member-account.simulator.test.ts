@@ -115,3 +115,69 @@ describe('MemberAccountSimulator refs, guard and controls (T-1159, TST-WAL-002)'
     expect(isMemberAccountPort(null)).toBe(false);
   });
 });
+
+describe('MemberAccountSimulator in a linked bank (T-2336, TST-WAL-002)', () => {
+  const owner = { firstName: 'Dovid', lastName: 'Levi', email: 'dovid@example.test', mobile: '+14155550123' };
+  const usd = (n: bigint) => money(n, 'USD');
+
+  /** A bank that holds the homes: one balance, and every posting it took. */
+  function bank(opening: bigint) {
+    const posted: [string, 'credit' | 'debit', bigint, string][] = [];
+    let balance = opening;
+    return {
+      posted,
+      balance: () => balance,
+      postHome: (chapter: string, kind: 'credit' | 'debit', minor: bigint, memo: string) => {
+        if (kind === 'debit' && balance < minor) return false;
+        posted.push([chapter, kind, minor, memo]);
+        balance += kind === 'credit' ? minor : -minor;
+        return true;
+      },
+    };
+  }
+
+  async function opened(s: MemberAccountSimulator) {
+    const r = await s.openAccount({ subjectId: 'e-1', homeRef: 'h:ch-1', owner }, 'link-open-0001');
+    if (!('accountRef' in r)) throw new Error('expected an account');
+    return r;
+  }
+
+  it('posts each move to the home the bank holds, once, whatever the replays', async () => {
+    const b = bank(5_000n);
+    const s = new MemberAccountSimulator(fixedClock(), { postHome: b.postHome });
+    const { accountRef } = await opened(s);
+    const out = { fromRef: 'h:ch-1', toRef: accountRef, amount: usd(3_000n), memo: 'stipend' };
+    const first = await s.move(out, 'link-move-0001');
+    expect(await s.move(out, 'link-move-0001')).toEqual(first);
+    await s.move({ fromRef: accountRef, toRef: 'h:ch-1', amount: usd(1_000n), memo: 'back' }, 'link-move-0002');
+    expect(b.posted).toEqual([['ch-1', 'debit', 3_000n, 'stipend'], ['ch-1', 'credit', 1_000n, 'back']]);
+    expect(b.balance()).toBe(3_000n);
+    expect((await s.account(accountRef)).balance).toEqual(usd(2_000n));
+  });
+
+  it('a debit the bank refuses answers INSUFFICIENT_FUNDS and moves nothing', async () => {
+    const b = bank(100n);
+    const s = new MemberAccountSimulator(fixedClock(), { postHome: b.postHome });
+    const { accountRef } = await opened(s);
+    expect(await s.move({ fromRef: 'h:ch-1', toRef: accountRef, amount: usd(101n), memo: '' }, 'link-move-0003')).toEqual({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' });
+    expect(b.posted).toEqual([]);
+    expect((await s.account(accountRef)).balance).toEqual(usd(0n));
+  });
+
+  it('funding a home puts the money on the bank account, and the home is read there and not here', () => {
+    const b = bank(0n);
+    const s = new MemberAccountSimulator(fixedClock(), { postHome: b.postHome });
+    s.fundHome('h:ch-1', usd(700n));
+    expect(b.posted).toEqual([['ch-1', 'credit', 700n, 'Funding']]);
+    expect(() => s.homeBalance('h:ch-1')).toThrow(MemberAccountError);
+    expect(() => s.homeRows('h:ch-1')).toThrow(MemberAccountError);
+  });
+
+  it('tells of the card each new account has, with the owner the open answers, once', async () => {
+    const made: [string, string][] = [];
+    const s = new MemberAccountSimulator(fixedClock(), { cardMade: (cardRef, ownerRef) => made.push([cardRef, ownerRef]) });
+    const r = await opened(s);
+    await opened(s);
+    expect(made).toEqual([[r.cardRef, r.ownerRef]]);
+  });
+});

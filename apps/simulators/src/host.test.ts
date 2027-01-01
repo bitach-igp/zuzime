@@ -1,7 +1,7 @@
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
-import { PORTS, type BillingPort, type FxPort } from '@zuz/ports';
+import { PORTS, isMemberAccountPort, isMemberCardPort, type BillingPort, type FxPort, type MemberAccountPort, type MemberCardSimulator } from '@zuz/ports';
 import { SimulatorHost } from './host.ts';
 import { createServer, handle } from './server.ts';
 
@@ -108,5 +108,75 @@ describe('the control panel serves no identity provider (T-1492)', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe('the per-diem bank of the local demo (T-2336, TST-WAL-002, TST-INS-022)', () => {
+  const CAPABILITIES = ['member-account', 'member-card'] as const;
+  const MARKETS = ['US', 'IL'] as const;
+
+  /** A host with the bank bound and one institution's own entity, as the simulated bank approves it. */
+  async function school() {
+    const host = new SimulatorHost();
+    host.bindPerDiemBank();
+    const bank = host.simulators['institution-banking'];
+    const { entityRef } = await bank.createEntity({ holder: 'institution', institutionId: 'inst-1', legalName: 'ent_ok Friends', ein: '12-3456789', idempotencyKey: 'entity-0001' });
+    const hooks = host.hooks('institution-banking');
+    return { host, bank, entityRef, hooks, accounts: host.registry.resolve<MemberAccountPort>('member-account', 'US'), cards: host.registry.resolve<MemberCardSimulator>('member-card', 'US') };
+  }
+  const owner = { firstName: 'Dana', lastName: 'Example', email: 'dana@example.test', mobile: '+14155550123' };
+
+  it('is not bound by a host as it is built', () => {
+    const host = new SimulatorHost();
+    for (const capability of CAPABILITIES) for (const market of MARKETS) expect(host.registry.bindingFor(capability, market)).toBeUndefined();
+  });
+
+  it('binds the accounts and the cards in both markets, under the provider name of institution-banking', () => {
+    const host = new SimulatorHost();
+    host.bindPerDiemBank();
+    for (const capability of CAPABILITIES) {
+      for (const market of MARKETS) expect(host.registry.bindingFor(capability, market)).toMatchObject({ provider: host.registry.bindingFor('institution-banking', market)!.provider, mode: 'sim' });
+      expect(host.registry.resolve(capability, 'IL')).toBe(host.registry.resolve(capability, 'US'));
+    }
+    expect(isMemberAccountPort(host.registry.resolve('member-account', 'US'))).toBe(true);
+    expect(isMemberCardPort(host.registry.resolve('member-card', 'US'))).toBe(true);
+  });
+
+  it("the hooks put money on the institution's US account and read it, and a per-diem is paid out of that same money", async () => {
+    const { bank, entityRef, hooks, accounts } = await school();
+    bank.decide(entityRef);
+    expect(await hooks['fundHome']!.run(entityRef, '10000')).toEqual(money(10_000n, 'USD'));
+    const opened = await accounts.openAccount({ subjectId: 'e-1', homeRef: `h:${entityRef}`, owner }, 'host-open-0001');
+    if (!('accountRef' in opened)) throw new Error('expected an account');
+    await accounts.move({ fromRef: `h:${entityRef}`, toRef: opened.accountRef, amount: money(3_000n, 'USD'), memo: 'stipend' }, 'host-move-0001');
+    expect(await hooks['homeBalance']!.run(entityRef)).toEqual(money(7_000n, 'USD'));
+    expect((await bank.account(entityRef)).balance).toEqual(money(7_000n, 'USD'));
+    expect((await accounts.account(opened.accountRef)).balance).toEqual(money(3_000n, 'USD'));
+    const rows: [string, bigint][] = [];
+    for await (const t of bank.transactions({ entityRef, from: new Date(0), to: new Date('2100-01-01') })) rows.push([t.kind, t.amount.minor]);
+    expect(rows).toEqual([['credit', 10_000n], ['debit', 3_000n]]);
+    expect(await accounts.move({ fromRef: `h:${entityRef}`, toRef: opened.accountRef, amount: money(7_001n, 'USD'), memo: '' }, 'host-move-0002')).toEqual({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' });
+    expect(await hooks['homeBalance']!.run(entityRef)).toEqual(money(7_000n, 'USD'));
+  });
+
+  it('the card an open answers is read, frozen and unfrozen on the card simulator, and has the same owner there', async () => {
+    const { bank, entityRef, accounts, cards } = await school();
+    bank.decide(entityRef);
+    const opened = await accounts.openAccount({ subjectId: 'e-1', homeRef: `h:${entityRef}`, owner }, 'host-open-0002');
+    if (!('accountRef' in opened) || !opened.cardRef) throw new Error('expected a card');
+    expect(await cards.cardStatus(opened.cardRef)).toEqual({ status: 'active' });
+    expect(await cards.freezeCard(opened.cardRef, 'host-freeze-0001')).toEqual({ status: 'frozen' });
+    expect(await cards.unfreezeCard(opened.cardRef, 'host-unfreeze-0001')).toEqual({ status: 'active' });
+    expect(cards.ownerOf(opened.cardRef)).toBe(opened.ownerRef);
+  });
+
+  it('the panel takes whole positive cents for an account the bank has approved, and answers them as text', async () => {
+    const { host, bank, entityRef } = await school();
+    const fund = (minor: string) => handle(host, 'POST', '/ports/institution-banking/hooks/fundHome', JSON.stringify({ entityRef, minor }));
+    expect(await fund('500')).toMatchObject({ status: 422, body: { error: 'NOT_APPROVED' } });
+    bank.decide(entityRef);
+    for (const minor of ['0', '-5', '1.5', '']) expect((await fund(minor)).status).toBe(422);
+    expect(await fund('500')).toMatchObject({ status: 200, body: { ok: true, result: { minor: '500', currency: 'USD' } } });
+    expect(await handle(host, 'POST', '/ports/institution-banking/hooks/homeBalance', JSON.stringify({ entityRef }))).toMatchObject({ status: 200, body: { result: { minor: '500', currency: 'USD' } } });
   });
 });
