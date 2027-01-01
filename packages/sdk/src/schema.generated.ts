@@ -3663,6 +3663,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/institutions/{id}/join-requests/{requestId}/invite": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Get a link with which a person who has an account takes the roster place of a join request
+         * @description REQ-INS-031, REQ-INS-002 (T-2301), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other staff 403, another institution and a request of another institution 404. Requires an Idempotency-Key and a step-up token younger than 5 minutes (REQ-AUTH-006). Ends a `submitted` request as `invited` and clears its personal data; on an `invited` request whose place is still free it replaces the link and leaves the request as it is. The earlier links of the place stop working at once. `url` is a roster invite: the person opens it signed in and accepts it (acceptInvite). The API sends no message, and no account is looked up, read or changed. A replay answers the same request with no `url`. 409 for a request in any other status or past its days for a decision, and for a place that is taken or removed; 429 RATE_LIMITED past the staff member's hourly links.
+         */
+        readonly post: operations["inviteFromJoinRequest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/institutions/{id}/join-requests/{requestId}/link": {
         readonly parameters: {
             readonly query?: never;
@@ -8115,7 +8135,7 @@ export interface components {
             readonly status: components["schemas"]["JoinRequestStatus"];
             /**
              * Format: uri
-             * @description The link to copy, with its token in the fragment; absent from a replay
+             * @description The link to copy; absent from a replay. A join link has its token in the fragment, an invite (T-2301) in the query
              */
             readonly url?: string;
         };
@@ -8139,7 +8159,7 @@ export interface components {
             readonly decidedAt?: string;
             /**
              * Format: date-time
-             * @description When the link ends
+             * @description When the link ends; for an `invited` request, when its newest invite does
              */
             readonly expiresAt: string;
             /** @description What the person gave; present only while the status is `submitted` */
@@ -8165,7 +8185,7 @@ export interface components {
             readonly submittedAt?: string;
         };
         /** @enum {string} */
-        readonly JoinRequestStatus: "open" | "submitted" | "approved" | "refused" | "expired";
+        readonly JoinRequestStatus: "open" | "submitted" | "approved" | "refused" | "expired" | "invited";
         readonly JoinSubmitRequest: {
             readonly category: components["schemas"]["RecipientCategory"];
             /** Format: date */
@@ -15944,6 +15964,8 @@ export interface operations {
         readonly parameters: {
             readonly query?: {
                 readonly cursor?: string;
+                /** @description `free` leaves out the requests whose roster place somebody has taken or that was removed (T-2301) */
+                readonly place?: "free";
                 readonly status?: components["schemas"]["JoinRequestStatus"];
             };
             readonly header?: never;
@@ -16039,6 +16061,41 @@ export interface operations {
             readonly 403: components["responses"]["Problem"];
             readonly 404: components["responses"]["Problem"];
             readonly 409: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly inviteFromJoinRequest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly requestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The request, with the invite's link the first time */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["JoinLink"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly 403: components["responses"]["Problem"];
+            readonly 404: components["responses"]["Problem"];
+            readonly 409: components["responses"]["Problem"];
+            readonly 422: components["responses"]["Problem"];
+            readonly 429: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };

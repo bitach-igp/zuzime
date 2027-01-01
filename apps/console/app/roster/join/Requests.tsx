@@ -1,17 +1,18 @@
 'use client';
 // The join requests and what staff do with one (T-2082). The decisions live in src/join.ts. Names are text people typed, shown as text. A
-// new link is held as AddBeneficiary holds the first: in this component's state, gone when the page is hidden.
+// new link is held as AddBeneficiary holds the first: in this component's state, gone when the page is hidden. T-2301: where the phone has an
+// account already, the person can be let in with an invite link; an invited one can get a new link.
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { t, type Locale } from '../../../src/i18n.ts';
-import { decide, endOf, inOrder, openingLine, opensAgain, pressApprove, REASONS, wordsOf, type Act, type Added, type Approval, type ApproveDeps, type Reason, type Row, type Why } from '../../../src/join.ts';
+import { decide, endOf, inOrder, openingLine, opensAgain, pressApprove, pressInvite, REASONS, wordsOf, type Act, type Added, type Approval, type ApproveDeps, type InviteDeps, type Invited, type Reason, type Row, type Why } from '../../../src/join.ts';
 import type { Kept } from '../../../src/keyed.ts';
 import { passkeyStepUp } from '../../step-up-flow.ts';
 import { openPerDiem } from '../[memberId]/actions.ts';
-import { approveJoin, refuseJoin, renewLink } from './actions.ts';
+import { approveJoin, inviteJoin, refuseJoin, renewLink } from './actions.ts';
 
 const newKey = () => crypto.randomUUID();
-const deps: ApproveDeps = {
+const deps: ApproveDeps & InviteDeps = {
   newKey,
   stepUp: async () => {
     let ended = false;
@@ -20,6 +21,7 @@ const deps: ApproveDeps = {
   },
   approve: (requestId, key) => approveJoin(requestId, key),
   open: (memberId, key) => openPerDiem(memberId, key),
+  invite: (requestId, key) => inviteJoin(requestId, key),
 };
 
 /** One act at a time on the whole list: the step-up is the browser's, not a request's. */
@@ -61,6 +63,9 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
   const [reason, setReason] = useState<Reason | ''>('');
   const [refused, setRefused] = useState<'done' | Why | undefined>();
   const [renewed, setRenewed] = useState<Added | Why | undefined>();
+  const [asked, setAsked] = useState<Invited | undefined>();
+  // Once invited it stays so here, whatever the next press answers.
+  const [joining, setJoining] = useState(false);
 
   const approve = () =>
     run(row, async () => {
@@ -78,6 +83,13 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
       setRenewed(undefined);
       const a = await decide(kept.current, 'renew', newKey, (key) => renewLink(row.id, key));
       setRenewed(a.kind === 'done' ? a.value : a.why);
+    });
+
+  const invite = () =>
+    run(row, async () => {
+      const a = await pressInvite(deps, kept.current, row.id, asked);
+      if (typeof a === 'object') setJoining(true);
+      setAsked(a);
     });
 
   const typed = <p>{t('join.requests.typed', locale)} <bdi>{row.name}</bdi></p>;
@@ -102,10 +114,25 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
       </div>
     );
   }
+  const inviteLine = typeof asked === 'string' ? wordsOf('invite', asked, locale) : asked && !asked.url ? t('join.renew.replay', locale) : undefined;
+  if (row.invited || joining) {
+    return (
+      <div className="card" data-testid="request">
+        {typed}
+        <p role="status" data-testid="request-invited">{t('join.invited', locale)}</p>
+        {joining ? null : <p className="muted">{t('join.until', locale, { time: row.time })}</p>}
+        {typeof asked === 'object' && asked.url ? <NewLink url={asked.url} expiresAt={asked.expiresAt} ready={t('join.invite.ready', locale)} locale={locale} gone={() => setAsked(undefined)} /> : null}
+        <p className="muted">{t('join.renew.what', locale)}</p>
+        <button type="button" disabled={busy} onClick={() => void invite()} data-testid="request-invite-again">{t('join.renew', locale)}</button>
+        {inviteLine ? <p role="alert" className="error" data-testid="request-line">{inviteLine}</p> : null}
+      </div>
+    );
+  }
   const lines: { act: Act; text: string }[] = [
     ...(approval ? [{ act: 'approve' as const, text: wordsOf('approve', approval.approval, locale) }] : []),
     ...(refused ? [{ act: 'refuse' as const, text: wordsOf('refuse', refused, locale) }] : []),
     ...(typeof renewed === 'string' ? [{ act: 'renew' as const, text: wordsOf('renew', renewed, locale) }] : renewed && !renewed.url ? [{ act: 'renew' as const, text: t('join.renew.replay', locale) }] : []),
+    ...(inviteLine ? [{ act: 'invite' as const, text: inviteLine }] : []),
   ];
   return (
     <div className="card" data-testid="request">
@@ -121,7 +148,7 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
         <>
           <p className="muted">{t('join.requests.open', locale)} {typeof renewed === 'object' ? null : t('join.until', locale, { time: row.time })}</p>
           <p className="muted">{t('join.renew.what', locale)}</p>
-          {typeof renewed === 'object' && renewed.url ? <NewLink url={renewed.url} expiresAt={renewed.expiresAt} locale={locale} gone={() => setRenewed(undefined)} /> : null}
+          {typeof renewed === 'object' && renewed.url ? <NewLink url={renewed.url} expiresAt={renewed.expiresAt} ready={t('join.renewed', locale)} locale={locale} gone={() => setRenewed(undefined)} /> : null}
         </>
       )}
       {refusing ? (
@@ -150,12 +177,13 @@ function Request({ row, locale, perDiem, busy, run }: { row: Row; locale: Locale
         </div>
       )}
       {lines.map(({ act, text }) => <p key={act} role="alert" className="error" data-testid="request-line">{text}</p>)}
+      {approval?.approval === 'account_exists' ? <button type="button" disabled={busy} onClick={() => void invite()} data-testid="request-invite">{t('join.invite', locale)}</button> : null}
     </div>
   );
 }
 
 /** The link once, to copy, in the words of the add form. */
-function NewLink({ url, expiresAt, locale, gone }: { url: string; expiresAt: string; locale: Locale; gone: () => void }) {
+function NewLink({ url, expiresAt, ready, locale, gone }: { url: string; expiresAt: string; ready: string; locale: Locale; gone: () => void }) {
   const field = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState<boolean | undefined>();
   useEffect(() => {
@@ -175,7 +203,7 @@ function NewLink({ url, expiresAt, locale, gone }: { url: string; expiresAt: str
   };
   return (
     <>
-      <p role="status">{t('join.renewed', locale)}</p>
+      <p role="status">{ready}</p>
       <label style={{ display: 'block' }}>
         {t('join.link', locale)}
         <br />

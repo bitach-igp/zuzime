@@ -1,18 +1,22 @@
-// Staff add one beneficiary and get a link, list the requests, renew a link and refuse (T-2075, REQ-INS-031).
+// Staff add one beneficiary and get a link, list the requests, renew a link and refuse (T-2075, REQ-INS-031); they invite a person who has
+// an account already to take the place with it (T-2301). That one takes a step-up. Whether the phone has an account is not looked up here.
 // - The gate comes first (`joinOn`), then the caller's `org.staff` row: another institution is 404, a role other than finance or admin 403.
 // - The link's token is made here and leaves in the one answer that makes it. The API sends no message, and nothing here logs.
 // - A change, its limits and its audit entry are one transaction, so a refusal leaves none of it, its own hit on the hourly count included.
 // - Locks: creations of one institution take turns at `join-requests:{institution}`, so the count of live requests holds; a renewal and a
-//   refusal lock the request row, a refusal then its member row. Then the staff member's hourly count, and the audit chain last.
+//   refusal lock the request row, a refusal then its member row. An invite locks the request row, the staff row (shared), the place's
+//   invites and its member row. Then the staff member's hourly count, and the audit chain last.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape } from '@zuz/domain';
 import { inTx } from '../../admin/institutions.ts';
 import { BAD_CHARS } from '../../admin/qualification.ts';
+import { requireStepUp } from '../../auth/step-up.ts';
 import { iso } from '../../dates.ts';
 import type { SqlClient } from '../../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../../http.ts';
+import { inviteEndOf, linkInvite } from '../invites.ts';
 import { isWellFormed } from '../staff-idp-link.ts';
-import { institutionStaff } from '../staff-role.ts';
+import { institutionStaff, type StaffOf } from '../staff-role.ts';
 import { joinOff, joinOn, type JoinDeps } from './deps.ts';
 import { JoinRequestStore, type JoinRequest, type JoinStatus } from './store.ts';
 
@@ -21,7 +25,7 @@ export const MAX_LIVE = 50;
 export const PAGE = 50;
 const NAME_MAX = 80;
 const HOUR_CONTEXT = 'org.join_request.staff_links';
-const STATUSES: readonly JoinStatus[] = ['open', 'submitted', 'approved', 'refused', 'expired'];
+const STATUSES: readonly JoinStatus[] = ['open', 'submitted', 'approved', 'refused', 'expired', 'invited'];
 const REASONS: readonly unknown[] = ['not_known', 'wrong_details', 'duplicate'];
 
 interface Actor {
@@ -43,6 +47,13 @@ interface ListRow {
 const notFound = (): DomainError => new DomainError('NOT_FOUND', 'Join request not found');
 const newToken = (): string => randomBytes(32).toString('base64url');
 const linkBody = (r: JoinRequest, url?: string) => ({ id: r.id, memberId: r.memberId, status: r.status, ...(url ? { url } : {}), expiresAt: iso(r.linkExpiresAt) });
+
+/** The caller's role at this institution. */
+function actorRole(staff: Awaited<ReturnType<StaffOf>>, institutionId: string | undefined): Actor['role'] {
+  if (!staff || staff.institutionId !== institutionId) throw new DomainError('NOT_FOUND', 'Institution not found');
+  if (staff.role === 'staff') throw new DomainError('FORBIDDEN', 'Needs one of: org_finance, org_admin');
+  return `org_${staff.role}`;
+}
 
 /** The one field of a body that may have no other. */
 function onlyField(body: unknown, field: string): unknown {
@@ -85,9 +96,8 @@ export function staffJoinHandlers(d: JoinDeps): Record<string, Handler> {
     requirePrincipal(req);
     if (!(await joinOn(d))) throw joinOff();
     const { principal, staff } = await institutionStaff(req, d.staffOf);
-    if (!staff || staff.institutionId !== req.params['id']) throw new DomainError('NOT_FOUND', 'Institution not found');
-    if (staff.role === 'staff') throw new DomainError('FORBIDDEN', 'Needs one of: org_finance, org_admin');
-    return { institutionId: staff.institutionId, partyId: principal.partyId, role: `org_${staff.role}` };
+    const institutionId = req.params['id'] ?? '';
+    return { institutionId, partyId: principal.partyId, role: actorRole(staff, institutionId) };
   };
 
   /** The request of the path, locked. */
@@ -100,7 +110,7 @@ export function staffJoinHandlers(d: JoinDeps): Record<string, Handler> {
 
   const countLink = (tx: SqlClient, a: Actor, now: Date): Promise<void> => d.hourRate.checkKey(a.partyId, HOUR_CONTEXT, now, 'Too many links made in the last hour; try again later', tx);
 
-  const audit = (tx: SqlClient, a: Actor, what: 'create' | 'renew' | 'refuse', reason: string, r: JoinRequest, now: Date, more: Record<string, string> = {}) =>
+  const audit = (tx: SqlClient, a: Actor, what: 'create' | 'renew' | 'refuse' | 'invite', reason: string, r: JoinRequest, now: Date, more: Record<string, string> = {}) =>
     d.audit.record({ actorId: a.partyId, actorRole: a.role, action: `institution.join.${what}`, subject: `institution:${a.institutionId}`, reason, payload: { requestId: r.id, memberId: r.memberId, ...more } }, now, inTx(tx));
 
   /**
@@ -164,17 +174,45 @@ export function staffJoinHandlers(d: JoinDeps): Record<string, Handler> {
       );
     }),
 
+    inviteFromJoinRequest: route(async (req) => {
+      const a = await actor(req);
+      const keyHash = createHash('sha256').update(requireIdempotencyKey(req)).digest('hex');
+      await requireStepUp(d.stepUp, req);
+      return ok(
+        await d.db.transaction(async (tx) => {
+          const r = await locked(tx, a, req);
+          const role = actorRole(await d.staffOf(a.partyId, tx), a.institutionId);
+          const key = `join-invite:${r.id}:${keyHash}`;
+          const answer = (expiresAt: Date, url?: string) => linkBody({ ...r, status: 'invited', linkExpiresAt: expiresAt }, url);
+          const earlier = await inviteEndOf(tx, key);
+          if (earlier) return answer(earlier);
+          // An `invited` request has ended and stays as it is: only its place gets a new link.
+          if (r.status !== 'invited' && !(await store().invite(tx, a.institutionId, r.id, a.partyId, req.now))) {
+            throw new DomainError('IDEMPOTENCY_CONFLICT', r.status === 'submitted' ? 'This join request is past its days for a decision' : `This join request is ${r.status}`);
+          }
+          const { url, expiresAt } = await linkInvite(tx, d.webLinks, { memberId: r.memberId, key }, req.now);
+          await countLink(tx, a, req.now);
+          await audit(tx, { ...a, role }, 'invite', r.status === 'invited' ? 'join_invite_renewed' : 'join_request_invited', r, req.now);
+          return answer(expiresAt, url);
+        }),
+      );
+    }),
+
     listJoinRequests: route(async (req) => {
       const { institutionId } = await actor(req);
       const status = req.query['status'];
       if (status !== undefined && !(STATUSES as readonly string[]).includes(status)) throw new DomainError('VALIDATION_FAILED', `status must be one of ${STATUSES.join(', ')}`);
+      const place = req.query['place'];
+      if (place !== undefined && place !== 'free') throw new DomainError('VALIDATION_FAILED', 'place must be free');
       const after = decodeCursor(req.query['cursor']);
       const found = await d.db.query<ListRow>(
-        `select r.id, r.member_id, m.member_name, r.status, r.created_at, r.link_expires_at, r.submitted_at, r.decided_at
+        `select r.id, r.member_id, m.member_name, r.status, r.created_at, r.submitted_at, r.decided_at,
+                case when r.status = 'invited' then (select max(i.expires_at) from org.invite i where i.member_id = r.member_id) else r.link_expires_at end as link_expires_at
            from org.join_request r join org.member m on m.id = r.member_id
           where r.institution_id = $1 and ($2::text is null or r.status = $2) and ($3::timestamptz is null or (r.created_at, r.id) < ($3::timestamptz, $4::uuid))
+            and (not $6::boolean or (m.status = 'invited' and m.member_party_id is null))
           order by r.created_at desc, r.id desc limit $5`,
-        [institutionId, status ?? null, after?.[0] ?? null, after?.[1] ?? null, PAGE + 1],
+        [institutionId, status ?? null, after?.[0] ?? null, after?.[1] ?? null, PAGE + 1, place === 'free'],
       );
       const rows = found.rows.slice(0, PAGE);
       const items = [];

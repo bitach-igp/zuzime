@@ -1,6 +1,7 @@
 'use server';
 // The server action of the add-a-beneficiary page (T-2081): one createJoinRequest as the signed-in finance or admin staff member, with the
 // browser's key. The link goes to the page that asked and nowhere else. T-2082: approve, refuse and a new link for one request, the same way.
+// T-2301: an invite for a person who has an account.
 import { ApiError } from '@zuz/sdk';
 import type { Result } from '../../../src/api.ts';
 import { canSend } from '../../../src/funder-link.ts';
@@ -52,6 +53,13 @@ export async function refuseJoin(requestId: string, reason: Reason, idempotencyK
 export async function renewLink(requestId: string, idempotencyKey: string): Promise<Result<Added>> {
   return decided<Added>(async (api, id) => {
     const made = await api.renewJoinLink(id, requestId, idempotencyKey);
+    return { ...(made.url ? { url: made.url } : {}), expiresAt: made.expiresAt };
+  });
+}
+
+export async function inviteJoin(requestId: string, idempotencyKey: string): Promise<Result<Added>> {
+  return decided<Added>(async (api, id) => {
+    const made = await api.inviteFromJoinRequest(id, requestId, idempotencyKey);
     return { ...(made.url ? { url: made.url } : {}), expiresAt: made.expiresAt };
   });
 }

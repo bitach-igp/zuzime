@@ -1,4 +1,4 @@
-// The nine operations of the join page (T-2073, REQ-INS-031), one builder per file, so that each later card replaces the body of its own.
+// The ten operations of the join page (T-2073, REQ-INS-031), one builder per file, so that each later card replaces the body of its own.
 import type { Handler } from '../../http.ts';
 import { approveJoinHandlers } from './approve.ts';
 import type { JoinDeps } from './deps.ts';
