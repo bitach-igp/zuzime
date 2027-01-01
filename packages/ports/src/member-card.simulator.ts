@@ -4,8 +4,8 @@
 // key, so the key table holds only keyed hashes and the answer's status; no card number, expiry, CVC or last four digits exists here at
 // all. Failure fixtures are controls (the vendor's side, for tests), each one-shot per card and fired only by an action that WOULD change
 // the status (a no-op and a refusal never reach "the vendor"): `outage` (PROVIDER_UNAVAILABLE, nothing changed) and `loseAnswer` (the
-// change is applied, the call still fails PROVIDER_UNAVAILABLE). Other controls: addCard, setStatus (the vendor's side, no key, not counted),
-// applied. Nothing here logs.
+// change is applied, the call still fails PROVIDER_UNAVAILABLE). Other controls: addCard, adoptCard, setStatus (the vendor's side, no key,
+// not counted), applied. Nothing here logs.
 // Authorizations (T-1445): kept per card, listed by `authorizations` (window `[from, to)`, oldest first, ties in the order made). Hooks, the
 // vendor's side: `authorize(cardRef, amount, { mcc, status, recurring, at })` (`at` defaults to the clock; $0 is allowed; `declined` is
 // refused at once), `increase` (the held amount grows), `cancel` and `complete` (only from `authorized`). A misuse is VALIDATION_FAILED.
@@ -165,6 +165,11 @@ export class MemberCardSimulator implements MemberCardPort, MemberCardDetailsPor
     const ref = `k:${chapter}:${this.ids.next()}`;
     this.cards.set(ref, { owner: `o:${chapter}:${this.contactIds.next()}`, status, applied: 0 });
     return ref;
+  }
+
+  /** A card another simulator of the same bank made (T-2336), under its ref and the contact that holds it, `active`. */
+  adoptCard(cardRef: string, ownerRef: string): void {
+    this.cards.set(cardRef, { owner: ownerRef, status: 'active', applied: 0 });
   }
 
   /** The vendor changes the card with no key and no port call. */

@@ -6,7 +6,7 @@
 // Development only: anything but APP_ENV=development exits 1 with one boot_failed line, like main.ts. Keys
 // left unset are generated at start, held only in memory and never printed. Every flag in
 // config/flags.json is on in this process (in memory; the flag table is untouched), because the demo exists
-// to show the gated flows. Never built into an image.
+// to show the gated flows. The per-diem bank is simulated too (T-2336). Never built into an image.
 import type http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
@@ -170,9 +170,11 @@ export async function startDev(env: Record<string, string | undefined>, opts: De
         return { status: 200, headers: { get: (h: string) => (h.toLowerCase() === 'content-length' ? String(Buffer.byteLength(body)) : null) }, text: async () => body };
       },
     };
+    // A simulated per-diem bank (T-2336). The API states its deployment and its bank binding with it, or no account is opened (T-2290).
+    simulators.bindPerDiemBank();
     // The card authorisation reads the system accounts a converted purchase posts to and never creates one (T-0413).
     await provisionAuthorisationSystemAccounts(db);
-    const app = createApp({ db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, staffAuth: staffAuthPort, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` }, ...(config.SEND_WIZARD_ORGANIZATIONS ? { sendWizardOrganizations: config.SEND_WIZARD_ORGANIZATIONS } : {}) });
+    const app = createApp({ appEnv: config.APP_ENV, perDiem: { crowdedBinding: config.CROWDED_BINDING }, db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, identity: new PostgresIdentityRepository(db, pii), pii, staffJwks: config.STAFF_JWKS, staffAuth: staffAuthPort, clock: now, flags, cimd, oauth: { consentUrl: `${demo.DEMO_WEB_ORIGINS[0]}/connect` }, ...(config.SEND_WIZARD_ORGANIZATIONS ? { sendWizardOrganizations: config.SEND_WIZARD_ORGANIZATIONS } : {}) });
     const jobs: Job[] = buildJobs({ app, db, registry, market: config.MARKET, clock: now, runs: pgRunLog(db), catalogue: loadCatalogueConfig() });
     const scheduler = new Scheduler(jobs, noLock, (event, fields) => log(event, fields));
 

@@ -16,9 +16,12 @@ import {
   FxSimulator,
   IlPayInitSimulator,
   InsuranceSimulator,
+  InstitutionBankingError,
   InstitutionBankingSimulator,
   KybSimulator,
   KycSimulator,
+  MemberAccountSimulator,
+  MemberCardSimulator,
   NotifySimulator,
   OrgIdPSimulator,
   PassSimulator,
@@ -128,6 +131,32 @@ export class SimulatorHost {
     }
   }
 
+  /**
+   * The per-diem bank of the local demo (T-2336): `member-account` and `member-card` in both markets, under the provider name of the
+   * simulated `institution-banking`. An institution's home is its account there, so the two read one balance, and the card of an open is
+   * the card simulator's too. Only `apps/demo` and tests call this: a host as built binds neither.
+   */
+  bindPerDiemBank(): void {
+    const bank = this.simulators['institution-banking'];
+    const cards = new MemberCardSimulator({ clock: this.clock });
+    const accounts = new MemberAccountSimulator(this.clock, {
+      postHome: (entityRef, kind, minor, memo) => {
+        try {
+          bank.post(entityRef, kind, money(minor, 'USD'), memo);
+          return true;
+        } catch (e) {
+          if (e instanceof InstitutionBankingError && e.code === 'VALIDATION_FAILED') return false;
+          throw e;
+        }
+      },
+      cardMade: (cardRef, ownerRef) => cards.adoptCard(cardRef, ownerRef),
+    });
+    for (const [capability, simulator] of [['member-account', accounts], ['member-card', cards]] as const) {
+      this.registry.register(capability, SIM_PROVIDER, () => simulator);
+      for (const market of ['US', 'IL'] as Market[]) this.registry.bind({ capability, market, provider: SIM_PROVIDER, mode: 'sim' });
+    }
+  }
+
   /** Every port of the catalogue, with whether this host runs a simulator for it. */
   ports(): (PortDescriptor & { running: boolean })[] {
     return PORTS.map((p) => ({ ...p, running: p.capability in this.simulators }));
@@ -160,6 +189,16 @@ export class SimulatorHost {
         decide: { describe: "The provider decides an entity's application (by its ent_ fixture: approved | rejected | needs_info)", args: ['entityRef'], run: (ref) => s['institution-banking'].decide(ref) },
         pay: { describe: 'A funder pays a payment page (pay_ fixture by funder name); answers the signed webhook batch', args: ['intentRef'], run: (ref) => s['institution-banking'].pay(ref) },
         settleAch: { describe: 'A pending ACH moves on: sent, then settled or returned (ach_ fixture by counterparty)', args: ['paymentRef'], run: (ref) => s['institution-banking'].settleAch(ref) },
+        fundHome: {
+          describe: "Money arrives on an approved entity's US account, the home of its per-diem accounts (minor units of USD)",
+          args: ['entityRef', 'minor'],
+          run: async (ref, minor) => {
+            await s['institution-banking'].account(ref!);
+            s['institution-banking'].post(ref!, 'credit', money(BigInt(minor!), 'USD'), 'Funding');
+            return (await s['institution-banking'].account(ref!)).balance;
+          },
+        },
+        homeBalance: { describe: "What an approved entity's US account holds", args: ['entityRef'], run: async (ref) => (await s['institution-banking'].account(ref)).balance },
         webhook: { describe: 'A signed webhook batch (fixture: wh_bad_sig | wh_dup)', args: ['type', 'objectRef', 'fixture'], run: (type, objectRef, fixture) => s['institution-banking'].webhook([{ type: type || 'application.updated', ...(objectRef ? { objectRef } : {}) }], (fixture || undefined) as 'wh_bad_sig' | 'wh_dup' | undefined) },
       },
       funding: {

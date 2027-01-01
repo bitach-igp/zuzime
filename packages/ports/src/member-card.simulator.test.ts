@@ -164,3 +164,17 @@ describe('MemberCardSimulator refs, guard, mapping and controls (T-1165, TST-CRD
     expect(cardTransition('frozen', 'stolen')).toBe('stolen');
   });
 });
+
+describe('MemberCardSimulator, a card another simulator of the same bank made (T-2336, TST-WAL-002)', () => {
+  it('is read, frozen and unfrozen, and gives its details to its own owner alone', async () => {
+    const s = new MemberCardSimulator();
+    const [card, owner] = ['k:ch-1:cd_000001', 'o:ch-1:ct_000001'];
+    s.adoptCard(card, owner);
+    expect(await s.cardStatus(card)).toEqual({ status: 'active' });
+    expect(await s.freezeCard(card, 'adopt-freeze-0001')).toEqual({ status: 'frozen' });
+    expect(await s.unfreezeCard(card, 'adopt-unfreeze-0001')).toEqual({ status: 'active' });
+    expect(s.ownerOf(card)).toBe(owner);
+    await expect(s.detailsToken(card, owner)).resolves.toHaveProperty('token');
+    await expect(s.detailsToken(card, 'o:ch-1:ct_000002')).rejects.toMatchObject({ code: 'UNKNOWN_CARD' });
+  });
+});

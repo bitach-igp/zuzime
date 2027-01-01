@@ -36,6 +36,52 @@ On Windows PowerShell, set the two variables first (`$env:APP_ENV="development"`
 - Every flag in `config/flags.json` is on, in memory only. The flag table is untouched, so the console's
   flag page still shows the database's state.
 - The jobs run on their own cycles against the shared clock; advancing the clock does not run them early.
+- The per-diem bank is simulated: `member-account` and `member-card` are bound to simulators (T-2336).
+
+## The per-diem bank (T-2336)
+
+An institution whose own US entity the simulated bank approved has a per-diem home: the account its US account
+page shows. Its finance staff or admin can open an account, with a card, for a beneficiary. The seed sets up no
+such institution.
+
+### Open an account
+
+1. Take an institution whose KYB is approved. To pay by allowance it must be market US: a schedule is in the
+   institution's currency, and a per-diem account is in US dollars. The local institution console signs in Rivka
+   and Shimon only, and a person is staff of one institution: for a new one, remove both from the yeshiva in the
+   admin console, then grant one the admin role and the other finance. A second Zuz admin approves each of the two
+   grants, and each person signs in again to carry the new role.
+2. Its admin names the institution's own entity:
+   `POST /v1/institutions/{id}/us-banking` with
+   `{"holder":"institution","usEntity":{"legalName":"ent_ok Friends","ein":"12-3456789"}}`, an `idempotency-key`
+   and a step-up. Send `x-forwarded-for: 198.51.100.4` with it. The bank's form wants the requester's public
+   address, which a browser on this machine has none of, so the console's US account page cannot send this one.
+   In a signed-in local console, the `zuz_console_access` cookie is the bearer token and `zuz_console_stepup`,
+   set when you use your passkey for an action, is the `x-step-up` value.
+3. On the panel, run `institution-banking` → `decide` with the `ent_…` ref that ends the answer's `formUrl`.
+   Then open the US account page, which reads the approval.
+4. The beneficiary is on the roster (verified or active), 18 or older, with funding details saved: first and last
+   name, email and date of birth (`PATCH /v1/me/funding-details`).
+5. In the console, open Roster, then the member, then **Open a per-diem account**.
+
+### Fund it
+
+- On the panel, `institution-banking` → `fundHome` puts money into the home account (`entityRef`, and `minor` in
+  US cents), and `homeBalance` reads it. The US account page shows the same balance.
+- Finance runs an allowance from the Allowances page. Each payment leaves the home account once and reaches the
+  beneficiary's account once.
+
+### What else changes
+
+- The console's roster shows finance and admins each beneficiary's per-diem card in place of the wallet card.
+- Once an Israeli institution's own US entity is approved, its allowance runs are on the per-diem rail, where a
+  shekel schedule is refused. Without one, its runs stay on the ledger.
+- The join page (`phase1.joinPage`) answers, as the stack now states that it is a development deployment.
+
+### After a restart
+
+The accounts, cards and home balances are in the process's memory. After a restart the database still names
+them, so reset the database too (`docker compose -f apps/demo/compose.yaml down -v`) and set it up again.
 
 ## Seed the personas
 
