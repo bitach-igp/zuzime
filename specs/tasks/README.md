@@ -1619,7 +1619,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2323](T-2323.md) | SETUP | RUN-19 says what each step needs to know, and keeps the nightly reconciliation on when the flags go back (after T-2316) | REQ-INS-022, REQ-INS-026, REQ-INS-029 | phase 1 · P0 · CODED 2026-12-31; reviewed after merge 2026-12-31: APPROVE. |
 | [T-2325](T-2325.md) | ADM | A07 lists every feature flag with a link to its page (after T-0902, T-0913) | REQ-ADM-002 | phase 1 · CODED 2026-12-31; the review is owed. |
 | [T-2330](T-2330.md) | AUTH | A text message and an email tell a person that their first sign-in is done (after T-2302; reviewer-money) | REQ-AUTH-003, REQ-NOT-001 | phase 1 · P1 · SLICED 2026-12-31 |
-| [T-2334](T-2334.md) | ADM | An admin finds the person to give an institution role to by phone or roster name (after T-1801; reviewer-money) | REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2334](T-2334.md) | ADM | An admin finds the person to give an institution role to by phone or roster name (after T-1801; reviewer-money) | REQ-ADM-004 | phase 1 · P1 · BUILT 2027-01-01 (#1784) |
 | [T-2335](T-2335.md) | ADM | Customer search finds a person by the name they gave in the app (after T-2334; reviewer-money) | REQ-ADM-004 | phase 1 · P2 · SLICED 2026-12-31 |
 | [T-2336](T-2336.md) | SETUP | The local demo has a simulated per-diem bank (after T-2279, T-2319; reviewer-money) | REQ-WAL-002, REQ-INS-022 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2337](T-2337.md) | SETUP | The demo seed makes a US non-profit ready to fund a beneficiary (after T-2336) | REQ-INS-022, REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-31 |
