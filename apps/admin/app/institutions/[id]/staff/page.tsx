@@ -1,5 +1,6 @@
 // An institution's staff (T-1801, REQ-ADM-004): who works for it, and the finance and admin roles waiting for a second admin. Admins
 // add, remove, approve and end a sign-in link (T-1817); other staff read. Phones are shown as the API masks them. Reasons are staff text, shown as text.
+// An admin finds the person to add by phone or roster name, or pastes the party id (T-2334, `FindPerson.tsx`).
 import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
@@ -8,6 +9,7 @@ import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, 
 import { currentActor } from '../../../../src/ui/actor.ts';
 import { ActionNotices, ReadFailed, tryRead } from '../../../../src/ui/read-failed.tsx';
 import { ownApprovalHere, OWN_APPROVAL_WORDS } from '../../../../src/ui/own-approval.ts';
+import { FindPerson } from './FindPerson.tsx';
 
 export default async function InstitutionStaffPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
@@ -158,12 +160,16 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
           ) : null}
           <input type="hidden" name="action" value="add" />
           <input type="hidden" name="key" value={randomUUID()} />
-          <div className="grid">
-            <label>
-              Party id
-              <br />
-              <input name="partyId" maxLength={36} required autoComplete="off" spellCheck={false} />
-            </label>
+          <FindPerson
+            path={`${base}/staff/find`}
+            after={
+              onlyAdmin || refusedLast ? (
+                <label>
+                  <input type="checkbox" name="leavesNoAdmin" value="yes" /> {LEAVE_NO_ADMIN_ROLE_WORDS}
+                </label>
+              ) : null
+            }
+          >
             <label>
               Role
               <br />
@@ -180,15 +186,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
               <br />
               <input name="reason" dir="auto" maxLength={500} required />
             </label>
-          </div>
-          {onlyAdmin || refusedLast ? (
-            <label>
-              <input type="checkbox" name="leavesNoAdmin" value="yes" /> {LEAVE_NO_ADMIN_ROLE_WORDS}
-            </label>
-          ) : null}
-          <button type="submit" className="primary">
-            Add staff
-          </button>
+          </FindPerson>
         </form>
       ) : (
         <p className="muted">Only admins add, remove and approve institution staff.</p>

@@ -153,6 +153,16 @@ describe('the staff page and its actions (T-1801)', () => {
     expect(html).not.toContain('aria-label="Remove');
   });
 
+  it('adds by a pasted party id with the fields the add form has, and asks for the person by phone, name or id (TST-ADM-004)', async () => {
+    const form = /<form[^>]*aria-label="Add staff"[\s\S]*?<\/form>/.exec(await page())![0];
+    // The search field has no name, so the form sends what it always sent.
+    expect([...form.matchAll(/ name="(\w+)"/g)].map((m) => m[1])).toEqual(['action', 'key', 'partyId', 'role', 'reason']);
+    expect(to(await send({ action: 'add', key: 'attempt-key-0009', partyId: `  ${NOA.toUpperCase()} `, role: 'staff', reason: 'Runs the office' }))).toBe(`${back}?done=added`);
+    expect((await read()).staff[0]).toMatchObject({ partyId: NOA, role: 'staff', active: true });
+    expect(staffProblemWords('party')).toContain('by phone or name');
+    expect(staffProblemWords('party')).toContain('party id');
+  });
+
   it('opens a grant for finance that the asker cannot approve and another admin can; the institution page counts it', async () => {
     expect(await overview()).not.toContain('waiting for a second admin');
     expect(to(await send(add))).toBe(`${back}?done=grant_opened`);

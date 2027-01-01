@@ -68,7 +68,7 @@ export function parseRemoveStaff(f: { partyId?: string | undefined; reason?: str
 }
 
 const PROBLEM_WORDS: Record<StaffProblem, string> = {
-  party: 'Enter the member’s party id, as Customer 360 shows it.',
+  party: 'Find the person by phone or name, or enter their party id as Customer 360 shows it.',
   role: 'Choose the role: staff, finance or admin.',
   reason: 'Say why, up to 500 characters: the audit log keeps it.',
   key: 'The form was incomplete. Open it again.',

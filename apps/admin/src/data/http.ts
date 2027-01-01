@@ -94,7 +94,7 @@ const flipWrite = async <T>(key: string, write: () => Promise<T>): Promise<T> =>
 };
 
 /** The API already masks the phone; the console keeps the masked form and has no email to show. */
-export const customerSummary = (c: Schemas['AdminCustomerSummary']): CustomerSummary => ({ partyId: c.partyId, displayName: c.displayName, phone: c.phoneMasked, locale: c.locale, mode: c.mode, createdAt: c.createdAt });
+export const customerSummary = (c: Schemas['AdminCustomerSummary']): CustomerSummary => ({ partyId: c.partyId, displayName: c.displayName, phone: c.phoneMasked, status: c.status, locale: c.locale, mode: c.mode, createdAt: c.createdAt });
 
 export const customerRecord = (c: Schemas['AdminCustomer']): CustomerRecord => ({
   ...customerSummary(c),

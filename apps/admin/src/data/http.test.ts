@@ -284,7 +284,7 @@ describe('httpAdminData', () => {
     expect(calls).toHaveLength(0);
     expect(await data.searchCustomers('nobody')).toEqual([]);
     const [noa] = await data.searchCustomers('noa');
-    expect(noa).toEqual({ partyId: NOA, displayName: 'Noa Example', phone: '•••• 4567', locale: 'he', mode: 'member', createdAt: '2026-10-01T09:00:00Z' });
+    expect(noa).toEqual({ partyId: NOA, displayName: 'Noa Example', phone: '•••• 4567', status: 'active', locale: 'he', mode: 'member', createdAt: '2026-10-01T09:00:00Z' });
     expect(calls.at(-1)?.url).toBe('/admin/customers?q=noa');
     const record = (await data.getCustomer(NOA))!;
     expect(record.accounts).toEqual([{ id: 'acc-usd', currency: 'USD', available: money(8_000n, 'USD'), holds: money(2_000n, 'USD') }]);
