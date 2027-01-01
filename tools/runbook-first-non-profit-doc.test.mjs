@@ -162,6 +162,7 @@ test('the triggers name the cards of their step and this runbook, and the flags 
     'institutions.usBanking': ['T-2187', 'T-2294', 'T-2295', 'T-2296', 'T-2298', 'T-2299', 'T-2308', 'contract suite'],
     'wallet.perDiem': ['T-2279', 'T-2280', 'T-2290', 'T-2291', 'T-2292', 'T-2302', 'T-2303', 'T-2310', 'T-2311', 'T-2031', 'T-2040', 'T-2044', 'T-1960', 'T-2041', 'T-2047', 'T-2048', 'T-2049'],
     'phase1.joinPage': ['T-2073 to T-2082', 'T-2092', 'T-2291', 'T-2297', 'T-2300', 'T-2317'],
+    [RECON]: ['Before wallet.enabled turns on for hosted loads on Crowded', 'T-1453 gate 9', 'institution-banking bound to crowded'],
   };
   for (const [key, words] of Object.entries(need)) {
     const f = flags.get(key);
@@ -284,4 +285,20 @@ test('the staging step that creates the institution names the country as the for
   assert.ok(step.includes(`"${label}"`), 'the form\'s label');
   assert.ok(step.includes(choice), 'the form\'s choice');
   assert.doesNotMatch(read(RUN_FILE), /market US\./);
+});
+
+test('in production the step that sees the money names T-2309 as deployed before it (T-2343)', () => {
+  const list = envSteps('Production');
+  const money = list[stepOf(list, 'institutions.perDiemFunding') - 1];
+  assert.match(money.split('Seen: ')[0], /T-2309 is deployed: with it the institution's finance staff reach the details that they send dollars to/);
+});
+
+test('who changes a flag is told for each environment, and the production steps keep two admins (T-2343)', () => {
+  const line = read(RUN_FILE).split('\n').find((l) => l.startsWith('- A flag is changed'));
+  assert.match(line, /In production one admin proposes and a different admin approves/);
+  assert.match(line, /In staging the same admin may do both/);
+  assert.match(line, /passkey/);
+  const api = read('apps/api/src/approvals/own-approval.ts').match(/OWN_APPROVAL_IN[^=]*= new Set\(\[([^\]]*)\]\)/)[1];
+  assert.ok(api.includes("'staging'") && !api.includes("'prod'"), 'the API has another rule');
+  assert.match(envSteps('Production')[0], /two admins/);
 });
