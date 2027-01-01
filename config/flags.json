@@ -214,7 +214,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "The nightly us-banking-recon alone (reads the linked US accounts and opens recon_break cases; moves no money). us-banking-recon also runs when institutions.usBanking is on",
-    "turnOnTrigger": "Before wallet.enabled turns on for hosted loads on Crowded (T-1453 gate 9, owner decision F7); institution-banking bound to crowded, not the simulator"
+    "turnOnTrigger": "Before wallet.enabled turns on for hosted loads on Crowded (T-1453 gate 9, owner decision F7); institution-banking bound to crowded, not the simulator; turned on at its step of docs/runbooks/RUN-19-first-non-profit.md"
   },
   {
     "key": "funding.ach",

@@ -1628,7 +1628,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2340](T-2340.md) | LED | Projection reconciliation and institution markets (after T-2298; reviewer-money) | REQ-LED-004, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-31 |
 | [T-2341](T-2341.md) | INS | The US account screen gives an institution under Zuz's company its own next step (after T-2308) | REQ-INS-022 | phase 1 · P2 · SLICED 2026-12-31 |
 | [T-2342](T-2342.md) | ADM | A flag's page says when it last changed, and who only when it knows (after T-2322, T-2325) | REQ-ADM-002 | phase 1 · P2 · SLICED 2026-12-31 |
-| [T-2343](T-2343.md) | SETUP | RUN-19 and the reconciliation flag name each other, and the money step names its card (after T-2323) | REQ-INS-022, REQ-ADM-002 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2343](T-2343.md) | SETUP | RUN-19 and the reconciliation flag name each other, and the money step names its card (after T-2323) | REQ-INS-022, REQ-ADM-002 | phase 1 · P1 · BUILT 2027-01-01 (#1785) |
 | [T-2344](T-2344.md) | INS | The second approver: dollars from $10,000, and a day's allowance runs counted together (after T-2333; reviewer-money) | REQ-INS-004 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2345](T-2345.md) | CRD | The JIT lock test waits long enough on a slow runner (after T-2126) | REQ-CRD-008 | phase 1 · P1 · CODED 2026-12-31; reviewed: APPROVE. |
 | [T-2346](T-2346.md) | ADM | The console records the bank's identity check of a control person (after T-2311; reviewer-money) | REQ-INS-011 | phase 1 · P0 · CODED 2026-12-31; the review is owed. |

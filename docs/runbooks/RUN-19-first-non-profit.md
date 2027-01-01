@@ -5,7 +5,7 @@ Related: REQ-INS-022, REQ-INS-026, REQ-INS-028, REQ-INS-029, REQ-INS-031, REQ-WA
 
 This page is an order, what is seen when a step worked, and where to stop. Staging goes first, from step 1 to step 13, then production. The next step starts only when the line "Seen" of the step before it is true.
 
-- A flag is changed on its page in the admin console, `/providers`, then the flag. One admin proposes and a different admin approves, each with a passkey.
+- A flag is changed on its page in the admin console, `/providers`, then the flag. In production one admin proposes and a different admin approves. In staging the same admin may do both, as two separate steps. Proposing and approving each take a passkey.
 - These stay off in both environments: `wallet.enabled`, `p2p.enabled`, `wallet.perDiemLoads`, `funding.ach`, `institutions.money` and every shekel flag.
 - What a flag's trigger asks of a person outside this repository is answered in the private Project docs. So are the values of an environment and the results of a run: write none of them here, in a card or in a pull request.
 - An institution's id is the last part of the address of its page in the admin console, after `/institutions/`. A person's party id is on their page under `/customers`, at "Party id"; search there by phone or name.
@@ -70,7 +70,7 @@ Production starts when every step of staging is done, the clean night after its 
    Seen: `/roster/join` opens for the institution's finance and admin staff.
 7. **One person.** T-2319 is deployed. The institution adds one person, approves the request and opens the account. The person signs in with the app from the store and the phone number that the institution approved. With T-2302 and T-2303 the first sign-in also asks for their date of birth; it does not start with creating an account.
    Seen: the per-diem account is open, and the person sees the account and its card.
-8. **Money in the home account.** The institution puts money for the first allowance into its own US account.
+8. **Money in the home account.** T-2309 is deployed: with it the institution's finance staff reach the details that they send dollars to. The institution puts money for the first allowance into its own US account.
    Seen: `/us-banking` in the institution console shows a balance of at least the amount of the allowance.
 9. **Funding.** T-2304, T-2305 and T-2320 are deployed. Turn on `institutions.perDiemFunding`. Start with the smallest amount, as in staging: finance makes a one-time schedule with the smallest amount that the form takes. Before the run, check that Preview shows one beneficiary and that amount. Then press "Run with passkey" once.
    Seen: the run says one beneficiary paid, and the person's account shows the credit once.
