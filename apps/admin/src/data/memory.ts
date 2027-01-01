@@ -18,6 +18,7 @@ const seedCustomers = (): CustomerRecord[] => [
     displayName: 'Noa Example',
     phone: '+972501234567',
     email: 'noa@example.com',
+    status: 'active',
     locale: 'he',
     mode: 'member',
     createdAt: T0,
@@ -47,6 +48,7 @@ const seedCustomers = (): CustomerRecord[] => [
     displayName: 'Dana Example',
     phone: '+12125550123',
     email: 'dana@example.com',
+    status: 'active',
     locale: 'en',
     mode: 'funder',
     createdAt: T0,
@@ -1681,5 +1683,5 @@ function memoryTopUpEnds(log: (actor: AdminActor, action: string, subject: strin
   };
 }
 
-const summary = (c: CustomerRecord) => ({ partyId: c.partyId, displayName: c.displayName, phone: c.phone, email: c.email, locale: c.locale, mode: c.mode, createdAt: c.createdAt });
+const summary = (c: CustomerRecord) => ({ partyId: c.partyId, displayName: c.displayName, phone: c.phone, email: c.email, status: c.status, locale: c.locale, mode: c.mode, createdAt: c.createdAt });
 

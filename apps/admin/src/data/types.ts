@@ -10,6 +10,8 @@ export interface CustomerSummary {
   /** E.164; screens mask it. */
   phone: string;
   email?: string | undefined;
+  /** The account's state; a closed one is given no institution role. */
+  status: 'pending' | 'active' | 'restricted' | 'closed';
   locale: 'en' | 'he';
   mode: 'member' | 'funder' | 'both';
   createdAt: string;
