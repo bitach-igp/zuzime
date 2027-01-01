@@ -36,6 +36,54 @@ On Windows PowerShell, set the two variables first (`$env:APP_ENV="development"`
 - Every flag in `config/flags.json` is on, in memory only. The flag table is untouched, so the console's
   flag page still shows the database's state.
 - The jobs run on their own cycles against the shared clock; advancing the clock does not run them early.
+- The per-diem bank is simulated: `member-account` and `member-card` are bound to simulators (T-2336).
+
+## The per-diem bank (T-2336)
+
+An institution whose own US entity the simulated bank approved has a per-diem home: the account its US account
+page shows. Its finance staff or admin can open an account, with a card, for a beneficiary. On a US stack the seed
+sets one up, ready to use ([The demo non-profit](#the-demo-non-profit-t-2337)). The steps below make one by hand.
+
+### Open an account
+
+1. Take an institution whose KYB is approved. To pay by allowance it must be market US: a schedule is in the
+   institution's currency, and a per-diem account is in US dollars. The local institution console signs in the
+   seeded institution staff only, and a person is staff of one institution: for a new one, remove two of them from
+   theirs in the admin console, then grant one the admin role and the other finance. A second Zuz admin approves each
+   of the two grants, and each person signs in again to carry the new role.
+2. Its admin names the institution's own entity:
+   `POST /v1/institutions/{id}/us-banking` with
+   `{"holder":"institution","usEntity":{"legalName":"ent_ok Friends","ein":"12-3456789"}}`, an `idempotency-key`
+   and a step-up. Send `x-forwarded-for: 198.51.100.4` with it. The bank's form wants the requester's public
+   address, which a browser on this machine has none of, so the console's US account page cannot send this one.
+   In a signed-in local console, the `zuz_console_access` cookie is the bearer token and `zuz_console_stepup`,
+   set when you use your passkey for an action, is the `x-step-up` value.
+3. On the panel, run `institution-banking` → `decide` with the `ent_…` ref that ends the answer's `formUrl`.
+   Then open the US account page, which reads the approval.
+4. The beneficiary is on the roster (verified or active), 18 or older, with funding details saved: first and last
+   name, email and date of birth (`PATCH /v1/me/funding-details`).
+5. In the console, open Roster, then the member, then **Open a per-diem account**.
+
+### Fund it
+
+- On the panel, `institution-banking` → `fundHome` puts money into the home account (`entityRef`, and `minor` in
+  US cents), and `homeBalance` reads it. The US account page shows the same balance.
+- Finance runs an allowance from the Allowances page. Each payment leaves the home account once and reaches the
+  beneficiary's account once.
+
+### What else changes
+
+- The console's roster shows finance and admins each beneficiary's per-diem card in place of the wallet card.
+- Once an Israeli institution's own US entity is approved, its allowance runs are on the per-diem rail, where a
+  shekel schedule is refused. Without one, its runs stay on the ledger.
+- The join page (`phase1.joinPage`) answers, as the stack now states that it is a development deployment.
+
+### After a restart
+
+The accounts, cards and home balances are in the process's memory. After a restart the database still names
+them, so reset the database too (`docker compose -f apps/demo/compose.yaml down -v`) and set it up again. A seed
+run that finds the non-profit's home account gone from the bank says so, and opens and funds nothing there. Reset the
+database too when the table says that the home account is empty or that an invite link is not in the panel outbox.
 
 ## Seed the personas
 
@@ -45,7 +93,8 @@ With the stack running, from the repository root:
 pnpm --filter @zuz/demo seed
 ```
 
-`DEMO_API_URL` and `DEMO_PANEL_URL` point it elsewhere; they default to the ports above. The seed makes
+`DEMO_API_URL` and `DEMO_PANEL_URL` point it elsewhere; they default to the ports above. Give the seed the same
+`MARKET` as the stack (`US` unless set): it makes the non-profit on a US stack only. The seed makes
 the people the money flows in `docs/bank-review/money-flows.md` start from, through the API and the panel
 only, never by writing tables (T-0032):
 
@@ -137,6 +186,44 @@ secret store.
 
 The yeshiva starts with no allowance schedule: a finance persona makes one in the console under
 Allowances → New schedule (T-0627), as REC-14 does on camera.
+
+### The demo non-profit (T-2337)
+
+With the staff key and `MARKET` `US`, the seed also makes "Example Scholars Fund (demo)", market US, ready to fund a
+beneficiary. It has its own people, and nobody is staff of it and of the yeshiva:
+
+| Persona | Name | Phone | Email | Role |
+|---|---|---|---|---|
+| `miriam` | Miriam Example | +1 555 555 0111 | | institution admin; T2, the KYB control person and signatory |
+| `yosef` | Yosef Example | +1 555 555 0112 | | finance |
+| `leah` | Leah Example | +1 555 555 0113 | | finance, the second approver |
+| `david` | David Example | +1 555 555 0114 | `david@example.test` | beneficiary, per-diem account and card open |
+| `chana` | Chana Example | +1 555 555 0115 | `chana@example.test` | beneficiary, no per-diem account yet |
+
+1. Ada onboards it. She proposes `miriam` as admin and `yosef` and `leah` as finance, and Abe approves each grant.
+2. Cleo runs its KYB checks (EIN `12-3456789`) with `miriam` as control person and approves it at low risk.
+3. `yosef` imports the two beneficiaries. Each accepts the invite and saves the details a per-diem open needs, with
+   no wallet KYC, so both are `verified` on the roster.
+4. `miriam` links the US account of the non-profit's own entity, the simulated bank approves it, and the panel puts
+   $1,000.00 of simulated money in it.
+5. `yosef` opens David's per-diem account, with its card.
+
+No allowance is scheduled or run. A second run makes nothing new and prints the same table.
+
+#### Training: fund a beneficiary
+
+With the institution console running ([apps/console/README.md](../../apps/console/README.md)):
+
+1. Sign in as finance: **Yosef Example** under the passkey button.
+2. Open **Roster**, then **Chana Example**, then **Open a per-diem account**.
+3. Under **Allowances**, make a **New schedule**: a name, $25.00 a member, **Once**.
+4. On the schedule, choose **Preview and run**, then **Preview**: two beneficiaries, $50.00 in all.
+5. **Run with passkey**.
+6. See the credit: the run is in the history, the US account page shows $950.00, and each beneficiary's per-diem
+   account has one $25.00 credit. In the member app's web build, sign in as Chana and open the per-diem screen.
+
+To go through it again, leave out step 2 (Chana's account is open) and make a new schedule, as a one-time schedule
+pays on one date only. After the second run the US account page shows $900.00, and each account has two credits.
 
 ### Not seeded
 

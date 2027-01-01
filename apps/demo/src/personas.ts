@@ -17,15 +17,17 @@ export interface Persona {
   phone: string;
   /** The market whose walkthroughs use this persona. The party itself has no market: every member holds both purses. */
   market: Market;
-  /** T2 also issues the virtual card (card.virtual is on in the demo). */
-  kyc: 'T1' | 'T2';
+  /** T2 also issues the virtual card (card.virtual is on in the demo); `none` only signs up. */
+  kyc: 'none' | 'T1' | 'T2';
   /** Card loads (fixture pm_ok, settled at once) that fund the purses, in minor units. */
   loads: readonly { currency: Currency; minor: bigint }[];
   /** The recordings (docs/bank-review/README.md) that start from this persona. */
   recs: readonly string[];
   role: string;
-  /** Institution staff role the seed grants at the demo yeshiva through the admin API (T-0034). */
-  staff?: 'finance';
+  /** Institution staff role the seed grants through the admin API (T-0034), at the yeshiva or, with `nonprofit`, at `NONPROFIT`. */
+  staff?: 'admin' | 'finance';
+  /** One of the US non-profit's people (T-2337): seeded with the staff key on a US stack only. */
+  nonprofit?: true;
 }
 
 export const PERSONAS: readonly Persona[] = [
@@ -39,6 +41,11 @@ export const PERSONAS: readonly Persona[] = [
   { key: 'ben', name: 'Ben Example', phone: '+15555550108', market: 'US', kyc: 'T1', loads: [], recs: ['REC-01'], role: "funder: pays Dana's demo membership (T-0933)" },
   { key: 'rivka', name: 'Rivka Example', phone: '+15555550109', market: 'IL', kyc: 'T2', loads: [], recs: ['REC-13', 'REC-14', 'REC-15'], role: 'yeshiva finance: imports the roster, requests runs and payouts; the yeshiva\'s KYB control person', staff: 'finance' },
   { key: 'shimon', name: 'Shimon Example', phone: '+15555550110', market: 'IL', kyc: 'T1', loads: [], recs: ['REC-13', 'REC-14'], role: 'yeshiva finance: the second approver', staff: 'finance' },
+  { key: 'miriam', name: 'Miriam Example', phone: '+15555550111', market: 'US', kyc: 'T2', loads: [], recs: [], role: "non-profit admin; its KYB control person", staff: 'admin', nonprofit: true },
+  { key: 'yosef', name: 'Yosef Example', phone: '+15555550112', market: 'US', kyc: 'T1', loads: [], recs: [], role: 'non-profit finance', staff: 'finance', nonprofit: true },
+  { key: 'leah', name: 'Leah Example', phone: '+15555550113', market: 'US', kyc: 'T1', loads: [], recs: [], role: 'non-profit finance: the second approver', staff: 'finance', nonprofit: true },
+  { key: 'david', name: 'David Example', phone: '+15555550114', market: 'US', kyc: 'none', loads: [], recs: [], role: 'beneficiary with a per-diem account', nonprofit: true },
+  { key: 'chana', name: 'Chana Example', phone: '+15555550115', market: 'US', kyc: 'none', loads: [], recs: [], role: 'beneficiary with no per-diem account yet', nonprofit: true },
 ];
 
 /**
@@ -73,6 +80,38 @@ export const INSTITUTION = {
       { persona: 'eli', funderEmail: 'funder.eli@example.test', programme: 'Shiur Bet' },
     ],
     mapping: { memberName: 'name', funderEmail: 'funder_email', programme: 'programme' },
+  },
+} as const;
+
+/**
+ * The demo's US non-profit (T-2337): funds its beneficiaries' per-diem accounts from a US account of its own entity at the
+ * simulated bank. The same Zuz staff onboard it as the yeshiva. Names and addresses are fictional.
+ */
+export const NONPROFIT = {
+  key: 'nonprofit',
+  name: 'Example Scholars Fund (demo)',
+  market: 'US' as Market,
+  admins: INSTITUTION.admins,
+  compliance: INSTITUTION.compliance,
+  /** Persona keys above. */
+  admin: 'miriam',
+  finance: ['yosef', 'leah'],
+  kybControl: 'miriam',
+  /** A fictional EIN the KybPort simulator answers clear. */
+  identifier: '12-3456789',
+  /** The entity its US account is opened for; the banking simulator approves a name starting `ent_ok`. */
+  entityName: 'ent_ok Example Scholars Fund (demo)',
+  /** Simulated money in the home account, in US cents: several runs' worth. */
+  homeFunding: 100_000n,
+  /** The beneficiary whose per-diem account the seed opens; the other's is the trainee's to open. */
+  withAccount: 'david',
+  dateOfBirth: '2001-02-03',
+  roster: {
+    students: [
+      { persona: 'david', funderEmail: 'funder.david@example.test', programme: 'Year One' },
+      { persona: 'chana', funderEmail: 'funder.chana@example.test', programme: 'Year One' },
+    ],
+    mapping: INSTITUTION.roster.mapping,
   },
 } as const;
 
@@ -123,9 +162,9 @@ export const DEMO_SEND_ORGANIZATION = { id: 'demo-camp-zuz', name: 'Camp Zuz Fun
 /** Personas the contract cannot make yet. Listed, never created through SQL. */
 export const MISSING: readonly { who: string; recs: readonly string[]; why: string }[] = [];
 
-/** The yeshiva's roster file: one row per student persona, under the persona's own name. */
-export const rosterCsv = (): string =>
-  ['name,funder_email,programme', ...INSTITUTION.roster.students.map((r) => `${PERSONAS.find((p) => p.key === r.persona)!.name},${r.funderEmail},${r.programme}`)].join('\n');
+/** An institution's roster file (the yeshiva's unless named): one row per student persona, under the persona's own name. */
+export const rosterCsv = (students: readonly { persona: string; funderEmail: string; programme: string }[] = INSTITUTION.roster.students): string =>
+  ['name,funder_email,programme', ...students.map((r) => `${PERSONAS.find((p) => p.key === r.persona)!.name},${r.funderEmail},${r.programme}`)].join('\n');
 
 export const deviceIdOf = (p: Persona): string => `demo-${p.key}`;
 

@@ -1,10 +1,12 @@
 // MemberAccountPort simulator (T-1159). Stateful, in memory: homes, per-diem accounts, payments and rows. Fixtures by the owner's email:
 // `ownerfail@example.test` -> owner_rejected (no account), `frozen@example.test` -> a frozen account, `outage@example.test` ->
 // PROVIDER_UNAVAILABLE; they apply on the first create only. Refs mimic Crowded's (T-1161): `h:<chapter>` home, `o:<chapter>:<contact>`,
-// `d:<chapter>:<account>`, `p:<chapter>:<payment>`, `k:<chapter>:<card>` (the digital card named with an account; MemberCardSimulator does not know it). Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
+// `d:<chapter>:<account>`, `p:<chapter>:<payment>`, `k:<chapter>:<card>` (the digital card named with an account; MemberCardSimulator knows it only through `cardMade`, below). Homes exist on first use. Every key is bound to an HMAC-SHA256 of its input under a
 // random per-instance key (as the Crowded key ledger does), so the keys, mobile index and subjects hold only keyed hashes and no name, email, mobile or date of birth is kept. The memo IS kept in the rows (`transactions` returns it); the privacy rule covers errors, logs and keys.
 // Controls (the vendor's side, for tests): fundHome, credit, creditListedLater, adjustUnlisted, setStatus, listCards, losePaymentAnswer, pendingPayment, advance; read-only:
 // homeBalance, homeRows. A move is applied the moment it is accepted (a `pending` one too); the hold is always zero. Nothing here logs.
+// Links (T-2336): a host that also simulates the bank passes `postHome`, so a home's money is the bank's own account and is read there
+// (`homeBalance` and `homeRows` refuse), and `cardMade`, which is told of each new account's card.
 import { createHmac, randomBytes } from 'node:crypto';
 import { money } from '@zuz/domain';
 import type { Money } from '@zuz/domain';
@@ -49,6 +51,14 @@ interface Payment {
 }
 /** What a key answered first: the MAC of its input, and the subject it opened or the payment (or rejection) it made. */
 type Bound = { mac: string; subject: string } | { mac: string; paymentRef: string } | { mac: string; rejection: MoveRejection };
+
+/** What the simulator shares with the rest of one simulated bank (T-2336). With none, it holds its homes' money and nobody else knows its cards. */
+export interface MemberAccountLinks {
+  /** One posting on the account that is the home `h:<chapter>`. A debit above what it holds changes nothing and answers false. */
+  postHome?(chapter: string, kind: 'credit' | 'debit', minor: bigint, memo: string): boolean;
+  /** Told of the card of each new account and the contact that holds it. */
+  cardMade?(cardRef: string, ownerRef: string): void;
+}
 
 const ID = '[A-Za-z0-9_-]{1,64}';
 const HOME = new RegExp(`^h:(${ID})$`);
@@ -96,8 +106,10 @@ export class MemberAccountSimulator implements MemberAccountPort {
   private readonly txIds = new Sequence('tx');
 
   readonly clock: Clock;
-  constructor(clock: Clock = fixedClock()) {
+  private readonly links: MemberAccountLinks;
+  constructor(clock: Clock = fixedClock(), links: MemberAccountLinks = {}) {
     this.clock = clock;
+    this.links = links;
   }
 
   private mac(scope: string, ...parts: string[]): string {
@@ -182,9 +194,10 @@ export class MemberAccountSimulator implements MemberAccountPort {
     if (bound !== undefined && bound.mac !== inputMac) fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
     if (bound !== undefined) return this.answer(bound);
 
-    const h = this.home(home);
-    const rejection: MoveRejection | undefined =
-      account.status === 'closed' ? 'ACCOUNT_CLOSED' : account.status === 'frozen' ? 'ACCOUNT_FROZEN' : (toAccount ? h.balance : account.balance) < amount.minor ? 'INSUFFICIENT_FUNDS' : undefined;
+    let rejection: MoveRejection | undefined =
+      account.status === 'closed' ? 'ACCOUNT_CLOSED' : account.status === 'frozen' ? 'ACCOUNT_FROZEN' : !toAccount && account.balance < amount.minor ? 'INSUFFICIENT_FUNDS' : undefined;
+    // The home side is posted here, as the last thing that can refuse the move.
+    if (!rejection && !this.postHome(home, toAccount ? 'debit' : 'credit', amount.minor, i.memo)) rejection = 'INSUFFICIENT_FUNDS';
     if (rejection) {
       this.keys.set(idempotencyKey, { mac: inputMac, rejection });
       return { status: 'rejected', reason: rejection };
@@ -193,9 +206,8 @@ export class MemberAccountSimulator implements MemberAccountPort {
     const slow = this.slow.delete(idempotencyKey);
     const lost = this.lost.delete(idempotencyKey);
     this.payments.set(paymentRef, { status: slow ? 'pending' : 'sent', settleOnRead: slow });
-    h.balance += toAccount ? -amount.minor : amount.minor;
     account.balance += toAccount ? amount.minor : -amount.minor;
-    this.post(h.rows, toAccount ? 'debit' : 'credit', amount.minor, i.memo, paymentRef);
+    this.post(this.home(home).rows, toAccount ? 'debit' : 'credit', amount.minor, i.memo, paymentRef);
     this.post(account.rows, toAccount ? 'credit' : 'debit', amount.minor, i.memo, paymentRef);
     this.keys.set(idempotencyKey, { mac: inputMac, paymentRef });
     // A lost answer: the money moved, but the caller is told `pending`; a replay or a status read then answers `sent`.
@@ -227,10 +239,10 @@ export class MemberAccountSimulator implements MemberAccountPort {
 
   /** Puts money on the home (a credit row with no paymentRef). */
   fundHome(homeRef: string, amount: Money): void {
-    const h = this.home(this.homeOrFail(homeRef));
+    const chapter = this.homeOrFail(homeRef);
     this.requirePositiveUsd(amount);
-    h.balance += amount.minor;
-    this.post(h.rows, 'credit', amount.minor, 'Funding');
+    this.postHome(chapter, 'credit', amount.minor, 'Funding');
+    this.post(this.home(chapter).rows, 'credit', amount.minor, 'Funding');
   }
 
   /** Puts money on a per-diem account (a credit row with no paymentRef). It does not touch the home. */
@@ -285,15 +297,16 @@ export class MemberAccountSimulator implements MemberAccountPort {
 
   /** The home side of the books, read by a control, never through the port. */
   homeBalance(homeRef: string): Money {
-    return USD(this.home(this.homeOrFail(homeRef)).balance);
+    return USD(this.ownHome(homeRef).balance);
   }
 
   homeRows(homeRef: string): MemberAccountTransaction[] {
-    return this.home(this.homeOrFail(homeRef)).rows.map((r) => ({ ...r, amount: { ...r.amount } }));
+    return this.ownHome(homeRef).rows.map((r) => ({ ...r, amount: { ...r.amount } }));
   }
 
   private newAccount(chapter: string, ownerRef: string, status: MemberAccountStatus): Account {
     const cardRef = `k:${chapter}:${this.cardIds.next()}`;
+    this.links.cardMade?.(cardRef, ownerRef);
     return { ref: `d:${chapter}:${this.accountIds.next()}`, ownerRef, cardRef, listed: [cardRef], chapter, status, balance: 0n, rows: [] };
   }
 
@@ -311,6 +324,20 @@ export class MemberAccountSimulator implements MemberAccountPort {
     let h = this.homes.get(chapter);
     if (!h) this.homes.set(chapter, (h = { balance: 0n, rows: [] }));
     return h;
+  }
+
+  private postHome(chapter: string, kind: 'credit' | 'debit', minor: bigint, memo: string): boolean {
+    if (this.links.postHome) return this.links.postHome(chapter, kind, minor, memo);
+    const h = this.home(chapter);
+    if (kind === 'debit' && h.balance < minor) return false;
+    h.balance += kind === 'credit' ? minor : -minor;
+    return true;
+  }
+
+  /** A home whose money this simulator holds; one the bank holds is read on the bank's account. */
+  private ownHome(homeRef: string): Home {
+    if (this.links.postHome) fail('VALIDATION_FAILED', 'The bank holds this home: read its account there');
+    return this.home(this.homeOrFail(homeRef));
   }
 
   private homeOrFail(homeRef: string): string {
