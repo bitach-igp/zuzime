@@ -1622,7 +1622,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2334](T-2334.md) | ADM | An admin finds the person to give an institution role to by phone or roster name (after T-1801; reviewer-money) | REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2335](T-2335.md) | ADM | Customer search finds a person by the name they gave in the app (after T-2334; reviewer-money) | REQ-ADM-004 | phase 1 · P2 · SLICED 2026-12-31 |
 | [T-2336](T-2336.md) | SETUP | The local demo has a simulated per-diem bank (after T-2279, T-2319; reviewer-money) | REQ-WAL-002, REQ-INS-022 | phase 1 · P1 · BUILT 2027-01-01 (#1782) |
-| [T-2337](T-2337.md) | SETUP | The demo seed makes a US non-profit ready to fund a beneficiary (after T-2336) | REQ-INS-022, REQ-INS-029 | phase 1 · P1 · SLICED 2026-12-31 |
+| [T-2337](T-2337.md) | SETUP | The demo seed makes a US non-profit ready to fund a beneficiary (after T-2336) | REQ-INS-022, REQ-INS-029 | phase 1 · P1 · BUILT 2027-01-01 (#1783) |
 | [T-2338](T-2338.md) | ADM | Compliance can end the link between a KYB person and a Zuz account (after T-2310; reviewer-money) | REQ-INS-011 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2339](T-2339.md) | ADM | The admin KYB page ends a person's account link (after T-2338; reviewer-money) | REQ-INS-011, REQ-ADM-004 | phase 1 · P1 · SLICED 2026-12-31 |
 | [T-2340](T-2340.md) | LED | Projection reconciliation and institution markets (after T-2298; reviewer-money) | REQ-LED-004, REQ-INS-022 | phase 1 · P0 · SLICED 2026-12-31 |
