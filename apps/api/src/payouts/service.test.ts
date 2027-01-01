@@ -695,7 +695,7 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [requester, inst]);
     const master = await app.services.accounts.institutionAccount(inst, 'ILS');
     const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
-    await app.services.ledger.post({ idempotencyKey: `inst-fund-${inst}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: master, currency: 'ILS', amountMinor: -minor }] });
+    await app.services.ledger.post({ idempotencyKey: `inst-fund-${inst}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: master, currency: 'ILS', amountMinor: -minor }], effectiveAt: now }); // dated by the test clock, which the statement months follow
     return inst;
   }
   const ask = (inst: string, key: string, minor: bigint) =>
