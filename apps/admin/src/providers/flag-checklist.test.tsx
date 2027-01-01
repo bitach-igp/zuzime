@@ -3,7 +3,7 @@
 // T-2296: where it holds, each gate is signed off on the page, and both flip buttons open when every gate is.
 import { gateSigned, type GateOutcome } from '@zuz/domain';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { httpAdminData } from '../data/http.ts';
 import type { AdminActor, AdminData, GateSignoff } from '../data/types.ts';
 import { gateWords } from './flag-errors.ts';
@@ -21,6 +21,7 @@ let stepUp: string | undefined;
 let data: AdminData;
 let state: { value: boolean; pending?: { to: boolean; by: string } };
 let signoffs: GateSignoff[];
+let changedAt: string | undefined;
 let byKey: Map<string, { asked: string; row: GateSignoff }>;
 /** Every sign-off the API took or refused, with its headers. */
 let asked: { key: string | null; stepUp: string | null; body: unknown }[];
@@ -40,7 +41,7 @@ const approval = (status: string) => ({ id: 'req-1', kind: 'flag_flip', subject:
 const api = (async (input: string | URL | Request, init?: RequestInit) => {
   const req = new Request(input, init);
   const path = new URL(req.url).pathname;
-  if (path === '/v1/admin/flags') return Response.json({ items: [{ key: KEY, value: state.value, default: false, owner: 'o', gates: 'g', money: true, signoffs, ...(state.pending ? { pendingFlip: approval('awaiting_second_approval') } : {}) }] });
+  if (path === '/v1/admin/flags') return Response.json({ items: [{ key: KEY, value: state.value, default: false, owner: 'o', gates: 'g', money: true, signoffs, ...(changedAt ? { changedAt } : {}), ...(state.pending ? { pendingFlip: approval('awaiting_second_approval') } : {}) }] });
   if (path === `/v1/admin/flags/${KEY}/gates`) asked.push({ key: req.headers.get('idempotency-key'), stepUp: req.headers.get('x-step-up'), body: await req.clone().json() });
   if (!req.headers.get('x-step-up')) return refusal(401, 'STEP_UP_REQUIRED');
   if (path === `/v1/admin/flags/${KEY}/flips`) {
@@ -91,6 +92,7 @@ const label = (gate: string) => gatesFor(KEY).find((g) => g.id === gate)!.label;
 
 beforeEach(() => {
   signoffs = [];
+  changedAt = undefined;
   byKey = new Map();
   asked = [];
   environment = 'staging';
@@ -171,6 +173,60 @@ describe('the flag page', () => {
       expect(html).not.toMatch(/the same or another admin/i);
     }
     vi.unstubAllEnvs();
+  });
+});
+
+describe('when a flag last changed (T-2342)', () => {
+  const AT = '2026-11-01T09:00:00Z';
+  const WHERE = 'The audit log on the Providers and flags page lists recent flag changes and shows who, by staff id (for a flip, the approver).';
+  const line = async (): Promise<string | undefined> => {
+    const html = await page();
+    expect(html).not.toContain('undefined');
+    return /<p class="muted">((?:Last|Never) changed[^<]*)<\/p>/.exec(html)?.[1];
+  };
+
+  it('says the time in Israel, and the person when the data names one', async () => {
+    const api = data;
+    data = { ...api, getFlag: async (key) => ({ ...(await api.getFlag(key))!, lastChangedAt: AT, lastChangedBy: 'staff-2' }) };
+    expect(await line()).toBe('Last changed 2026-11-01 11:00 (Israel) by staff-2');
+  });
+
+  it.each(['admin', 'compliance'])('with no name in the answer, tells %s where the audit log shows who', async (role) => {
+    changedAt = AT;
+    actor = { ...FIRST, roles: [role] };
+    expect(await line()).toBe(`Last changed 2026-11-01 11:00 (Israel). ${WHERE}`);
+  });
+
+  it.each(['support', 'ops', 'finance'])('with no name in the answer, says the time alone to %s', async (role) => {
+    changedAt = AT;
+    actor = { ...FIRST, roles: [role] };
+    expect(await line()).toBe('Last changed 2026-11-01 11:00 (Israel)');
+  });
+
+  it('a flag that never changed says so', async () => {
+    expect(await line()).toBe('Never changed');
+  });
+});
+
+describe('the count of an open proposal, by environment (T-2342)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(['staging', 'preview'])('in %s says it waits for approval, with no count of two', async (e) => {
+    vi.stubEnv('ADMIN_ENVIRONMENT', (environment = e));
+    state.pending = { to: true, by: FIRST.subject };
+    const html = await page();
+    expect(html).toContain('waiting for approval');
+    expect(html).not.toMatch(/approvals \d+\/\d+|second admin/);
+  });
+
+  it('in production counts the approvals out of two', async () => {
+    vi.stubEnv('ADMIN_ENVIRONMENT', (environment = 'production'));
+    state.pending = { to: true, by: FIRST.subject };
+    const html = await page();
+    expect(html).toContain('approvals 1/2');
+    expect(html).not.toContain('waiting for approval');
   });
 });
 

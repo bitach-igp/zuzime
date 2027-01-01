@@ -3,7 +3,8 @@
 // per market (T-0913); flags are club-wide, so both markets' rows show the same flags. A row is live only
 // where a vendor is bound: a flag on over the simulator is that market still on the simulator (T-0916).
 import { PORTS, type Market, type PortDescriptor } from '@zuz/ports';
-import type { FlagState, ProviderBinding } from '../data/types.ts';
+import type { AdminActor, FlagState, ProviderBinding } from '../data/types.ts';
+import { jerusalem } from '../team/audit-view.ts';
 import { evaluateFlip, gatesFor } from './release-gates.ts';
 
 /** What a list says about one flag. */
@@ -30,6 +31,17 @@ export interface ProviderRow {
 }
 
 const MARKETS: readonly Market[] = ['IL', 'US'];
+
+/** The roles that may see the audit log (T-1623). Here this only chooses a sentence: the API decides who reads the log. */
+const AUDIT_ROLES: readonly string[] = ['admin', 'compliance'];
+
+/** When a flag last changed, and who only when the data names one (T-2342): the API's answer gives the time alone. */
+export function lastChangedWords(flag: Pick<FlagState, 'lastChangedAt' | 'lastChangedBy'>, viewer: AdminActor): string {
+  if (!flag.lastChangedAt) return 'Never changed';
+  const at = `Last changed ${jerusalem(flag.lastChangedAt)} (Israel)`;
+  if (flag.lastChangedBy) return `${at} by ${flag.lastChangedBy}`;
+  return viewer.roles.some((r) => AUDIT_ROLES.includes(r)) ? `${at}. The audit log on the Providers and flags page lists recent flag changes and shows who, by staff id (for a flip, the approver).` : at;
+}
 
 const flagRow = (key: string, f: FlagState | undefined): FlagRow => {
   const gates = gatesFor(key);

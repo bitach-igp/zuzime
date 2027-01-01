@@ -1,7 +1,7 @@
 // T-2325 (TST-ADM-002): A07 links every flag of the registry. The ones no port row shows are listed under the table, with the same facts.
 import { PORTS } from '@zuz/ports';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import registry from '../../../../config/flags.json' with { type: 'json' };
 import { memoryAdminData } from '../data/memory.ts';
 import type { AdminActor, AdminData, FlagState } from '../data/types.ts';
@@ -33,7 +33,16 @@ const withFlag = (key: string, over: Partial<FlagState>): void => {
 
 beforeEach(() => {
   data = memoryAdminData();
+  vi.stubEnv('ADMIN_ENVIRONMENT', 'production');
 });
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+/** An open proposal to turn the flag off. */
+const PENDING: FlagState['pendingFlip'] = { requestId: 'r', to: false, requestedBy: 'staff-2', approvals: ['staff-2'], requestedAt: '2026-12-31T09:00:00Z' };
+/** Either mark of an open proposal. */
+const MARK = /waiting for (approval|a second admin)/;
 
 describe('the flags no port names, on A07 (T-2325)', () => {
   it('every flag of the registry has a link, and one in the list is in no port row', async () => {
@@ -49,15 +58,32 @@ describe('the flags no port names, on A07 (T-2325)', () => {
     const off = row(await render(), key);
     expect(off).toContain('>off</span>');
     expect(off).toContain(`gates 0/${total}`);
-    expect(off).not.toContain('awaiting 2nd approval');
+    expect(off).not.toMatch(MARK);
 
-    withFlag(key, { on: true, gatesTicked: [gatesFor(key)[0]!.id, 'no-such-gate'], pendingFlip: { requestId: 'r', to: false, requestedBy: 'staff-2', approvals: ['staff-2'], requestedAt: '2026-12-31T09:00:00Z' } });
+    withFlag(key, { on: true, gatesTicked: [gatesFor(key)[0]!.id, 'no-such-gate'], pendingFlip: PENDING });
     const html = await render();
     expect(row(html, key)).toContain('<span class="tag green">on</span>');
     expect(row(html, key)).toContain(`gates 1/${total}`);
-    expect(row(html, key)).toContain('awaiting 2nd approval');
+    expect(row(html, key)).toContain('<span class="tag amber">waiting for a second admin</span>');
     expect(row(html, 'institutions.money')).toContain('>off</span>');
-    expect(row(html, 'institutions.money')).not.toContain('awaiting 2nd approval');
+    expect(row(html, 'institutions.money')).not.toMatch(MARK);
+  });
+
+  it.each([
+    ['staging', 'waiting for approval'],
+    ['preview', 'waiting for approval'],
+    ['production', 'waiting for a second admin'],
+  ])('in %s marks an open proposal "%s", in a port row and in the list (T-2342)', async (environment, mark) => {
+    vi.stubEnv('ADMIN_ENVIRONMENT', environment);
+    const inPortRow = [...PORT_KEYS][0]!;
+    withFlag('wallet.perDiem', { pendingFlip: PENDING });
+    withFlag(inPortRow, { pendingFlip: PENDING });
+    const html = await render();
+    const tag = `<span class="tag amber">${mark}</span>`;
+    expect(row(html, 'wallet.perDiem')).toContain(tag);
+    const ports = html.split(HEADING)[0]!.split('<div>').filter((d) => links(d).includes(inPortRow));
+    expect(ports.length).toBeGreaterThan(0);
+    for (const line of ports) expect(line).toContain(tag);
   });
 
   it('the list only links: it has no form and no button', async () => {

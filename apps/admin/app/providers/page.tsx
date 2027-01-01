@@ -17,7 +17,7 @@ function FlagLine({ flag: f }: { flag: FlagRow }) {
       <span className="muted">
         gates {f.gatesTicked}/{f.gatesTotal}
       </span>
-      {f.pending ? <span className="tag amber">awaiting 2nd approval</span> : null}
+      {f.pending ? <span className="tag amber">{ownApprovalHere() ? 'waiting for approval' : 'waiting for a second admin'}</span> : null}
     </>
   );
 }
