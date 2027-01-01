@@ -41,16 +41,16 @@ On Windows PowerShell, set the two variables first (`$env:APP_ENV="development"`
 ## The per-diem bank (T-2336)
 
 An institution whose own US entity the simulated bank approved has a per-diem home: the account its US account
-page shows. Its finance staff or admin can open an account, with a card, for a beneficiary. The seed sets up no
-such institution.
+page shows. Its finance staff or admin can open an account, with a card, for a beneficiary. On a US stack the seed
+sets one up, ready to use ([The demo non-profit](#the-demo-non-profit-t-2337)). The steps below make one by hand.
 
 ### Open an account
 
 1. Take an institution whose KYB is approved. To pay by allowance it must be market US: a schedule is in the
-   institution's currency, and a per-diem account is in US dollars. The local institution console signs in Rivka
-   and Shimon only, and a person is staff of one institution: for a new one, remove both from the yeshiva in the
-   admin console, then grant one the admin role and the other finance. A second Zuz admin approves each of the two
-   grants, and each person signs in again to carry the new role.
+   institution's currency, and a per-diem account is in US dollars. The local institution console signs in the
+   seeded institution staff only, and a person is staff of one institution: for a new one, remove two of them from
+   theirs in the admin console, then grant one the admin role and the other finance. A second Zuz admin approves each
+   of the two grants, and each person signs in again to carry the new role.
 2. Its admin names the institution's own entity:
    `POST /v1/institutions/{id}/us-banking` with
    `{"holder":"institution","usEntity":{"legalName":"ent_ok Friends","ein":"12-3456789"}}`, an `idempotency-key`
@@ -81,7 +81,9 @@ such institution.
 ### After a restart
 
 The accounts, cards and home balances are in the process's memory. After a restart the database still names
-them, so reset the database too (`docker compose -f apps/demo/compose.yaml down -v`) and set it up again.
+them, so reset the database too (`docker compose -f apps/demo/compose.yaml down -v`) and set it up again. A seed
+run that finds the non-profit's home account gone from the bank says so, and opens and funds nothing there. Reset the
+database too when the table says that the home account is empty or that an invite link is not in the panel outbox.
 
 ## Seed the personas
 
@@ -91,7 +93,8 @@ With the stack running, from the repository root:
 pnpm --filter @zuz/demo seed
 ```
 
-`DEMO_API_URL` and `DEMO_PANEL_URL` point it elsewhere; they default to the ports above. The seed makes
+`DEMO_API_URL` and `DEMO_PANEL_URL` point it elsewhere; they default to the ports above. Give the seed the same
+`MARKET` as the stack (`US` unless set): it makes the non-profit on a US stack only. The seed makes
 the people the money flows in `docs/bank-review/money-flows.md` start from, through the API and the panel
 only, never by writing tables (T-0032):
 
@@ -183,6 +186,44 @@ secret store.
 
 The yeshiva starts with no allowance schedule: a finance persona makes one in the console under
 Allowances → New schedule (T-0627), as REC-14 does on camera.
+
+### The demo non-profit (T-2337)
+
+With the staff key and `MARKET` `US`, the seed also makes "Example Scholars Fund (demo)", market US, ready to fund a
+beneficiary. It has its own people, and nobody is staff of it and of the yeshiva:
+
+| Persona | Name | Phone | Email | Role |
+|---|---|---|---|---|
+| `miriam` | Miriam Example | +1 555 555 0111 | | institution admin; T2, the KYB control person and signatory |
+| `yosef` | Yosef Example | +1 555 555 0112 | | finance |
+| `leah` | Leah Example | +1 555 555 0113 | | finance, the second approver |
+| `david` | David Example | +1 555 555 0114 | `david@example.test` | beneficiary, per-diem account and card open |
+| `chana` | Chana Example | +1 555 555 0115 | `chana@example.test` | beneficiary, no per-diem account yet |
+
+1. Ada onboards it. She proposes `miriam` as admin and `yosef` and `leah` as finance, and Abe approves each grant.
+2. Cleo runs its KYB checks (EIN `12-3456789`) with `miriam` as control person and approves it at low risk.
+3. `yosef` imports the two beneficiaries. Each accepts the invite and saves the details a per-diem open needs, with
+   no wallet KYC, so both are `verified` on the roster.
+4. `miriam` links the US account of the non-profit's own entity, the simulated bank approves it, and the panel puts
+   $1,000.00 of simulated money in it.
+5. `yosef` opens David's per-diem account, with its card.
+
+No allowance is scheduled or run. A second run makes nothing new and prints the same table.
+
+#### Training: fund a beneficiary
+
+With the institution console running ([apps/console/README.md](../../apps/console/README.md)):
+
+1. Sign in as finance: **Yosef Example** under the passkey button.
+2. Open **Roster**, then **Chana Example**, then **Open a per-diem account**.
+3. Under **Allowances**, make a **New schedule**: a name, $25.00 a member, **Once**.
+4. On the schedule, choose **Preview and run**, then **Preview**: two beneficiaries, $50.00 in all.
+5. **Run with passkey**.
+6. See the credit: the run is in the history, the US account page shows $950.00, and each beneficiary's per-diem
+   account has one $25.00 credit. In the member app's web build, sign in as Chana and open the per-diem screen.
+
+To go through it again, leave out step 2 (Chana's account is open) and make a new schedule, as a one-time schedule
+pays on one date only. After the second run the US account page shows $900.00, and each account has two credits.
 
 ### Not seeded
 
