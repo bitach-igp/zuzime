@@ -1,4 +1,4 @@
-// TST-INS-031 (T-2073): the join page's nine operations exist and answer off, whatever the flag says; the gate the later cards ask
+// TST-INS-031 (T-2073): the join page's ten operations exist and answer off, whatever the flag says; the gate the later cards ask
 // (`joinOn`) is closed in production and where no environment is stated; the composition root hands every builder what it needs.
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -26,10 +26,10 @@ type AppEnv = (typeof APP_ENVS)[number];
 const NOW = new Date('2026-12-28T09:00:00Z');
 const INSTITUTION = uuidv7(NOW);
 const REQUEST = uuidv7(NOW);
-const STAFF = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'approveJoinRequest'];
+const STAFF = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'approveJoinRequest', 'inviteFromJoinRequest'];
 const PUBLIC = ['openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin'];
 /** Built by a later card: where the page is on, each answers for itself and its own tests hold it. */
-const LIVE = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin', 'approveJoinRequest'];
+const LIVE = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'openJoinLink', 'startJoinCode', 'verifyJoinCode', 'submitJoin', 'approveJoinRequest', 'inviteFromJoinRequest'];
 
 let db: TestDatabase;
 let signingKey: SigningKey;

@@ -3700,6 +3700,11 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: status, in: query, required: false, schema: { $ref: "#/components/schemas/JoinRequestStatus" } }
+        - name: place
+          in: query
+          required: false
+          description: "`free` leaves out the requests whose roster place somebody has taken or that was removed (T-2301)"
+          schema: { type: string, enum: [free] }
         - { name: cursor, in: query, required: false, schema: { type: string } }
       responses:
         "200":
@@ -3835,6 +3840,37 @@ paths:
         "403": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/join-requests/{requestId}/invite:
+    post:
+      operationId: inviteFromJoinRequest
+      summary: Get a link with which a person who has an account takes the roster place of a join request
+      description: >-
+        REQ-INS-031, REQ-INS-002 (T-2301), behind phase1.joinPage (404 FEATURE_OFF). Finance staff and admins of this institution; other
+        staff 403, another institution and a request of another institution 404. Requires an Idempotency-Key and a step-up token younger
+        than 5 minutes (REQ-AUTH-006). Ends a `submitted` request as `invited` and clears its personal data; on an `invited` request whose
+        place is still free it replaces the link and leaves the request as it is. The earlier links of the place stop working at once.
+        `url` is a roster invite: the person opens it signed in and accepts it (acceptInvite). The API sends no message, and no account is
+        looked up, read or changed. A replay answers the same request with no `url`. 409 for a request in any other status or past its days
+        for a decision, and for a place that is taken or removed; 429 RATE_LIMITED past the staff member's hourly links.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: requestId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "200":
+          description: The request, with the invite's link the first time
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinLink" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "422": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/statement:
     get:
@@ -9769,7 +9805,7 @@ components:
               at: { type: string, format: date-time }
     JoinRequestStatus:
       type: string
-      enum: [open, submitted, approved, refused, expired]
+      enum: [open, submitted, approved, refused, expired, invited]
     JoinRequest:
       type: object
       description: One join request for staff (T-2073). It has no full phone number, email address or date of birth.
@@ -9781,7 +9817,7 @@ components:
         name: { type: string, description: What staff typed; untrusted text }
         status: { $ref: "#/components/schemas/JoinRequestStatus" }
         createdAt: { type: string, format: date-time }
-        expiresAt: { type: string, format: date-time, description: When the link ends }
+        expiresAt: { type: string, format: date-time, description: "When the link ends; for an `invited` request, when its newest invite does" }
         submittedAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }
         given:
@@ -9802,7 +9838,7 @@ components:
         id: { type: string, format: uuid }
         memberId: { type: string, format: uuid, description: The roster row }
         status: { $ref: "#/components/schemas/JoinRequestStatus" }
-        url: { type: string, format: uri, description: "The link to copy, with its token in the fragment; absent from a replay" }
+        url: { type: string, format: uri, description: "The link to copy; absent from a replay. A join link has its token in the fragment, an invite (T-2301) in the query" }
         expiresAt: { type: string, format: date-time }
     JoinDecision:
       type: object

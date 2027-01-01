@@ -4,6 +4,7 @@
 // - Every move is one conditional update on the caller's transaction and answers whether it won, so of two callers one does. The database
 //   refuses any other move (`join_request_guard`) and an ended row with personal data left in it.
 // - A page operation finds its request by the token's hash, so a replaced link matches nothing. A staff operation names the institution too.
+// - `invited` (T-2301) is an ended status too; the invite itself is `linkInvite`'s, in `../invites.ts`.
 // - Locks: the request row, then its `org.member` row.
 import { createHash } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
@@ -28,7 +29,7 @@ export const JOIN_PII = {
   category: 'org.join_request.category',
 } as const;
 
-export type JoinStatus = 'open' | 'submitted' | 'approved' | 'refused' | 'expired';
+export type JoinStatus = 'open' | 'submitted' | 'approved' | 'refused' | 'expired' | 'invited';
 export interface JoinRequest {
   id: string;
   institutionId: string;
@@ -164,6 +165,11 @@ export class JoinRequestStore {
   /** `submitted` to `approved`, within its 30 days. The member row is the caller's to change. */
   approve(tx: SqlClient, institutionId: string, id: string, decidedBy: string, now: Date): Promise<boolean> {
     return this.won(tx, `update org.join_request set status = 'approved', decided_at = $3, decided_by = $4, ${CLEARED} where id = $1 and institution_id = $2 and status = 'submitted' and submitted_at > $5`, [id, institutionId, now, decidedBy, decisionCutoff(now)]);
+  }
+
+  /** `submitted` to `invited`, within the same 30 days: the person takes the place with the account they have. The member row stays as it is. */
+  invite(tx: SqlClient, institutionId: string, id: string, decidedBy: string, now: Date): Promise<boolean> {
+    return this.won(tx, `update org.join_request set status = 'invited', decided_at = $3, decided_by = $4, ${CLEARED} where id = $1 and institution_id = $2 and status = 'submitted' and submitted_at > $5`, [id, institutionId, now, decidedBy, decisionCutoff(now)]);
   }
 
   /** `open` or `submitted` to `refused`; its member row becomes `removed`, with the fixed name. */

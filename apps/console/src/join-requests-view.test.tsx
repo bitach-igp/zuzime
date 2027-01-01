@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // TST-INS-031 (T-2082): the join requests at the screen: approve and then open, refuse, and a new link. The server actions and the passkey
-// ceremony are controllable stubs.
+// ceremony are controllable stubs. T-2301: let a person who has an account join in the app, and the invited ones with their new link.
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,12 +14,12 @@ vi.mock('next/navigation', () => ({
 vi.mock('./request.ts', () => ({ requestContext: async () => ({ landing: { kind: 'dashboard', institution: { id: 'i1', name: 'Hillel', market: 'US' }, role: 'finance', paymentReference: 'ref' }, access: 'a', locale: 'en' }) }));
 vi.mock('./config.ts', () => ({ getConfig: () => ({ CONSOLE_API_URL: 'http://api' }) }));
 vi.mock('./api.ts', async (original) => ({ ...(await original<object>()), institutionApi: () => ({ joinRequests: ctx.joinRequests }), memberApi: () => ({ capabilities: async () => ({ features: ctx.features }) }) }));
-vi.mock('../app/roster/join/actions.ts', () => ({ addBeneficiary: vi.fn(), approveJoin: vi.fn(), refuseJoin: vi.fn(), renewLink: vi.fn() }));
+vi.mock('../app/roster/join/actions.ts', () => ({ addBeneficiary: vi.fn(), approveJoin: vi.fn(), inviteJoin: vi.fn(), refuseJoin: vi.fn(), renewLink: vi.fn() }));
 vi.mock('../app/roster/[memberId]/actions.ts', () => ({ openPerDiem: vi.fn() }));
 vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: vi.fn() }));
 
 import { openPerDiem } from '../app/roster/[memberId]/actions.ts';
-import { approveJoin, refuseJoin, renewLink } from '../app/roster/join/actions.ts';
+import { approveJoin, inviteJoin, refuseJoin, renewLink } from '../app/roster/join/actions.ts';
 import JoinPage from '../app/roster/join/page.tsx';
 import { Requests } from '../app/roster/join/Requests.tsx';
 import { passkeyStepUp } from '../app/step-up-flow.ts';
@@ -29,11 +29,13 @@ import type { Row } from './join.ts';
 const approve = vi.mocked(approveJoin);
 const refuse = vi.mocked(refuseJoin);
 const renew = vi.mocked(renewLink);
+const invite = vi.mocked(inviteJoin);
 const open = vi.mocked(openPerDiem);
 const stepUp = vi.mocked(passkeyStepUp);
 
 const waiting: Row = { id: 'request-id-1', memberId: 'm1', name: 'Dana at staff', waiting: true, createdAt: '2026-12-28T07:00:00.000Z', time: 'TIME-1', given: { name: 'Dana Levi', phoneLast4: '4567', category: 'yeshiva_student' } };
 const opened: Row = { id: 'request-id-2', memberId: 'm2', name: 'Noa', waiting: false, createdAt: '2026-12-28T09:00:00.000Z', time: 'TIME-2' };
+const asked: Row = { id: 'request-id-3', memberId: 'm3', name: 'Tamar', waiting: false, invited: true, createdAt: '2026-12-28T08:00:00.000Z', time: 'TIME-3' };
 const TOKEN = 'test-token-of-the-link';
 const LINK = `https://app.example/join#t=${TOKEN}`;
 const cards = () => screen.getAllByTestId('request');
@@ -47,11 +49,12 @@ const text = (id: string) => screen.getByTestId(id).textContent;
 const pick = (reason: string) => fireEvent.change(screen.getByTestId('request-reason'), { target: { value: reason } });
 
 beforeEach(() => {
-  for (const m of [approve, refuse, renew, open, stepUp]) m.mockReset();
+  for (const m of [approve, refuse, renew, invite, open, stepUp]) m.mockReset();
   stepUp.mockResolvedValue(true);
   approve.mockResolvedValue({ ok: true, value: true });
   refuse.mockResolvedValue({ ok: true, value: true });
   renew.mockResolvedValue({ ok: true, value: { url: LINK, expiresAt: '2027-01-04T22:30:00.000Z' } });
+  invite.mockResolvedValue({ ok: true, value: { url: LINK, expiresAt: '2027-01-04T22:30:00.000Z' } });
   open.mockResolvedValue({ ok: true, value: { kind: 'opened' } });
   ctx.features = { 'phase1.joinPage': true, 'wallet.perDiem': true };
   ctx.joinRequests.mockReset();
@@ -140,6 +143,71 @@ describe.each(['en', 'he'] as const)('the requests in %s (T-2082)', (locale) => 
     expect(text('request-line')).toBe(copy['join.approve.accountExists']);
     expect(open).not.toHaveBeenCalled();
     expect(screen.getByTestId('request-refuse')).toBeTruthy();
+  });
+
+  it('“let them join in the app” is there beside account_exists only, and gives the link once (T-2301)', async () => {
+    approve.mockResolvedValueOnce({ ok: false, code: 'IDEMPOTENCY_CONFLICT' }).mockResolvedValue({ ok: false, code: 'account_exists' });
+    const { container } = show([waiting, opened], locale);
+    expect(screen.queryByTestId('request-invite')).toBeNull();
+    await click('request-approve');
+    expect(screen.queryByTestId('request-invite')).toBeNull();
+    await click('request-approve');
+    expect(text('request-invite')).toBe(copy['join.invite']);
+    expect(within(cards()[1]!).queryByTestId('request-invite')).toBeNull();
+    stepUp.mockClear();
+    await click('request-invite');
+    expect(stepUp).toHaveBeenCalledTimes(1);
+    expect(invite.mock.calls.map((c) => c[0])).toEqual(['request-id-1']);
+    expect((screen.getByTestId('request-link') as HTMLInputElement).value).toBe(LINK);
+    expect(cards()[0]!.textContent).toContain(copy['join.invite.ready']);
+    expect(text('request-invited')).toBe(copy['join.invited']);
+    for (const id of ['request-approve', 'request-refuse', 'request-line']) expect(within(cards()[0]!).queryByTestId(id)).toBeNull();
+    expect(cards()[0]!.textContent).not.toMatch(/4567|Levi/);
+    expect(container.innerHTML.split(TOKEN)).toHaveLength(2);
+    fireEvent(window, new Event('pagehide'));
+    expect(container.innerHTML).not.toContain(TOKEN);
+    expect(text('request-invite-again')).toBe(copy['join.renew']);
+  });
+
+  it('an invited one has the end of its link and a new link, behind the passkey (T-2301)', async () => {
+    show([asked], locale);
+    expect(text('request-invited')).toBe(copy['join.invited']);
+    expect(cards()[0]!.textContent).toContain('TIME-3');
+    for (const id of ['request-approve', 'request-refuse', 'request-renew', 'request-invite']) expect(screen.queryByTestId(id)).toBeNull();
+    await click('request-invite-again');
+    expect(stepUp).toHaveBeenCalledTimes(1);
+    expect(renew).not.toHaveBeenCalled();
+    expect(invite.mock.calls.map((c) => c[0])).toEqual(['request-id-3']);
+    expect((screen.getByTestId('request-link') as HTMLInputElement).value).toBe(LINK);
+    expect(cards()[0]!.textContent).not.toContain('TIME-3');
+  });
+});
+
+describe('an invite that has no link to show (T-2301)', () => {
+  it('no answer, then the same key; its replay says so, and the next press has a new key', async () => {
+    approve.mockResolvedValue({ ok: false, code: 'account_exists' });
+    invite.mockRejectedValueOnce(new Error('network down')).mockResolvedValueOnce({ ok: true, value: { expiresAt: '2027-01-04T22:30:00.000Z' } });
+    show();
+    await click('request-approve');
+    await click('request-invite');
+    expect(screen.getAllByTestId('request-line').map((l) => l.textContent)).toContain(COPY.en['join.invite.unknown']);
+    await click('request-invite');
+    expect(invite.mock.calls[1]).toEqual(invite.mock.calls[0]);
+    expect(text('request-line')).toBe(COPY.en['join.renew.replay']);
+    await click('request-invite-again');
+    expect(invite.mock.calls[2]![1]).not.toBe(invite.mock.calls[0]![1]);
+    expect((screen.getByTestId('request-link') as HTMLInputElement).value).toBe(LINK);
+  });
+
+  it('a place that was taken meanwhile, and a refused step-up, are said on the invited one', async () => {
+    invite.mockResolvedValueOnce({ ok: false, code: 'IDEMPOTENCY_CONFLICT' });
+    show([asked]);
+    await click('request-invite-again');
+    expect(text('request-line')).toBe(COPY.en['join.decide.ended']);
+    stepUp.mockResolvedValueOnce(false);
+    await click('request-invite-again');
+    expect(text('request-line')).toBe(COPY.en['team.cancelled']);
+    expect(invite).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -278,16 +346,24 @@ describe('text from the page (T-2082)', () => {
 describe('the page (T-2082)', () => {
   const request = { id: 'request-id-1', memberId: 'm1', name: 'Dana', status: 'open', createdAt: '2026-12-28T07:00:00.000Z', expiresAt: '2027-01-04T07:00:00.000Z' };
 
-  it('reads the open ones and then the submitted ones, and opens accounts only while wallet.perDiem is on', async () => {
-    ctx.joinRequests.mockImplementation(async (_id: string, q: { status: string }) => ({ items: q.status === 'open' ? [request] : [{ ...request, status: 'submitted', submittedAt: request.createdAt, given: { firstName: 'Dana', lastName: 'Levi', phoneLast4: '4567', category: 'rabbi' } }] }));
+  it('reads the open ones, the submitted ones and then the invited ones whose place is free, and opens accounts only while wallet.perDiem is on', async () => {
+    ctx.joinRequests.mockImplementation(async (_id: string, q: { status: string }) => ({ items: q.status === 'invited' ? [] : q.status === 'open' ? [request] : [{ ...request, status: 'submitted', submittedAt: request.createdAt, given: { firstName: 'Dana', lastName: 'Levi', phoneLast4: '4567', category: 'rabbi' } }] }));
     render(await JoinPage());
-    expect(ctx.joinRequests.mock.calls).toEqual([['i1', { status: 'open' }], ['i1', { status: 'submitted' }]]);
+    expect(ctx.joinRequests.mock.calls).toEqual([['i1', { status: 'open' }], ['i1', { status: 'submitted' }], ['i1', { status: 'invited', place: 'free' }]]);
     expect(cards()).toHaveLength(1);
     expect(cards()[0]!.textContent).toContain(COPY.en['join.approve.what']);
     cleanup();
     ctx.features = { 'phase1.joinPage': true };
     render(await JoinPage());
     expect(cards()[0]!.textContent).toContain(COPY.en['join.approve.whatOff']);
+  });
+
+  it('reads every page of the invited ones (T-2301)', async () => {
+    ctx.joinRequests.mockImplementation(async (_id: string, q: { status: string; cursor?: string }) =>
+      q.status !== 'invited' ? { items: [] } : q.cursor ? { items: [{ ...request, id: 'request-id-9', name: 'Noa', status: 'invited' }] } : { items: [{ ...request, status: 'invited' }], nextCursor: 'next' });
+    render(await JoinPage());
+    expect(ctx.joinRequests.mock.calls.at(-1)).toEqual(['i1', { status: 'invited', place: 'free', cursor: 'next' }]);
+    expect(screen.getAllByTestId('request-invite-again')).toHaveLength(2);
   });
 
   it('none, and a list that cannot be read, which leaves the form', async () => {

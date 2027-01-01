@@ -190,6 +190,7 @@ const ANSWERS: Record<string, readonly [unknown[], unknown]> = {
   'roster/import/actions.ts#importRoster': [[{}, 'key-abcdef-1'], UNAUTHENTICATED],
   'roster/join/actions.ts#addBeneficiary': [['N', 'key-abcdef-1'], UNAUTHENTICATED],
   'roster/join/actions.ts#approveJoin': [['r1', 'key-abcdef-1'], UNAUTHENTICATED],
+  'roster/join/actions.ts#inviteJoin': [['r1', 'key-abcdef-1'], UNAUTHENTICATED],
   'roster/join/actions.ts#refuseJoin': [['r1', 'not_known', 'key-abcdef-1'], UNAUTHENTICATED],
   'roster/join/actions.ts#renewLink': [['r1', 'key-abcdef-1'], UNAUTHENTICATED],
   'sso/actions.ts#startSsoLink': [['h'.repeat(43)], { ok: false, error: 'signed_out' }],

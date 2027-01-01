@@ -11,7 +11,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
 import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { InviteService } from './invites.ts';
+import { InviteService, inviteEndOf, linkInvite } from './invites.ts';
 import { RosterService } from './roster.ts';
 import { signedUp, testPii } from '../test-accounts.ts';
 import { webLinks } from '../web-links.ts';
@@ -382,5 +382,53 @@ describe('REQ-INS-002: a roster invite is built on the configured member app ori
     expect(mails()).toHaveLength(sent);
     expect(await set.services.invites.fanOut(imp.importId, at)).toEqual({ sent: 3, skipped: 0 });
     expect(await unset[0]!.services.invites.fanOut(imp.importId, at)).toEqual({ sent: 0, skipped: 3 });
+  });
+});
+
+describe('REQ-INS-002: an invite that staff send themselves (T-2301)', () => {
+  const at = new Date('2026-12-28T09:00:00Z');
+  const links = webLinks({ production: false });
+  async function place(): Promise<string> {
+    const [school, id] = [uuidv7(at), uuidv7(at)];
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Example Seminary', 'IL')`, [school]);
+    await db.query(`insert into org.member (id, institution_id, member_name) values ($1, $2, 'Noa Example')`, [id, school]);
+    return id;
+  }
+  const rows = async (memberId: string) => (await db.query<{ channel: string; recipient_hash: string | null; status: string }>('select channel, recipient_hash, status from org.invite where member_id = $1 order by sent_at, id', [memberId])).rows;
+
+  it('sends nothing, stores no address, and ends every earlier invite of the place, a mailed one included', async () => {
+    const memberId = await place();
+    await db.query(`insert into org.invite (id, idempotency_key, member_id, channel, recipient_hash, token_hash, status, sent_at, expires_at) values ($1, $2, $3, 'email', 'hash', $2, 'opened', $4, $5)`, [uuidv7(at), `t2301-${memberId}`, memberId, new Date(at.getTime() - 1000), new Date(at.getTime() + 86_400_000)]);
+    const sent = notify.sent.length;
+    const key = `t2301-link-${memberId}`;
+    expect(await inviteEndOf(db, key)).toBeUndefined();
+    const made = await db.transaction((tx) => linkInvite(tx, links, { memberId, key }, at));
+    expect(made).toEqual({ url: expect.stringMatching(/^https:\/\/app\.zuz\.example\/invite\?token=[A-Za-z0-9_-]{20,}$/), expiresAt: new Date(at.getTime() + 30 * 86_400_000) });
+    expect(await inviteEndOf(db, key)).toEqual(made.expiresAt);
+    expect(notify.sent).toHaveLength(sent);
+    expect(await rows(memberId)).toEqual([{ channel: 'email', recipient_hash: 'hash', status: 'expired' }, { channel: 'link', recipient_hash: null, status: 'sent' }]);
+    expect(await invites.preview(tokenOf(made.url), at)).toEqual({ institutionName: 'Example Seminary', memberName: 'Noa Example', status: 'open' });
+  });
+
+  it('a taken place keeps its invites as they were', async () => {
+    const memberId = await place();
+    const first = await db.transaction((tx) => linkInvite(tx, links, { memberId, key: `t2301-a-${memberId}` }, at));
+    const party = uuidv7(at);
+    await invites.accept(tokenOf(first.url), { memberPartyId: party }, at);
+    await expect(db.transaction((tx) => linkInvite(tx, links, { memberId, key: `t2301-b-${memberId}` }, at))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await rows(memberId)).map((r) => r.status)).toEqual(['accepted']);
+  });
+
+  it('in production with no member app origin it is refused before anything is written', async () => {
+    const memberId = await place();
+    await expect(db.transaction((tx) => linkInvite(tx, webLinks({ production: true }), { memberId, key: `t2301-${memberId}` }, at))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await rows(memberId)).toEqual([]);
+  });
+
+  it('the database asks an address of an email or a text, and refuses one for a link', async () => {
+    const memberId = await place();
+    const add = (channel: string, hash: string | null) => db.query(`insert into org.invite (id, idempotency_key, member_id, channel, recipient_hash, token_hash, sent_at, expires_at) values ($1, $2, $3, $4, $5, $2, $6, $6)`, [uuidv7(at), uuidv7(), memberId, channel, hash, at]);
+    for (const [channel, hash] of [['email', null], ['sms', null], ['link', 'hash'], ['post', 'hash']] as const) await expect(add(channel, hash)).rejects.toMatchObject({ code: '23514' });
+    await add('link', null);
   });
 });

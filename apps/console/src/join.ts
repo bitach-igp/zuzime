@@ -3,6 +3,8 @@
 // the person, so it keeps its Idempotency-Key; the answer to its repeat has no link.
 // T-2082: the requests, and what staff do with one. An approval and the open of the per-diem account are two calls with a key and an answer
 // each: once the approval is known to be made it is not sent again. A call with no answer is not confirmed until the API says what happened.
+// T-2301: a person whose phone has an account joins with it, by an invite that staff send. The request ends as `invited`; its link can be replaced
+// while nobody has taken the place.
 import type { ApiError, Schemas } from '@zuz/sdk';
 import { codeOf, type MyInstitution, type Result } from './api.ts';
 import { canSend } from './funder-link.ts';
@@ -83,12 +85,13 @@ export type JoinRequest = Schemas['JoinRequest'];
 export type Reason = 'not_known' | 'wrong_details' | 'duplicate';
 export const REASONS: readonly Reason[] = ['not_known', 'wrong_details', 'duplicate'];
 
-/** One request as the page shows it. `time` is when a waiting one was sent, and when the link of an open one ends. */
+/** One request as the page shows it. `time` is when a waiting one was sent, and when the link of an open or an invited one ends. */
 export interface Row {
   id: string;
   memberId: string;
   name: string;
   waiting: boolean;
+  invited?: true;
   createdAt: string;
   time: string;
   given?: { name: string; phoneLast4: string; category: Schemas['RecipientCategory'] };
@@ -97,14 +100,16 @@ export interface Row {
 /** The waiting ones first, each group newest first. */
 export const inOrder = (rows: readonly Row[]): Row[] => [...rows].sort((a, b) => Number(b.waiting) - Number(a.waiting) || b.createdAt.localeCompare(a.createdAt));
 
-/** `submitted` is read after `open`, so a request sent between the two reads is in both. One with nothing given has ended meanwhile. */
-export function rowsOf(open: readonly JoinRequest[], submitted: readonly JoinRequest[], locale: Locale): Row[] {
+/** Read in the order open, submitted, invited: a request that moved between two reads is in both, and the later one counts. A submitted one with nothing given has ended meanwhile. */
+export function rowsOf(open: readonly JoinRequest[], submitted: readonly JoinRequest[], locale: Locale, invited: readonly JoinRequest[] = []): Row[] {
+  const asked = new Set(invited.map((r) => r.id));
   const waiting = new Set(submitted.map((r) => r.id));
   return inOrder([
     ...submitted.flatMap(({ given, ...r }): Row[] =>
-      given ? [{ id: r.id, memberId: r.memberId, name: r.name, waiting: true, createdAt: r.createdAt, time: endOf(r.submittedAt ?? r.createdAt, locale), given: { name: `${given.firstName} ${given.lastName}`, phoneLast4: given.phoneLast4, category: given.category } }] : [],
+      given && !asked.has(r.id) ? [{ id: r.id, memberId: r.memberId, name: r.name, waiting: true, createdAt: r.createdAt, time: endOf(r.submittedAt ?? r.createdAt, locale), given: { name: `${given.firstName} ${given.lastName}`, phoneLast4: given.phoneLast4, category: given.category } }] : [],
     ),
-    ...open.filter((r) => !waiting.has(r.id)).map((r): Row => ({ id: r.id, memberId: r.memberId, name: r.name, waiting: false, createdAt: r.createdAt, time: endOf(r.expiresAt, locale) })),
+    ...invited.map((r): Row => ({ id: r.id, memberId: r.memberId, name: r.name, waiting: false, invited: true, createdAt: r.createdAt, time: endOf(r.expiresAt, locale) })),
+    ...open.filter((r) => !waiting.has(r.id) && !asked.has(r.id)).map((r): Row => ({ id: r.id, memberId: r.memberId, name: r.name, waiting: false, createdAt: r.createdAt, time: endOf(r.expiresAt, locale) })),
   ]);
 }
 
@@ -174,11 +179,26 @@ export async function pressApprove(d: ApproveDeps, kept: Kept, r: { id: string; 
   return { approval: 'approved', opening: o };
 }
 
+export interface InviteDeps {
+  newKey: () => string;
+  stepUp: ApproveDeps['stepUp'];
+  invite: (requestId: string, key: string) => Promise<Result<Added>>;
+}
+export type Invited = Added | Why | 'cancelled';
+
+/** One press for an invite's link: the passkey, then the call. An invite that was not confirmed stays so until the API says what became of it. */
+export async function pressInvite(d: InviteDeps, kept: Kept, requestId: string, last: Invited | undefined): Promise<Invited> {
+  const passed = await d.stepUp();
+  if (passed !== 'passed') return last === 'unknown' ? last : passed;
+  const a = await decide(kept, 'invite', d.newKey, (key) => d.invite(requestId, key));
+  return a.kind === 'done' ? a.value : a.why;
+}
+
 /** The open's answer in the words of the per-diem card. The card has none for `hidden`, which does not say whether there is an account. */
 export const openingLine = (o: Opening, locale: Locale): { text: string; error: boolean } =>
   o === 'off' ? { text: t('join.approved.notOpened', locale), error: false } : (perDiemLine({ kind: o }, locale) ?? { text: t('join.approved.seeMember', locale), error: true });
 
-export type Act = 'approve' | 'refuse' | 'renew';
+export type Act = 'approve' | 'refuse' | 'renew' | 'invite';
 const WHY: Record<Exclude<Why, 'unknown'> | 'cancelled', CopyKey> = {
   account_exists: 'join.approve.accountExists',
   ended: 'join.decide.ended',
@@ -189,4 +209,4 @@ const WHY: Record<Exclude<Why, 'unknown'> | 'cancelled', CopyKey> = {
   cancelled: 'team.cancelled',
 };
 /** The one line an act that was not carried out reads as. */
-export const wordsOf = (act: Act, why: Why | 'cancelled', locale: Locale): string => t(why === 'unknown' ? `join.${act}.unknown` : WHY[why], locale);
+export const wordsOf = (act: Act, why: Why | 'cancelled', locale: Locale): string => t(why === 'unknown' ? `join.${act}.unknown` : why === 'limited' && act === 'invite' ? 'join.invite.limited' : WHY[why], locale);

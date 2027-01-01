@@ -1,19 +1,24 @@
 // TST-INS-031 (T-2075): staff add one beneficiary and get a link once, renew it, list the requests and refuse one. The rate limiter runs on
 // the same database here, so a refusal is seen to undo its own hit.
+// T-2301 (TST-INS-031, TST-INS-002): a person who has an account already takes the place through an invite made from the request.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { Secret, uuidv7, type APP_ENVS } from '@zuz/domain';
+import { MemberAccountSimulator, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../../app.ts';
 import { PostgresIdentityRepository } from '../../auth/pg-repository.ts';
+import { STEP_UP_TTL_MS } from '../../auth/step-up.ts';
 import { generateSigningKey, type SigningKey } from '../../auth/tokens.ts';
 import { StaticFlags } from '../../billing/capabilities.ts';
+import { sha256Url } from '../../crypto/hash.ts';
 import { createPiiCipher } from '../../crypto/pii.ts';
 import { ROUTES } from '../../routes.ts';
 import { dispatch } from '../../server.ts';
 import { signedUp } from '../../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../../test-db.ts';
-import { JoinRequestStore, LINK_DAYS, NOT_JOINED_NAME, type JoinDetails } from './store.ts';
+import { decideKyb } from '../../test-institution.ts';
+import { DECISION_DAYS, JoinRequestStore, LINK_DAYS, NOT_JOINED_NAME, type JoinDetails } from './store.ts';
 
 const NOW = new Date('2026-12-28T09:00:00.000Z');
 const HOUR = 3_600_000;
@@ -22,7 +27,7 @@ const linkEnd = (from: Date) => new Date(from.getTime() + LINK_DAYS * 24 * HOUR)
 const PHONE = '+972500000001';
 const DETAILS: JoinDetails = { firstName: 'Dana', lastName: 'Example', email: 'dana@example.com', dateOfBirth: '2001-02-03', category: 'seminary_student', noticeVersion: 'partner-email-v1' };
 const LINK = /^https:\/\/app\.zuz\.example\/welcome#([A-Za-z0-9_-]{43})$/;
-const OPS = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest'] as const;
+const OPS = ['createJoinRequest', 'listJoinRequests', 'renewJoinLink', 'refuseJoinRequest', 'inviteFromJoinRequest'] as const;
 type Op = (typeof OPS)[number];
 type Role = 'staff' | 'finance' | 'admin';
 interface Staff { partyId: string; headers: Record<string, string> }
@@ -50,7 +55,14 @@ async function person(role: Role, institutionId = inst, active = true): Promise<
   const roles = ['org_staff', 'org_finance', 'org_admin'];
   await db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, $4)', [partyId, institutionId, role, active]);
   const { accessToken } = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, roles), deviceId: 'web', roles });
-  return { partyId, headers: { authorization: `Bearer ${accessToken}` } };
+  return withStepUp({ partyId, headers: { authorization: `Bearer ${accessToken}` } });
+}
+/** The same person with a step-up made at `now`. */
+async function withStepUp(who: Staff, now = NOW): Promise<Staff> {
+  const { sessionId } = await app.services.tokens.verifyAccess(who.headers['authorization']!.slice('Bearer '.length));
+  const token = `su_${randomBytes(32).toString('base64url')}`;
+  await app.services.identity.putStepUp({ sessionId, tokenHash: sha256Url(token), expiresAt: new Date(now.getTime() + STEP_UP_TTL_MS).toISOString() }, now.toISOString());
+  return { ...who, headers: { ...who.headers, 'x-step-up': token } };
 }
 
 interface Call { requestId?: string; body?: unknown; key?: string; query?: string; now?: Date; institutionId?: string; on?: App }
@@ -384,4 +396,260 @@ describe('the audit (TST-INS-031)', () => {
       { ...by, action: 'institution.join.refuse', reason: 'wrong_details', payload: ids(made) },
     ]);
   });
+});
+
+describe('inviteFromJoinRequest (TST-INS-031, TST-INS-002, T-2301)', () => {
+  const INVITE_DAYS = 30;
+  const INVITE = /^https:\/\/app\.zuz\.example\/invite\?token=([A-Za-z0-9_-]{20,})$/;
+  const inviteEnd = (from: Date) => new Date(from.getTime() + INVITE_DAYS * 24 * HOUR).toISOString();
+  const invite = (requestId: string, who = admin, c: Call = {}) => call('inviteFromJoinRequest', who, { requestId, ...c });
+  async function invited(requestId: string, who = admin, c: Call = {}): Promise<string> {
+    const r = await invite(requestId, who, c);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return INVITE.exec((r.body as Link).url!)![1]!;
+  }
+  /** Someone with an account of their own, signed in to the app. */
+  async function member2(): Promise<Staff> {
+    const partyId = uuidv7(NOW);
+    const { accessToken } = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId, ['member']), deviceId: 'phone', roles: ['member'] });
+    return { partyId, headers: { authorization: `Bearer ${accessToken}` } };
+  }
+  const accept = (token: string, who: Staff, now = NOW) =>
+    dispatch(app, { method: 'POST', url: `/v1/invites/${token}/accept`, headers: { ...who.headers, 'idempotency-key': `t2301-${uuidv7()}` }, rawBody: '', now });
+  const preview = async (token: string, now = NOW) => ((await dispatch(app, { method: 'GET', url: `/v1/invites/${token}`, headers: {}, rawBody: '', now })).body as { status: string }).status;
+  const whole = async (id: string) => (await db.query<{ x: string }>('select r::text as x from org.join_request r where id = $1', [id])).rows[0]!.x;
+  const invites = async (memberId: string) => (await db.query<{ channel: string; recipient_hash: string | null; status: string }>('select channel, recipient_hash, status from org.invite where member_id = $1 order by sent_at, id', [memberId])).rows;
+  /** The rows of every table about accounts, as one text. */
+  async function accounts(): Promise<string> {
+    const tables = await db.query<{ t: string }>(`select format('%I.%I', table_schema, table_name) as t from information_schema.tables where table_type = 'BASE TABLE' and table_schema = 'identity' and table_name not in ('auth_rate_bucket', 'step_up') order by 1`);
+    expect(tables.rows.length).toBeGreaterThan(5);
+    const out: string[] = [];
+    for (const { t } of tables.rows) out.push(`${t}:${(await db.query<{ h: string }>(`select count(*) || ':' || coalesce(md5(string_agg(x::text, '|' order by x::text)), '') as h from ${t} x`)).rows[0]!.h}`);
+    return out.join('\n');
+  }
+
+  it.each(['finance', 'admin'] as const)('%s ends a submitted request as `invited`, with no personal value left, and gets one link for its own place', async (role) => {
+    const who = await person(role);
+    const r = await submitted();
+    const done = await invite(r.id, who);
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    expect(done.body).toEqual({ id: r.id, memberId: r.memberId, status: 'invited', url: expect.stringMatching(INVITE), expiresAt: inviteEnd(NOW) });
+    const token = INVITE.exec((done.body as Link).url!)![1]!;
+    const after = (await db.query<Record<string, unknown>>('select * from org.join_request where id = $1', [r.id])).rows[0]!;
+    expect(after).toMatchObject({ status: 'invited', decided_by: who.partyId });
+    expect(new Date(after['decided_at'] as string).toISOString()).toBe(NOW.toISOString());
+    for (const c of ['phone', 'first_name', 'last_name', 'email', 'date_of_birth', 'category', 'notice_version', 'session_hash', 'session_expires_at']) expect([c, after[c]]).toEqual([c, null]);
+    expect(await invites(r.memberId)).toEqual([{ channel: 'link', recipient_hash: null, status: 'sent' }]);
+    expect(await holding(token)).toEqual([]);
+    expect(await member(r.memberId)).toMatchObject({ status: 'invited', member_party_id: null, member_name: 'Dana E' });
+    expect(await preview(token)).toBe('open');
+    expect((await audits()).at(-1)).toEqual({ actor_id: who.partyId, actor_role: `org_${role}`, subject: `institution:${inst}`, action: 'institution.join.invite', reason: 'join_request_invited', payload: { requestId: r.id, memberId: r.memberId } });
+  });
+
+  it('the account that has the phone is not read, changed or linked, and its details are not copied over when it accepts', async () => {
+    const owner = await member2();
+    await app.services.fundingDetails.set(owner.partyId, { firstName: 'Own', lastName: 'Name', email: 'own@example.com', dateOfBirth: '1999-01-01' }, NOW);
+    const r = await submitted();
+    const was = await accounts();
+    const token = await invited(r.id);
+    expect(await accounts()).toBe(was);
+    expect(await accept(token, owner)).toMatchObject({ status: 200, body: { memberId: r.memberId, status: 'verified' } });
+    expect(await accounts()).toBe(was);
+    expect(await app.services.fundingDetails.get(owner.partyId)).toMatchObject({ firstName: 'Own', lastName: 'Name', email: 'own@example.com', dateOfBirth: '1999-01-01' });
+    expect(await member(r.memberId)).toMatchObject({ status: 'verified', member_party_id: owner.partyId });
+  });
+
+  it('the key comes first (422), then the step-up (401), and nothing is written', async () => {
+    const r = await submitted();
+    const { 'x-step-up': _stepUp, ...headers } = admin.headers;
+    const bare = { ...admin, headers };
+    const before = [await written(), await whole(r.id)];
+    expect(await invite(r.id, bare, { key: 'short' })).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(await invite(r.id, bare)).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect(await invite(r.id, await withStepUp(admin, at(-STEP_UP_TTL_MS - 1)))).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect([await written(), await whole(r.id)]).toEqual(before);
+    expect(await invites(r.memberId)).toEqual([]);
+  });
+
+  it('the staff row is read again behind the request\'s lock: who lost the role by then is refused, and the audit has the role they have then', async () => {
+    const r = await submitted();
+    let to = { role: 'staff', active: true };
+    const racing = createApp({
+      db: {
+        query: (t, p) => db.query(t, p),
+        transaction: (fn) =>
+          db.transaction((tx) =>
+            fn({
+              ...tx,
+              query: async (t, p) => {
+                const found = await tx.query(t, p);
+                if (/from org\.join_request .*for update/.test(t)) await tx.query('update org.staff set role = $2, active = $3 where party_id = $1', [admin.partyId, to.role, to.active]);
+                return found as never;
+              },
+            }),
+          ),
+      },
+      registry: new SimulatorHost().registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'phase1.joinPage': true }), pii, identity: new PostgresIdentityRepository(db, pii), appEnv: 'staging',
+    });
+    expect(await invite(r.id, admin, { on: racing })).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
+    to = { role: 'admin', active: false };
+    expect(await invite(r.id, admin, { on: racing })).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    expect((await row(r.id)).status).toBe('submitted');
+    to = { role: 'finance', active: true };
+    expect((await invite(r.id, admin, { on: racing })).status).toBe(200);
+    expect((await audits()).at(-1)).toMatchObject({ action: 'institution.join.invite', actor_role: 'org_finance' });
+  });
+
+  it('a request of another institution, an unknown one and a malformed id are the same 404', async () => {
+    const r = await submitted();
+    const other = await institution();
+    const theirs = await person('admin', other);
+    for (const id of [r.id, uuidv7(NOW), 'not-an-id']) expect(await invite(id, theirs, { institutionId: other })).toMatchObject({ status: 404, body: { code: 'NOT_FOUND', detail: 'Join request not found' } });
+    expect((await row(r.id)).status).toBe('submitted');
+  });
+
+  it('a request that is open, refused, approved, expired or past its days is 409, and nothing is written', async () => {
+    const open = await create();
+    const refused = await submitted();
+    await call('refuseJoinRequest', admin, { requestId: refused.id });
+    const approved = await submitted();
+    expect(await store.approve(db, inst, approved.id, admin.partyId, NOW)).toBe(true);
+    const late = at(DECISION_DAYS * 24 * HOUR);
+    const old = await submitted();
+    const expired = await submitted(at(-DECISION_DAYS * 24 * HOUR));
+    await store.expireDue(NOW, 1000);
+    expect((await row(expired.id)).status).toBe('expired');
+    const before = await written();
+    for (const r of [open, refused, approved, expired]) expect([r.id, await invite(r.id)]).toMatchObject([r.id, { status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } }]);
+    expect(await invite(old.id, await withStepUp(admin, late), { now: late })).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect(await written()).toEqual(before);
+    for (const r of [open, refused, approved, expired, old]) expect(await invites(r.memberId)).toEqual([]);
+  });
+
+  it('a repeat of the key answers the same request with no link, also once the place is taken, and writes nothing', async () => {
+    const r = await submitted();
+    const key = `t2301-${uuidv7()}`;
+    const token = await invited(r.id, admin, { key });
+    const same = { id: r.id, memberId: r.memberId, status: 'invited', expiresAt: inviteEnd(NOW) };
+    const before = [await written(), await invites(r.memberId)];
+    expect((await invite(r.id, admin, { key, now: at(1000) })).body).toEqual(same);
+    expect([await written(), await invites(r.memberId)]).toEqual(before);
+    expect(await preview(token)).toBe('open');
+    expect((await accept(token, await member2())).status).toBe(200);
+    expect((await invite(r.id, admin, { key })).body).toEqual(same);
+  });
+
+  it('a new key on an `invited` request answers a new link and ends the earlier one; the request row stays byte for byte', async () => {
+    const r = await submitted();
+    const first = await invited(r.id);
+    const was = await whole(r.id);
+    const colleague = await person('finance');
+    const second = await invited(r.id, colleague, { now: at(1000) });
+    expect(second).not.toBe(first);
+    expect(await whole(r.id)).toBe(was);
+    expect((await invites(r.memberId)).map((i) => i.status)).toEqual(['expired', 'sent']);
+    expect([await preview(first), await preview(second)]).toEqual(['expired', 'open']);
+    const dana = await member2();
+    expect(await accept(first, dana)).toMatchObject({ status: 404 });
+    expect((await accept(second, dana)).status).toBe(200);
+    expect((await accept(second, await member2())).status).toBe(404);
+    expect((await audits()).at(-1)).toMatchObject({ actor_id: colleague.partyId, action: 'institution.join.invite', reason: 'join_invite_renewed', payload: { requestId: r.id, memberId: r.memberId } });
+  });
+
+  it('a link whose days ran out is replaced by a new one', async () => {
+    const r = await submitted();
+    const first = await invited(r.id);
+    const later = at(INVITE_DAYS * 24 * HOUR);
+    expect(await accept(first, await member2(), later)).toMatchObject({ status: 404 });
+    const second = await invited(r.id, await withStepUp(admin, later), { now: later });
+    expect((await accept(second, await member2(), later)).status).toBe(200);
+  });
+
+  it.each([
+    ['verified', `status = 'verified', member_party_id = gen_random_uuid()`],
+    ['held by an account', `member_party_id = gen_random_uuid()`],
+    ['removed', `status = 'removed'`],
+    ['declined', `status = 'declined'`],
+  ])('a place that is %s is 409 from either status, and nothing is written', async (_name, change) => {
+    const sent = await submitted();
+    const again = await submitted();
+    await invited(again.id);
+    for (const r of [sent, again]) {
+      await db.query(`update org.member set ${change} where id = $1`, [r.memberId]);
+      const before = [await written(), await whole(r.id), await invites(r.memberId)];
+      expect(await invite(r.id)).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect([await written(), await whole(r.id), await invites(r.memberId)]).toEqual(before);
+    }
+  });
+
+  it('an `invited` request cannot be approved, refused or renewed, and its time does not end it', async () => {
+    const r = await submitted();
+    const token = await invited(r.id);
+    const was = await whole(r.id);
+    for (const op of ['refuseJoinRequest', 'renewJoinLink'] as const) expect(await call(op, admin, { requestId: r.id })).toMatchObject({ status: 409 });
+    const approve = ROUTES.find((x) => x.operationId === 'approveJoinRequest')!;
+    expect(await dispatch(app, { method: 'POST', url: `/v1${approve.path.replace('{id}', inst).replace('{requestId}', r.id)}`, headers: { ...admin.headers, 'idempotency-key': `t2301-${uuidv7()}` }, rawBody: '', now: NOW })).toMatchObject({ status: 409 });
+    await store.expireDue(at(365 * 24 * HOUR), 1000);
+    expect(await whole(r.id)).toBe(was);
+    expect(await preview(token)).toBe('open');
+  });
+
+  it('counts with the other links of the hour, and a refused one leaves the earlier link as it was', async () => {
+    const r = await submitted();
+    const token = await invited(r.id);
+    for (let i = 0; i < 18; i++) await create();
+    const before = [await written(), await invites(r.memberId)];
+    expect(await invite(r.id)).toMatchObject({ status: 429, body: { code: 'RATE_LIMITED' } });
+    expect([await written(), await invites(r.memberId)]).toEqual(before);
+    expect(await preview(token)).toBe('open');
+  }, 30_000);
+
+  it('the list has the `invited` ones, and with place=free only those whose place nobody took, with the end of their newest link', async () => {
+    const [free, taken, removed] = [await submitted(at(3)), await submitted(at(2)), await submitted(at(1))];
+    await submitted();
+    await invited(free.id);
+    await invited(free.id, admin, { now: at(5000) });
+    expect((await accept(await invited(taken.id), await member2())).status).toBe(200);
+    await invited(removed.id);
+    await db.query(`update org.member set status = 'removed' where id = $1`, [removed.memberId]);
+    const list = async (query: string) => ((await call('listJoinRequests', admin, { query })).body as { items: Record<string, unknown>[] }).items;
+    expect((await list('?status=invited')).map((x) => x['id'])).toEqual([free.id, taken.id, removed.id]);
+    expect(await list('?status=invited&place=free')).toEqual([
+      { id: free.id, memberId: free.memberId, name: 'Dana E', status: 'invited', createdAt: at(3).toISOString(), expiresAt: inviteEnd(at(5000)), submittedAt: at(3).toISOString(), decidedAt: NOW.toISOString() },
+    ]);
+    expect(await call('listJoinRequests', admin, { query: '?place=taken' })).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+  });
+
+  it('one person has a place at two institutions, a second place at neither, and a per-diem at each', async () => {
+    const host = new SimulatorHost();
+    host.registry.register('member-account', 'simulator', () => new MemberAccountSimulator(fixedClock('2026-12-01T00:00:00Z')));
+    host.registry.bind({ capability: 'member-account', market: 'IL', provider: 'simulator', mode: 'sandbox' });
+    const banked = createApp({
+      db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, pii, identity: new PostgresIdentityRepository(db, pii), appEnv: 'staging',
+      flags: new StaticFlags(undefined, { 'phase1.joinPage': true, 'wallet.perDiem': true, 'institutions.usBanking': true }),
+      memberAccountOwners: { read: async () => ({ owner: { firstName: 'Dana', lastName: 'Example', email: 'dana@example.com', mobile: PHONE, dateOfBirth: '2001-02-03' } }) },
+      perDiem: { crowdedBinding: 'sandbox' },
+    });
+    const dana = await member2();
+    const places: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      if (i) {
+        inst = await institution();
+        admin = await person('admin');
+      }
+      const r = await submitted();
+      expect((await accept(await invited(r.id), dana)).status).toBe(200);
+      const twice = await submitted();
+      expect(await accept(await invited(twice.id), dana)).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
+      await decideKyb(db, inst, 'approved');
+      await banked.services.usBanking.link(inst, uuidv7(NOW), { holder: 'institution', usEntity: { legalName: 'ent_ok Friends of Example', ein: `12-345678${i}` } }, `t2301-link-${uuidv7()}`, '198.51.100.4', NOW);
+      const ref = (await banked.services.usBanking.account(inst))!.ref!;
+      await banked.services.usBanking.onProviderApplication(ref, host.simulators['institution-banking'].decide(ref), NOW);
+      const open = ROUTES.find((x) => x.operationId === 'openMemberPerDiem')!;
+      const opened = await dispatch(banked, { method: open.method, url: `/v1${open.path.replace('{id}', inst).replace('{memberId}', r.memberId)}`, headers: { ...admin.headers, 'idempotency-key': `t2301-${uuidv7()}` }, rawBody: '', now: NOW });
+      expect(opened, JSON.stringify(opened.body)).toMatchObject({ status: 200, body: { enrolmentId: r.memberId, status: 'open', created: true } });
+      places.push(r.memberId);
+    }
+    expect((await db.query<{ id: string }>('select id from org.member where member_party_id = $1 order by created_at, id', [dana.partyId])).rows.map((x) => x.id).sort()).toEqual([...places].sort());
+  }, 30_000);
 });

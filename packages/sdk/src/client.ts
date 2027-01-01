@@ -103,6 +103,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /institutions/{id}/join-requests/{requestId}/link': { idempotency: true, stepUp: false },
   'post /institutions/{id}/join-requests/{requestId}/refuse': { idempotency: true, stepUp: false },
   'post /institutions/{id}/join-requests/{requestId}/approve': { idempotency: true, stepUp: true },
+  'post /institutions/{id}/join-requests/{requestId}/invite': { idempotency: true, stepUp: true },
   'post /help/cases': { idempotency: true, stepUp: false },
   'post /help/cases/{id}/messages': { idempotency: true, stepUp: false },
   'post /institution-applications': { idempotency: true, stepUp: false },

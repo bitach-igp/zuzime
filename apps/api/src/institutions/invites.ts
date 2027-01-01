@@ -220,6 +220,29 @@ export class InviteService {
   }
 }
 
+/**
+ * An invite that staff send themselves (T-2301, REQ-INS-031), for a roster place nobody has taken: nothing is sent here, no address is
+ * stored, and the link is in this answer only. Every earlier invite of the place ends with it. The caller holds the lock that makes two
+ * calls for one place take turns. An accept locks the invite and then the member row; so does this, and the one that waits finds the
+ * invite ended or the place taken.
+ */
+export async function linkInvite(tx: SqlClient, webLinks: Pick<WebLinks, 'studentInvite'>, i: { memberId: string; key: string }, now: Date): Promise<{ url: string; expiresAt: Date }> {
+  const token = randomBytes(24).toString('base64url');
+  const url = webLinks.studentInvite(token);
+  const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
+  await tx.query(`update org.invite set status = 'expired' where member_id = $1 and status in ('sent', 'opened')`, [i.memberId]);
+  const m = (await tx.query<{ status: string; member_party_id: string | null }>('select status, member_party_id from org.member where id = $1 for update', [i.memberId])).rows[0];
+  if (m?.status !== 'invited' || m.member_party_id !== null) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This roster place is no longer free');
+  await tx.query(`insert into org.invite (id, idempotency_key, member_id, channel, token_hash, status, sent_at, expires_at) values ($1, $2, $3, 'link', $4, 'sent', $5, $6)`, [uuidv7(now), i.key, i.memberId, sha256Url(token), now, expiresAt]);
+  return { url, expiresAt };
+}
+
+/** When the invite made under this key ends; undefined when there is none. */
+export async function inviteEndOf(tx: SqlClient, key: string): Promise<Date | undefined> {
+  const r = await tx.query<{ expires_at: string | Date }>('select expires_at from org.invite where idempotency_key = $1', [key]);
+  return r.rows[0] && new Date(r.rows[0].expires_at);
+}
+
 /** The invite link's two operations (REQ-INS-002): a public preview, and the signed-in accept. */
 export function inviteHandlers(invites: InviteService): Record<string, Handler> {
   return {

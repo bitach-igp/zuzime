@@ -1,4 +1,4 @@
-h1:M6Jgo8K80goO/bLQDo2wqvX0C+fpjAaagId1+PTc00c=
+h1:LwIamEs9GQYR8HAMmmckEYDvRvcrgF7Rv48ljd1yZpI=
 0001_init.sql h1:JG6O+KzBGryTso9G88hAhZ0xHkiUIAq9t3nVJkY5ix8=
 0002_allowance.sql h1:Q+8fviRxwHwnDpVGRKk3reSjfT6v/TF0R74S5bL6XFo=
 0003_institution_onboarding.sql h1:jtM6a6UzbbLc5HUeWMz3mpmg+eUhtCj1KKsyyr6oBVA=
@@ -16,3 +16,4 @@ h1:M6Jgo8K80goO/bLQDo2wqvX0C+fpjAaagId1+PTc00c=
 0015_revoke_public_execute.sql h1:oLNXz88GogOH85GbD4rcEMC+/QR8kFSAwx1CpDL2G0s=
 0016_join_request.sql h1:Tgwr/OfVppREpgFgXvJjgfor1Vvlm0JLLgaV0UYzz/E=
 0017_kyb_identity_check.sql h1:aH8DW1RQp3SzaUwdafwC7LsuWBiVpkMjtSwvAAkUf7o=
+0018_join_invite.sql h1:91x4uGTfZArcDPsuhEvVMoSfa4kn5C+otYhYp6q5WVM=

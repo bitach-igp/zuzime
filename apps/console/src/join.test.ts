@@ -1,6 +1,7 @@
 // TST-INS-031 (T-2081): the console adds one beneficiary: who sees the page, what each answer of the API reads as, one key for one press,
 // the replay with no link, and the five staff calls of `api.ts`.
 // T-2082: the list, the press that approves and then opens, a refusal and a new link.
+// T-2301: the press that lets a person who has an account join in the app, and its new link.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ landing: '', access: 'access-tok' as string | null }));
@@ -10,10 +11,10 @@ vi.mock('next/headers', () => ({
   cookies: async () => ({ get: () => undefined }),
 }));
 
-import { addBeneficiary, approveJoin, refuseJoin, renewLink } from '../app/roster/join/actions.ts';
+import { addBeneficiary, approveJoin, inviteJoin, refuseJoin, renewLink } from '../app/roster/join/actions.ts';
 import { institutionApi, type Result } from './api.ts';
 import { COPY } from './i18n.ts';
-import { decide, FLAG, lineOf, NAME_MAX, offered, openingLine, pressApprove, rowsOf, submitName, wordsOf, type Added, type Answer, type Approval, type ApproveDeps, type JoinRequest } from './join.ts';
+import { decide, FLAG, lineOf, NAME_MAX, offered, openingLine, pressApprove, pressInvite, rowsOf, submitName, wordsOf, type Added, type Answer, type Approval, type ApproveDeps, type InviteDeps, type JoinRequest } from './join.ts';
 import { UNCONFIRMED, type Kept } from './keyed.ts';
 import type { PerDiemAnswer } from './per-diem.ts';
 import { encodeLanding } from './session.ts';
@@ -191,7 +192,7 @@ describe('the answer for each code (T-2081)', () => {
 });
 
 describe('the staff calls of this set in api.ts (T-2081)', () => {
-  it('sends each of the five to its operation, with a key where one is taken', async () => {
+  it('sends each of the six to its operation, with a key where one is taken', async () => {
     reply = { status: 200, body: {} };
     const api = institutionApi('http://api.example/v1', 'tok', 'step-tok', { fetch: fakeFetch });
     await api.joinRequests('i1', { status: 'submitted', cursor: 'c1' });
@@ -199,6 +200,8 @@ describe('the staff calls of this set in api.ts (T-2081)', () => {
     await api.renewJoinLink('i1', 'r1', 'key-renew');
     await api.refuseJoinRequest('i1', 'r1', 'duplicate', 'key-refuse');
     await api.approveJoinRequest('i1', 'r1', 'key-approve');
+    await api.inviteFromJoinRequest('i1', 'r1', 'key-invite');
+    await api.joinRequests('i1', { status: 'invited', place: 'free' });
     const base = 'http://api.example/v1/institutions/i1/join-requests';
     expect(seen.map((s) => [s.method, s.url, s.headers['idempotency-key'], s.headers['x-step-up'], s.body])).toEqual([
       ['GET', `${base}?status=submitted&cursor=c1`, undefined, undefined, undefined],
@@ -206,6 +209,8 @@ describe('the staff calls of this set in api.ts (T-2081)', () => {
       ['POST', `${base}/r1/link`, 'key-renew', undefined, undefined],
       ['POST', `${base}/r1/refuse`, 'key-refuse', undefined, { reason: 'duplicate' }],
       ['POST', `${base}/r1/approve`, 'key-approve', 'step-tok', undefined],
+      ['POST', `${base}/r1/invite`, 'key-invite', 'step-tok', undefined],
+      ['GET', `${base}?status=invited&place=free`, undefined, undefined, undefined],
     ]);
   });
 });
@@ -228,6 +233,14 @@ describe('the list (T-2082)', () => {
     expect(rowsOf([open('a', 9)], [sent('a', 9)], 'en').map((r) => [r.id, r.waiting])).toEqual([['a', true]]);
     const { given: _gone, ...ended } = sent('a', 9);
     expect(rowsOf([], [ended], 'en')).toEqual([]);
+  });
+
+  it('has the invited ones after the waiting ones, with the end of their link; one invited between the reads is there once (T-2301)', () => {
+    const asked = (id: string, h: number): JoinRequest => ({ ...open(id, h), status: 'invited' });
+    const rows = rowsOf([open('a', 8)], [sent('b', 7), sent('c', 6)], 'en', [asked('c', 6), asked('d', 9)]);
+    expect(rows.map((r) => [r.id, r.waiting, r.invited])).toEqual([['b', true, undefined], ['d', false, true], ['a', false, undefined], ['c', false, true]]);
+    expect(rows[1]!.time).toMatch(/\b4\b.*2027/);
+    expect(rows[3]).not.toHaveProperty('given');
   });
 });
 
@@ -354,7 +367,8 @@ describe('the words (T-2082)', () => {
   });
 
   it('each act has its own line for no answer; a limit is named for a link only', () => {
-    expect(new Set((['approve', 'refuse', 'renew'] as const).map((act) => wordsOf(act, 'unknown', 'en'))).size).toBe(3);
+    expect(new Set((['approve', 'refuse', 'renew', 'invite'] as const).map((act) => wordsOf(act, 'unknown', 'en'))).size).toBe(4);
+    expect(wordsOf('invite', 'limited', 'en')).toBe(COPY.en['join.invite.limited']);
     expect(wordsOf('renew', 'limited', 'en')).toBe(COPY.en['join.renew.limited']);
     expect(wordsOf('approve', 'account_exists', 'en')).toBe(COPY.en['join.approve.accountExists']);
     expect(wordsOf('approve', 'cancelled', 'en')).toBe(COPY.en['team.cancelled']);
@@ -366,11 +380,12 @@ describe('the server actions of a request (T-2082)', () => {
     ['approve', (k: string) => approveJoin('r1', k), undefined],
     ['refuse', (k: string) => refuseJoin('r1', 'duplicate', k), { reason: 'duplicate' }],
     ['link', (k: string) => renewLink('r1', k), undefined],
+    ['invite', (k: string) => inviteJoin('r1', k), undefined],
   ] as const;
 
   it.each(ACTS)('%s: one POST with the key, for finance and admins', async (path, run, body) => {
     reply = { status: 200, body: { ...linkBody, url: URL_ } };
-    expect(await run('key-abcdef-1')).toEqual({ ok: true, value: path === 'link' ? made : true });
+    expect(await run('key-abcdef-1')).toEqual({ ok: true, value: path === 'link' || path === 'invite' ? made : true });
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({ method: 'POST', url: `http://api.example/v1/institutions/i1/join-requests/r1/${path}` });
     expect(seen[0]!.body).toEqual(body);
@@ -417,5 +432,57 @@ describe('a refusal and a new link: one press, one key (T-2082)', () => {
     expect(await press(no('RATE_LIMITED'))).toEqual({ kind: 'no', why: 'limited' });
     expect(await press(ok(made))).toEqual({ kind: 'done', value: made });
     expect(keys).toEqual(['key-1', 'key-1', 'key-1', 'key-2', 'key-3']);
+  });
+});
+
+describe('letting a person join in the app (T-2301)', () => {
+  function asker() {
+    const kept: Kept = new Map();
+    const keys: string[] = [];
+    let n = 0;
+    let last: Awaited<ReturnType<typeof pressInvite>> | undefined;
+    return {
+      keys,
+      press: async (step: Step | undefined, stepUp: 'passed' | 'cancelled' | 'signed_out' = 'passed') => {
+        const d: InviteDeps = {
+          newKey: () => `key-${++n}`,
+          stepUp: async () => stepUp,
+          invite: async (id, key) => {
+            keys.push(`${id} ${key}`);
+            if (step === undefined || step === 'no answer') throw new Error('network down');
+            return step as Result<Added>;
+          },
+        };
+        return (last = await pressInvite(d, kept, 'r1', last));
+      },
+    };
+  }
+
+  it('the passkey, then one call; each link has a key of its own', async () => {
+    const a = asker();
+    expect(await a.press(ok(made))).toEqual(made);
+    expect(await a.press(ok(made))).toEqual(made);
+    expect(a.keys).toEqual(['r1 key-1', 'r1 key-2']);
+  });
+
+  it('a refused step-up sends nothing', async () => {
+    for (const how of ['cancelled', 'signed_out'] as const) {
+      const a = asker();
+      expect(await a.press(undefined, how)).toBe(how);
+      expect(a.keys).toEqual([]);
+    }
+  });
+
+  it('no answer keeps the key until the API says what became of it, also over a cancelled passkey', async () => {
+    const a = asker();
+    expect(await a.press('no answer')).toBe('unknown');
+    expect(await a.press(undefined, 'cancelled')).toBe('unknown');
+    expect(await a.press(no('RATE_LIMITED'))).toBe('unknown');
+    expect(await a.press(ok({ expiresAt: EXPIRES }))).toEqual({ expiresAt: EXPIRES });
+    expect(a.keys).toEqual(['r1 key-1', 'r1 key-1', 'r1 key-1']);
+  });
+
+  it.each([['IDEMPOTENCY_CONFLICT', 'ended'], ['RATE_LIMITED', 'limited'], ['STEP_UP_REQUIRED', 'retry'], ['UNAUTHENTICATED', 'signed_out'], ['FEATURE_OFF', 'gone']] as const)('%s reads as %s', async (code, why) => {
+    expect(await asker().press(no(code))).toBe(why);
   });
 });

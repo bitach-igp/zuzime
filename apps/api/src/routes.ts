@@ -180,6 +180,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/link', operationId: 'renewJoinLink' },
   { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/refuse', operationId: 'refuseJoinRequest' },
   { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/approve', operationId: 'approveJoinRequest' },
+  { method: 'POST', path: '/institutions/{id}/join-requests/{requestId}/invite', operationId: 'inviteFromJoinRequest' },
   { method: 'POST', path: '/join/open', operationId: 'openJoinLink', public: true },
   { method: 'POST', path: '/join/code', operationId: 'startJoinCode', public: true },
   { method: 'POST', path: '/join/code/verify', operationId: 'verifyJoinCode', public: true },
