@@ -7,6 +7,7 @@ import { getConfig } from '../../../src/config.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import type { FlagState } from '../../../src/data/types.ts';
 import { flagErrorWords, gateWords, missingGateWords } from '../../../src/providers/flag-errors.ts';
+import { lastChangedWords } from '../../../src/providers/bindings.ts';
 import { isMoneyFlag } from '../../../src/providers/money-flags.ts';
 import { APPROVALS_REQUIRED, CHECKLIST_INFO_COPY, checklistEnforced, evaluateFlip, gatesFor, type ReleaseGate } from '../../../src/providers/release-gates.ts';
 import { jerusalem } from '../../../src/team/audit-view.ts';
@@ -81,7 +82,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
           {error}
         </p>
       ) : null}
-      <p className="muted">{flag.lastChangedAt ? `Last changed ${flag.lastChangedAt.slice(0, 16).replace('T', ' ')} by ${flag.lastChangedBy}` : 'Never changed'}</p>
+      <p className="muted">{lastChangedWords(flag, actor)}</p>
       <div className="grid">
         <div className="card">
           <h2>
@@ -113,7 +114,7 @@ export default async function FlagPage({ params, searchParams }: { params: Promi
           {pending ? (
             <>
               <p>
-                Proposed <strong>{pending.to ? 'on' : 'off'}</strong> by {pending.requestedBy} at {pending.requestedAt.slice(0, 16).replace('T', ' ')} · approvals {pending.approvals.length}/{APPROVALS_REQUIRED}
+                Proposed <strong>{pending.to ? 'on' : 'off'}</strong> by {pending.requestedBy} at {pending.requestedAt.slice(0, 16).replace('T', ' ')} · {ownApproval ? 'waiting for approval' : `approvals ${pending.approvals.length}/${APPROVALS_REQUIRED}`}
               </p>
               {mine && !ownApproval ? (
                 <p className="muted">You proposed this. A different admin must give the second approval.</p>
